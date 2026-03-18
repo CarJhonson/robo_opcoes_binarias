@@ -1,0 +1,4995 @@
+from __future__ import annotations
+
+import logging
+import datetime
+import os
+import threading
+import time
+
+from .config import ApiTriggerConfig, BotConfig, GuiConfig, GuiMultiAssetConfig, Point, Rect
+from .screen_capture import ScreenCapturer
+from .vision import analyze_frame
+from .win_input import (
+    emergency_stop_pressed,
+    find_window_rect,
+    left_click,
+    move_mouse,
+    mouse_wheel,
+    send_ctrl_a,
+    send_down,
+    send_enter,
+    send_escape,
+    type_text,
+)
+
+logger = logging.getLogger("robo.gui")
+
+_EMERGENCY_STOP = threading.Event()
+_CLICK_DELAY_SECONDS = 0.0
+
+_MARKET_HOURS = {
+    "EUR/USD": {
+        "mon_thu": [("00:00", "17:00"), ("22:00", "24:00")],
+        "fri_close": "15:30",
+        "sun_open": "22:00",
+    },
+    "EUR/JPY": {
+        "mon_thu": [("00:00", "17:00"), ("22:00", "24:00")],
+        "fri_close": "15:30",
+        "sun_open": "22:00",
+    },
+    "NZD/CAD": {
+        "mon_thu": [("00:00", "14:00"), ("22:00", "24:00")],
+        "fri_close": "11:00",
+        "sun_open": "22:00",
+    },
+    "USD/JPY": {
+        "mon_thu": [("00:00", "14:00"), ("23:00", "24:00")],
+        "fri_close": "14:00",
+        "sun_open": "23:00",
+    },
+    "EUR/AUD": {"mon_thu": [("00:00", "16:00")], "fri_close": "14:00", "sun_open": None},
+    "EUR/NZD": {"mon_thu": [("00:00", "16:00")], "fri_close": "14:00", "sun_open": None},
+    "GBP/AUD": {"mon_thu": [("00:00", "16:00")], "fri_close": "14:00", "sun_open": None},
+    "GBP/NZD": {"mon_thu": [("00:00", "16:00")], "fri_close": "14:00", "sun_open": None},
+    "GBP/CHF": {"mon_thu": [("00:00", "16:00")], "fri_close": "14:00", "sun_open": None},
+    "AUD/USD": {
+        "mon_thu": [("02:00", "06:00"), ("09:30", "15:00")],
+        "fri_close": "15:00",
+        "sun_open": None,
+    },
+    "GBP/JPY": {"mon_thu": [("02:00", "17:00")], "fri_close": "15:30", "sun_open": None},
+    "BTC/USD": {"mon_thu": [("02:00", "14:00")], "fri_close": "14:00", "sun_open": None},
+    "GBP/USD": {"mon_thu": [("03:00", "17:00")], "fri_close": "15:30", "sun_open": None},
+    "USD/CAD": {"mon_thu": [("03:00", "15:00")], "fri_close": "15:00", "sun_open": None},
+    "EUR/GBP": {"mon_thu": [("03:00", "13:00")], "fri_close": "13:00", "sun_open": None},
+    "EUR/CAD": {"mon_thu": [("04:00", "16:00")], "fri_close": "16:00", "sun_open": None},
+    "GBP/CAD": {"mon_thu": [("05:00", "16:00")], "fri_close": "16:00", "sun_open": None},
+    "AUD/JPY": {"mon_thu": [("07:00", "12:00")], "fri_close": "12:00", "sun_open": None},
+    "AUD/CAD": {"mon_thu": [("08:00", "13:00")], "fri_close": "13:00", "sun_open": None},
+    "CAD/JPY": {"mon_thu": [("09:00", "14:00")], "fri_close": "14:00", "sun_open": None},
+}
+
+
+def _parse_hhmm_to_minutes(v: str) -> int | None:
+    s = str(v or "").strip()
+    if not s:
+        return None
+    parts = s.split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hh = int(parts[0])
+        mm = int(parts[1])
+    except Exception:
+        return None
+    if hh == 24 and mm == 0:
+        return 24 * 60
+    if hh < 0 or hh > 23 or mm < 0 or mm > 59:
+        return None
+    return hh * 60 + mm
+
+
+def _normalize_market_symbol(symbol: str) -> str:
+    s = str(symbol or "").strip().upper().replace(" ", "")
+    if not s:
+        return ""
+    s = s.replace("-", "/")
+    if "/" in s:
+        parts = [p for p in s.split("/") if p]
+        if len(parts) == 2:
+            return f"{parts[0]}/{parts[1]}"
+        return s
+    if len(s) == 6 and s.isalpha():
+        return f"{s[:3]}/{s[3:]}"
+    return s
+
+
+def _market_intervals_week(symbol_norm: str) -> list[tuple[int, int]]:
+    cfg = _MARKET_HOURS.get(symbol_norm)
+    if not isinstance(cfg, dict):
+        return []
+    mon_thu = cfg.get("mon_thu") or []
+    fri_close = cfg.get("fri_close")
+    sun_open = cfg.get("sun_open")
+
+    windows: list[tuple[int, int]] = []
+
+    def _add_day_windows(day_idx: int, base_windows: list[tuple[str, str]]) -> None:
+        for a, b in base_windows:
+            sa = _parse_hhmm_to_minutes(a)
+            sb = _parse_hhmm_to_minutes(b)
+            if sa is None or sb is None:
+                continue
+            if sb <= sa:
+                continue
+            start = day_idx * 1440 + sa
+            end = day_idx * 1440 + sb
+            windows.append((int(start), int(end)))
+
+    base_windows = [(str(a), str(b)) for (a, b) in mon_thu if isinstance(a, str) and isinstance(b, str)]
+    for d in (0, 1, 2, 3):
+        _add_day_windows(d, base_windows)
+
+    if isinstance(fri_close, str) and fri_close.strip():
+        close_m = _parse_hhmm_to_minutes(fri_close)
+    else:
+        close_m = None
+    if close_m is not None:
+        for a, b in base_windows:
+            sa = _parse_hhmm_to_minutes(a)
+            sb = _parse_hhmm_to_minutes(b)
+            if sa is None or sb is None:
+                continue
+            if sa >= close_m:
+                continue
+            end_m = min(sb, close_m)
+            if end_m <= sa:
+                continue
+            windows.append((4 * 1440 + sa, 4 * 1440 + end_m))
+
+    if isinstance(sun_open, str) and sun_open.strip():
+        so = _parse_hhmm_to_minutes(sun_open)
+    else:
+        so = None
+    if so is not None:
+        windows.append((6 * 1440 + so, 7 * 1440))
+
+    windows.sort(key=lambda x: (x[0], x[1]))
+    merged: list[tuple[int, int]] = []
+    for a, b in windows:
+        if not merged:
+            merged.append((a, b))
+            continue
+        la, lb = merged[-1]
+        if a <= lb:
+            merged[-1] = (la, max(lb, b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _market_status(symbol: str, now: datetime.datetime | None = None) -> dict:
+    symbol_norm = _normalize_market_symbol(symbol)
+    if not symbol_norm:
+        return {"symbol": symbol_norm, "known": False, "is_open": True}
+    intervals = _market_intervals_week(symbol_norm)
+    if not intervals:
+        return {"symbol": symbol_norm, "known": False, "is_open": True}
+    n = now or datetime.datetime.now()
+    weekday = int(n.weekday())
+    minute_of_day = int(n.hour) * 60 + int(n.minute)
+    now_wm = weekday * 1440 + minute_of_day
+    week = 7 * 1440
+    intervals2 = intervals + [(a + week, b + week) for (a, b) in intervals]
+    intervals2.sort(key=lambda x: (x[0], x[1]))
+
+    cur_idx = None
+    for i, (a, b) in enumerate(intervals2):
+        if a <= now_wm < b:
+            cur_idx = i
+            break
+    if cur_idx is None:
+        next_open = None
+        for a, _ in intervals2:
+            if a > now_wm:
+                next_open = a
+                break
+        return {
+            "symbol": symbol_norm,
+            "known": True,
+            "is_open": False,
+            "minutes_to_close": None,
+            "minutes_to_open": (None if next_open is None else int(next_open - now_wm)),
+            "now_local": n.isoformat(timespec="seconds"),
+        }
+    _, cur_end = intervals2[cur_idx]
+    seg_end = int(cur_end)
+    j = cur_idx + 1
+    while j < len(intervals2):
+        na, nb = intervals2[j]
+        if int(na) != int(seg_end):
+            break
+        seg_end = int(nb)
+        j += 1
+    return {
+        "symbol": symbol_norm,
+        "known": True,
+        "is_open": True,
+        "minutes_to_close": int(seg_end - now_wm),
+        "minutes_to_open": 0,
+        "now_local": n.isoformat(timespec="seconds"),
+    }
+
+
+def request_emergency_stop() -> None:
+    _EMERGENCY_STOP.set()
+
+
+class IqOptionGuiBot:
+    def __init__(self, config: BotConfig, dry_run: bool = False):
+        self._cfg = config
+        self._gui = config.gui
+        self._dry_run = dry_run
+        self._capturer: ScreenCapturer | None = None
+        self._ui_capturer: ScreenCapturer | None = None
+        self._window_rel_ready = False
+        self._rel_roi: tuple[int, int, int, int] | None = None
+        self._rel_grid_roi: tuple[int, int, int, int] | None = None
+        self._rel_alerts_roi: tuple[int, int, int, int] | None = None
+        self._rel_invest_click: tuple[int, int] | None = None
+        self._rel_expiry_click: tuple[int, int] | None = None
+        self._rel_expiry_options: dict[int, tuple[int, int]] | None = None
+        self._rel_call_click: tuple[int, int] | None = None
+        self._rel_put_click: tuple[int, int] | None = None
+        self._rel_asset_search_click: tuple[int, int] | None = None
+        self._rel_asset_watchlist_click: tuple[int, int] | None = None
+        self._rel_asset_first_result_click: tuple[int, int] | None = None
+        self._prev_price_y: int | None = None
+        self._last_support_y: int | None = None
+        self._last_resistance_y: int | None = None
+        self._last_trade_at = 0.0
+        self._trade_lock_until = 0.0
+        self._alert_trade_until = 0.0
+        self._last_alert_click_at = 0.0
+        self._last_alert_card_rect: Rect | None = None
+        self._last_alert_open_pt: Point | None = None
+        self._last_alert_open_pt_at = 0.0
+        self._iq_api = None
+        self._iq_api_streams: set[str] = set()
+        self._iq_last_tick_at: dict[str, float] = {}
+        self._last_api_no_price_at: dict[str, float] = {}
+        self._last_api_price_log_at: dict[str, float] = {}
+        self._last_api_snapshot_log_at = 0.0
+        self._api_backoff_until: dict[str, float] = {}
+        self._twelvedata_ws = None
+        self._twelvedata_ws_thread: threading.Thread | None = None
+        self._twelvedata_ws_open_event: threading.Event | None = None
+        self._twelvedata_ws_lock = threading.Lock()
+        self._twelvedata_prices: dict[str, float] = {}
+        self._twelvedata_subscribed: set[str] = set()
+        self._twelvedata_subscribe_at: dict[str, float] = {}
+        self._twelvedata_last_tick_at: dict[str, float] = {}
+        self._twelvedata_last_tick_log_at: dict[str, float] = {}
+        self._twelvedata_rest_last_fetch_at: dict[str, float] = {}
+        self._twelvedata_rest_last_log_at: dict[str, float] = {}
+        self._twelvedata_rest_last_err_log_at: dict[str, float] = {}
+        self._twelvedata_last_heartbeat_at = 0.0
+        self._finnhub_ws = None
+        self._finnhub_ws_thread: threading.Thread | None = None
+        self._finnhub_ws_open_event: threading.Event | None = None
+        self._finnhub_ws_lock = threading.Lock()
+        self._finnhub_prices: dict[str, float] = {}
+        self._finnhub_subscribed: set[str] = set()
+        self._finnhub_subscribe_at: dict[str, float] = {}
+        self._finnhub_last_tick_at: dict[str, float] = {}
+        self._finnhub_last_tick_log_at: dict[str, float] = {}
+        self._finnhub_rest_last_fetch_at: dict[str, float] = {}
+        self._finnhub_rest_last_log_at: dict[str, float] = {}
+        self._finnhub_rest_last_err_log_at: dict[str, float] = {}
+        self._emergency_thread: threading.Thread | None = None
+        global _CLICK_DELAY_SECONDS
+        try:
+            _CLICK_DELAY_SECONDS = max(0.0, float(getattr(self._gui, "click_delay_seconds", 0.0) or 0.0))
+        except Exception:
+            _CLICK_DELAY_SECONDS = 0.0
+        self._dotenv_loaded = False
+        self._tesseract_checked = False
+        self._tesseract_ok = False
+        self._last_tesseract_warn_at = 0.0
+        from collections import deque
+
+        self._panel_thread: threading.Thread | None = None
+        self._panel_stop_evt = threading.Event()
+        self._panel_q = deque()
+        self._panel_q_cond = threading.Condition()
+        self._panel_last_levels_fetch_at = 0.0
+        self._panel_levels_cache: list[dict] = []
+        self._panel_triggers_cache: list[dict] = []
+        self._panel_last_price_emit_at: dict[str, float] = {}
+
+    def _ensure_emergency_stop(self) -> None:
+        if _EMERGENCY_STOP.is_set():
+            raise KeyboardInterrupt()
+        th = self._emergency_thread
+        if th is not None and th.is_alive():
+            return
+
+        def _run() -> None:
+            last_log = 0.0
+            while not _EMERGENCY_STOP.is_set():
+                if emergency_stop_pressed():
+                    request_emergency_stop()
+                    now = time.monotonic()
+                    if now - last_log >= 1.0:
+                        last_log = now
+                        logger.warning("Parada de emergência acionada (F12 ou Ctrl+Alt+Q).")
+                    try:
+                        send_escape()
+                    except Exception:
+                        pass
+                    break
+                time.sleep(0.05)
+
+        self._emergency_thread = threading.Thread(target=_run, daemon=True, name="emergency-stop")
+        self._emergency_thread.start()
+
+    def _try_load_dotenv(self, dotenv_path: str = ".env") -> None:
+        if self._dotenv_loaded:
+            return
+        self._dotenv_loaded = True
+
+        path = str(dotenv_path or "").strip()
+        if not path:
+            return
+        if not os.path.exists(path):
+            return
+
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except Exception:
+            return
+
+        for raw in lines:
+            line = str(raw).strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.lower().startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            key = k.strip()
+            if not key:
+                continue
+            val = v.strip()
+            if val and ((val[0] == val[-1]) and val[0] in {"'", '"'}):
+                val = val[1:-1]
+            if key not in os.environ:
+                os.environ[key] = val
+
+    def _panel_cfg(self):
+        api_cfg = getattr(self._cfg, "api", None)
+        if api_cfg is None:
+            return None
+        panel = getattr(api_cfg, "panel", None)
+        if panel is None:
+            return None
+        if not bool(getattr(panel, "enabled", False)):
+            return None
+        base_url = str(getattr(panel, "base_url", "") or "").strip()
+        if not base_url:
+            return None
+        return panel
+
+    def _panel_api_key(self) -> str:
+        panel = self._panel_cfg()
+        if panel is None:
+            return ""
+        key_env = str(getattr(panel, "api_key_env", "ROBO_PANEL_API_KEY") or "ROBO_PANEL_API_KEY").strip()
+        v = str(os.environ.get(key_env, "") or "").strip()
+        if (not v) and (not self._dotenv_loaded):
+            self._try_load_dotenv(".env")
+            v = str(os.environ.get(key_env, "") or "").strip()
+        return v
+
+    def _panel_base_url(self) -> str:
+        panel = self._panel_cfg()
+        if panel is None:
+            return ""
+        return str(getattr(panel, "base_url", "") or "").strip().rstrip("/")
+
+    def _panel_robot_id(self) -> str:
+        panel = self._panel_cfg()
+        if panel is None:
+            return ""
+        return str(getattr(panel, "robot_id", "default") or "default").strip()
+
+    def _panel_start(self) -> None:
+        if self._panel_cfg() is None:
+            return
+        th = self._panel_thread
+        if th is not None and th.is_alive():
+            return
+
+        def _worker() -> None:
+            while not self._panel_stop_evt.is_set():
+                item = None
+                with self._panel_q_cond:
+                    if not self._panel_q:
+                        self._panel_q_cond.wait(timeout=0.25)
+                    if self._panel_q:
+                        item = self._panel_q.popleft()
+                if item is None:
+                    continue
+                ev_type, payload = item
+                try:
+                    self._panel_post_event(str(ev_type), payload)
+                except Exception:
+                    pass
+
+        self._panel_thread = threading.Thread(target=_worker, daemon=True, name="panel-events")
+        self._panel_thread.start()
+
+    def _panel_emit(self, event_type: str, payload: dict) -> None:
+        if self._panel_cfg() is None:
+            return
+        self._panel_start()
+        obj = dict(payload or {})
+        obj["event_type"] = str(event_type or "")
+        obj["robot_id"] = self._panel_robot_id()
+        obj["ts"] = time.time()
+        with self._panel_q_cond:
+            self._panel_q.append((str(event_type or ""), obj))
+            self._panel_q_cond.notify()
+
+    def _panel_post_event(self, event_type: str, payload: dict) -> None:
+        panel = self._panel_cfg()
+        if panel is None:
+            return
+        base_url = self._panel_base_url()
+        path = str(getattr(panel, "events_path", "/api/robot/events") or "/api/robot/events").strip()
+        url = f"{base_url}{path}"
+        timeout = float(getattr(panel, "timeout_seconds", 1.5) or 1.5)
+        key = self._panel_api_key()
+
+        import json
+        import urllib.request
+
+        data = json.dumps(payload or {}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        req = urllib.request.Request(url, method="POST", data=data, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+
+    def _panel_fetch_levels(self) -> list[dict] | None:
+        panel = self._panel_cfg()
+        if panel is None:
+            return None
+        base_url = self._panel_base_url()
+        path = str(getattr(panel, "levels_path", "/api/robot/levels") or "/api/robot/levels").strip()
+        timeout = float(getattr(panel, "timeout_seconds", 1.5) or 1.5)
+        key = self._panel_api_key()
+        robot_id = self._panel_robot_id()
+
+        import json
+        import urllib.parse
+        import urllib.request
+
+        q = urllib.parse.urlencode({"robot_id": robot_id}) if robot_id else ""
+        url = f"{base_url}{path}"
+        if q:
+            url = f"{url}?{q}"
+        headers = {"Accept": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        req = urllib.request.Request(url, method="GET", headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+        try:
+            obj = json.loads(raw.decode("utf-8", errors="ignore"))
+        except Exception:
+            return None
+        levels = obj.get("levels") if isinstance(obj, dict) else None
+        if not isinstance(levels, list):
+            return None
+        out: list[dict] = []
+        for it in levels:
+            if isinstance(it, dict):
+                out.append(dict(it))
+        return out
+
+    def _expand_panel_levels_to_triggers(self, levels: list[dict]) -> list[dict]:
+        out: list[dict] = []
+        for idx, lv in enumerate(levels):
+            try:
+                iq_symbol = str(lv.get("iq_symbol") or "").strip()
+            except Exception:
+                iq_symbol = ""
+            if not iq_symbol:
+                continue
+            api_symbol = None
+            try:
+                api_symbol_raw = str(lv.get("api_symbol") or "").strip()
+                api_symbol = api_symbol_raw if api_symbol_raw else None
+            except Exception:
+                api_symbol = None
+            lid = str(lv.get("id") or "").strip()
+            if not lid:
+                lid = f"panel_level:{idx}:{iq_symbol}"
+            once = bool(lv.get("once")) if ("once" in lv) else True
+            try:
+                cooldown = float(lv.get("cooldown_seconds")) if ("cooldown_seconds" in lv) else 5.0
+            except Exception:
+                cooldown = 5.0
+
+            if lv.get("buy_price") is not None:
+                try:
+                    buy_price = float(lv.get("buy_price"))
+                except Exception:
+                    buy_price = None
+                if buy_price is not None:
+                    cond = str(lv.get("buy_condition") or "touch").strip() or "touch"
+                    out.append(
+                        {
+                            "id": f"{lid}:buy:{buy_price}",
+                            "iq_symbol": iq_symbol,
+                            "api_symbol": api_symbol,
+                            "direction": "call",
+                            "condition": cond,
+                            "target_price": float(buy_price),
+                            "once": bool(once),
+                            "cooldown_seconds": float(cooldown),
+                        }
+                    )
+
+            if lv.get("sell_price") is not None:
+                try:
+                    sell_price = float(lv.get("sell_price"))
+                except Exception:
+                    sell_price = None
+                if sell_price is not None:
+                    cond = str(lv.get("sell_condition") or "touch").strip() or "touch"
+                    out.append(
+                        {
+                            "id": f"{lid}:sell:{sell_price}",
+                            "iq_symbol": iq_symbol,
+                            "api_symbol": api_symbol,
+                            "direction": "put",
+                            "condition": cond,
+                            "target_price": float(sell_price),
+                            "once": bool(once),
+                            "cooldown_seconds": float(cooldown),
+                        }
+                    )
+        return out
+
+    def _iq_window_rect(self) -> Rect | None:
+        r = find_window_rect("iq option")
+        if r is None:
+            return None
+        left, top, right, bottom = r
+        w = int(right) - int(left)
+        h = int(bottom) - int(top)
+        if w <= 0 or h <= 0:
+            return None
+        return Rect(left=int(left), top=int(top), width=int(w), height=int(h))
+
+    def _ensure_window_relative_geometry(self) -> None:
+        if self._window_rel_ready:
+            return
+        win = self._iq_window_rect()
+        if win is None:
+            return
+
+        gui = self._gui
+
+        if gui.roi is not None:
+            self._rel_roi = (
+                int(gui.roi.left) - int(win.left),
+                int(gui.roi.top) - int(win.top),
+                int(gui.roi.width),
+                int(gui.roi.height),
+            )
+        if getattr(gui, "grid_roi", None) is not None:
+            grid_roi = gui.grid_roi
+            if grid_roi is not None:
+                self._rel_grid_roi = (
+                    int(grid_roi.left) - int(win.left),
+                    int(grid_roi.top) - int(win.top),
+                    int(grid_roi.width),
+                    int(grid_roi.height),
+                )
+        if gui.alerts_roi is not None:
+            self._rel_alerts_roi = (
+                int(gui.alerts_roi.left) - int(win.left),
+                int(gui.alerts_roi.top) - int(win.top),
+                int(gui.alerts_roi.width),
+                int(gui.alerts_roi.height),
+            )
+
+        if gui.invest_click is not None:
+            self._rel_invest_click = (int(gui.invest_click.x) - int(win.left), int(gui.invest_click.y) - int(win.top))
+        if gui.expiry_click is not None:
+            self._rel_expiry_click = (int(gui.expiry_click.x) - int(win.left), int(gui.expiry_click.y) - int(win.top))
+        if gui.call_click is not None:
+            self._rel_call_click = (int(gui.call_click.x) - int(win.left), int(gui.call_click.y) - int(win.top))
+        if gui.put_click is not None:
+            self._rel_put_click = (int(gui.put_click.x) - int(win.left), int(gui.put_click.y) - int(win.top))
+        if gui.asset_search_click is not None:
+            self._rel_asset_search_click = (
+                int(gui.asset_search_click.x) - int(win.left),
+                int(gui.asset_search_click.y) - int(win.top),
+            )
+        if getattr(gui, "asset_watchlist_click", None) is not None:
+            pt = gui.asset_watchlist_click
+            if pt is not None:
+                self._rel_asset_watchlist_click = (int(pt.x) - int(win.left), int(pt.y) - int(win.top))
+        if gui.asset_first_result_click is not None:
+            self._rel_asset_first_result_click = (
+                int(gui.asset_first_result_click.x) - int(win.left),
+                int(gui.asset_first_result_click.y) - int(win.top),
+            )
+
+        if gui.expiry_options:
+            rel_opts: dict[int, tuple[int, int]] = {}
+            for k, pt in gui.expiry_options.items():
+                rel_opts[int(k)] = (int(pt.x) - int(win.left), int(pt.y) - int(win.top))
+            self._rel_expiry_options = rel_opts
+
+        self._window_rel_ready = True
+
+    def _ensure_capturers(self) -> tuple[ScreenCapturer, ScreenCapturer]:
+        if self._capturer is None:
+            self._capturer = ScreenCapturer(self._gui.roi)
+        if self._ui_capturer is None:
+            self._ui_capturer = ScreenCapturer(None)
+        return self._capturer, self._ui_capturer
+
+    def run(self) -> None:
+        capturer, ui_capturer = self._ensure_capturers()
+        dt = 1.0 / max(1.0, float(self._gui.fps))
+        while True:
+            self._ensure_emergency_stop()
+            start = time.perf_counter()
+            if self._gui.alerts_enabled:
+                if self._try_open_alert_asset():
+                    elapsed = time.perf_counter() - start
+                    time.sleep(max(0.0, dt - elapsed))
+                    continue
+            self._ensure_window_relative_geometry()
+            win = self._iq_window_rect()
+            if win is not None and self._rel_roi is not None:
+                dx, dy, ww, hh = self._rel_roi
+                roi = Rect(left=int(win.left) + int(dx), top=int(win.top) + int(dy), width=int(ww), height=int(hh))
+                frame, _, _ = ui_capturer.grab_bgr_with_origin(roi)
+            else:
+                frame = capturer.grab_bgr()
+            vr = analyze_frame(frame, self._gui)
+            self._tick(vr.support_y, vr.resistance_y, vr.price_y)
+            elapsed = time.perf_counter() - start
+            time.sleep(max(0.0, dt - elapsed))
+
+    def run_api(
+        self,
+        ping_prices: bool = False,
+        ping_interval_seconds: float = 1.0,
+        asset_step_delay_seconds: float = 0.0,
+        asset_after_open_delay_seconds: float = 0.0,
+        touch_timeout_seconds: float = 300.0,
+    ) -> None:
+        self._run_api_loop(
+            notify_only=False,
+            ping_prices=bool(ping_prices),
+            ping_interval_seconds=float(ping_interval_seconds),
+            asset_step_delay_seconds=float(asset_step_delay_seconds),
+            asset_after_open_delay_seconds=float(asset_after_open_delay_seconds),
+            touch_timeout_seconds=float(touch_timeout_seconds),
+        )
+
+    def run_api_notify(self) -> None:
+        self._run_api_loop(
+            notify_only=True,
+            ping_prices=True,
+            ping_interval_seconds=1.0,
+            asset_step_delay_seconds=0.0,
+            asset_after_open_delay_seconds=0.0,
+            touch_timeout_seconds=0.0,
+        )
+
+    def run_grid4(
+        self,
+        auto_adjust: bool = False,
+        timeout_seconds: float = 0.0,
+        log_interval_seconds: float = 1.0,
+    ) -> None:
+        self._ensure_emergency_stop()
+        _, ui_capturer = self._ensure_capturers()
+        allow_simul = bool(getattr(self._gui, "grid_allow_simultaneous_trades", False))
+        if allow_simul and auto_adjust:
+            auto_adjust = False
+        dt = 1.0 / max(24.0, float(self._gui.fps) * 4.0)
+        min_update_dist = max(0, int(self._gui.line_update_min_distance_px))
+        last_log_at = 0.0
+        deadline = None if float(timeout_seconds) <= 0.0 else (time.monotonic() + float(timeout_seconds))
+
+        prev_price_y: dict[int, int | None] = {0: None, 1: None, 2: None, 3: None}
+        last_support_y: dict[int, int | None] = {0: None, 1: None, 2: None, 3: None}
+        last_resistance_y: dict[int, int | None] = {0: None, 1: None, 2: None, 3: None}
+        last_trade_at: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0}
+        trade_lock_until: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0}
+        last_adjust_at: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0}
+
+        def _grid_roi_abs() -> Rect | None:
+            self._ensure_window_relative_geometry()
+            win = self._iq_window_rect()
+            grid_roi = getattr(self._gui, "grid_roi", None)
+            if win is not None and self._rel_grid_roi is not None:
+                dx, dy, ww, hh = self._rel_grid_roi
+                return Rect(left=int(win.left) + int(dx), top=int(win.top) + int(dy), width=int(ww), height=int(hh))
+            if grid_roi is not None:
+                return Rect(left=int(grid_roi.left), top=int(grid_roi.top), width=int(grid_roi.width), height=int(grid_roi.height))
+            if self._gui.roi is not None:
+                r = self._gui.roi
+                return Rect(left=int(r.left), top=int(r.top), width=int(r.width), height=int(r.height))
+            return None
+
+        def _quadrants(roi: Rect) -> list[tuple[int, int, int, int, int]]:
+            seam = max(0, int(getattr(self._gui, "grid_seam_px", 0) or 0))
+            w = int(roi.width)
+            h = int(roi.height)
+            split_mode = str(getattr(self._gui, "grid_split_mode", "fixed") or "fixed").strip().lower()
+            if split_mode not in {"fixed", "auto"}:
+                split_mode = "fixed"
+            mid_x_cfg = getattr(self._gui, "grid_mid_x_px", None)
+            mid_y_cfg = getattr(self._gui, "grid_mid_y_px", None)
+
+            mid_x = int(w // 2)
+            mid_y = int(h // 2)
+            if mid_x_cfg is not None:
+                try:
+                    mx = int(mid_x_cfg)
+                except Exception:
+                    mx = int(w // 2)
+                if 0 < int(mx) < int(w):
+                    mid_x = int(mx)
+            if mid_y_cfg is not None:
+                try:
+                    my = int(mid_y_cfg)
+                except Exception:
+                    my = int(h // 2)
+                if 0 < int(my) < int(h):
+                    mid_y = int(my)
+            try:
+                import cv2  # type: ignore[import-not-found]
+            except Exception:
+                cv2 = None  # type: ignore[assignment]
+            try:
+                import numpy as np  # type: ignore[import-not-found]
+            except Exception:
+                np = None  # type: ignore[assignment]
+            if split_mode == "auto" and mid_x_cfg is None and mid_y_cfg is None and cv2 is not None and np is not None:
+                try:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    col_mean = gray.mean(axis=0)
+                    row_mean = gray.mean(axis=1)
+                    band_x = max(20, int(round(w * 0.18)))
+                    band_y = max(20, int(round(h * 0.18)))
+                    cx = int(w // 2)
+                    cy = int(h // 2)
+                    x0s = max(0, cx - band_x)
+                    x1s = min(w, cx + band_x)
+                    y0s = max(0, cy - band_y)
+                    y1s = min(h, cy + band_y)
+                    mid_x = int(x0s + int(np.argmin(col_mean[int(x0s) : int(x1s)])))
+                    mid_y = int(y0s + int(np.argmin(row_mean[int(y0s) : int(y1s)])))
+                except Exception:
+                    mid_x = int(w // 2)
+                    mid_y = int(h // 2)
+            s2 = int(seam // 2)
+
+            def clamp(a: int, lo: int, hi: int) -> int:
+                return lo if a < lo else (hi if a > hi else a)
+
+            x0a = 0
+            x1a = clamp(mid_x - s2, 1, w)
+            x0b = clamp(mid_x + s2, 0, w - 1)
+            x1b = w
+            y0a = 0
+            y1a = clamp(mid_y - s2, 1, h)
+            y0b = clamp(mid_y + s2, 0, h - 1)
+            y1b = h
+
+            return [
+                (0, x0a, y0a, x1a, y1a),
+                (1, x0b, y0a, x1b, y1a),
+                (2, x0a, y0b, x1a, y1b),
+                (3, x0b, y0b, x1b, y1b),
+            ]
+
+        def _try_make_lines_visible_in_rect(r: Rect) -> None:
+            axis = Point(x=int(r.left + r.width - 8), y=int(r.top + (r.height // 2)))
+            center = Point(x=int(r.left + (r.width // 2)), y=int(r.top + (r.height // 2)))
+            _click(axis)
+            time.sleep(0.04)
+            for _ in range(4):
+                mouse_wheel(-120)
+                time.sleep(0.03)
+            _click(center)
+            time.sleep(0.04)
+
+        base_rel: dict[str, Point] | None = None
+        base_rel_origin: tuple[int, int] | None = None
+
+        def _offset_pt(cell_rect: Rect, kind: str) -> Point:
+            kind_norm = str(kind or "").strip().lower()
+            if base_rel is not None:
+                rel = base_rel.get(kind_norm)
+                if rel is not None:
+                    return Point(x=int(cell_rect.left) + int(rel.x), y=int(cell_rect.top) + int(rel.y))
+            if kind_norm == "invest":
+                ox, oy = getattr(self._gui, "grid_invest_offset", (0.78, 0.08))
+            elif kind_norm in {"expiry", "expiration"}:
+                ox, oy = getattr(self._gui, "grid_expiry_offset", (0.78, 0.14))
+            elif kind_norm in {"expiry_option", "expiration_option", "expiryoption"}:
+                ox, oy = getattr(self._gui, "grid_expiry_option_offset", (0.70, 0.30))
+            elif kind_norm == "call":
+                ox, oy = getattr(self._gui, "grid_call_offset", (0.88, 0.62))
+            else:
+                ox, oy = getattr(self._gui, "grid_put_offset", (0.88, 0.78))
+            x = int(cell_rect.left + int(round(float(cell_rect.width) * float(ox))))
+            y = int(cell_rect.top + int(round(float(cell_rect.height) * float(oy))))
+            return Point(x=int(x), y=int(y))
+
+        def _prepare_cell_trade(cell_rect: Rect) -> None:
+            stake_text = _format_stake(self._gui.stake_value)
+            select_pt = Point(
+                x=int(cell_rect.left + int(round(float(cell_rect.width) * 0.25))),
+                y=int(cell_rect.top + int(round(float(cell_rect.height) * 0.35))),
+            )
+            invest_pt = _offset_pt(cell_rect, "invest")
+            expiry_pt = _offset_pt(cell_rect, "expiry")
+            option_pt = _offset_pt(cell_rect, "expiry_option")
+
+            _click(select_pt)
+            time.sleep(0.06)
+            _click(invest_pt)
+            time.sleep(0.05)
+            send_ctrl_a()
+            time.sleep(0.03)
+            type_text(stake_text)
+            time.sleep(0.05)
+
+            _click(expiry_pt)
+            time.sleep(0.20)
+            _click(option_pt)
+            time.sleep(0.20)
+
+        def _execute_trade_points(
+            select_pt: Point,
+            invest_pt: Point,
+            expiry_pt: Point,
+            option_pt: Point,
+            click_pt: Point,
+        ) -> None:
+            stake_text = _format_stake(self._gui.stake_value)
+            _click(select_pt)
+            time.sleep(0.06)
+            _click(invest_pt)
+            time.sleep(0.05)
+            send_ctrl_a()
+            time.sleep(0.03)
+            type_text(stake_text)
+            time.sleep(0.05)
+            _click(expiry_pt)
+            time.sleep(0.20)
+            _click(option_pt)
+            time.sleep(0.20)
+            _click(click_pt)
+
+        trade_queue = None
+        trade_cond = None
+        stop_evt = None
+        executor_thread = None
+        if allow_simul and (not self._dry_run):
+            import threading
+            from collections import deque
+
+            trade_queue = deque()
+            trade_cond = threading.Condition()
+            stop_evt = threading.Event()
+
+            def _executor() -> None:
+                assert trade_queue is not None
+                assert trade_cond is not None
+                assert stop_evt is not None
+                while not stop_evt.is_set():
+                    req = None
+                    with trade_cond:
+                        while (not trade_queue) and (not stop_evt.is_set()):
+                            trade_cond.wait(timeout=0.2)
+                        if stop_evt.is_set():
+                            break
+                        if trade_queue:
+                            req = trade_queue.popleft()
+                    if req is None:
+                        continue
+                    idx, direction, reason, select_pt, invest_pt, expiry_pt, option_pt, click_pt, created_at = req
+                    try:
+                        logger.debug(
+                            "Grid exec: cell=%d direction=%s reason=%s queued_age=%.2fs",
+                            int(idx),
+                            str(direction),
+                            str(reason),
+                            float(time.monotonic() - float(created_at)),
+                        )
+                        _execute_trade_points(select_pt, invest_pt, expiry_pt, option_pt, click_pt)
+                    except Exception:
+                        logger.exception("Grid exec falhou: cell=%d direction=%s", int(idx), str(direction))
+
+            executor_thread = threading.Thread(target=_executor, name="grid-trade-exec", daemon=True)
+            executor_thread.start()
+
+        try:
+            while True:
+                self._ensure_emergency_stop()
+                now = time.monotonic()
+                if deadline is not None and now >= float(deadline):
+                    return
+
+                roi = _grid_roi_abs()
+                if roi is None:
+                    raise RuntimeError("grid_roi não configurado (adicione gui.grid_roi no config.toml)")
+                if int(roi.width) <= 0 or int(roi.height) <= 0:
+                    raise RuntimeError("grid_roi inválido (width/height <= 0)")
+
+                frame, _, _ = ui_capturer.grab_bgr_with_origin(roi)
+                quads = _quadrants(roi)
+                origin_key = (
+                    int(roi.left),
+                    int(roi.top),
+                    int(roi.width),
+                    int(roi.height),
+                    int(getattr(self._gui, "grid_seam_px", 0) or 0),
+                    str(getattr(self._gui, "grid_split_mode", "fixed") or "fixed").strip().lower(),
+                    getattr(self._gui, "grid_mid_x_px", None),
+                    getattr(self._gui, "grid_mid_y_px", None),
+                )
+                if base_rel is None or base_rel_origin != origin_key:
+                    b_invest = getattr(self._gui, "grid_base_invest_click", None)
+                    b_expiry = getattr(self._gui, "grid_base_expiry_click", None)
+                    b_opt = getattr(self._gui, "grid_base_expiry_option_click", None)
+                    b_call = getattr(self._gui, "grid_base_call_click", None)
+                    b_put = getattr(self._gui, "grid_base_put_click", None)
+
+                    def _cell_rect_abs(x0: int, y0: int, x1: int, y1: int) -> Rect:
+                        return Rect(
+                            left=int(roi.left) + int(x0),
+                            top=int(roi.top) + int(y0),
+                            width=int(x1 - x0),
+                            height=int(y1 - y0),
+                        )
+
+                    def _contains(r: Rect, p: Point) -> bool:
+                        return (int(r.left) <= int(p.x) < int(r.left + r.width)) and (
+                            int(r.top) <= int(p.y) < int(r.top + r.height)
+                        )
+
+                    def _find_ref_idx(p: Point | None) -> int | None:
+                        if p is None:
+                            return None
+                        for q_idx, qx0, qy0, qx1, qy1 in quads:
+                            rr = _cell_rect_abs(int(qx0), int(qy0), int(qx1), int(qy1))
+                            if _contains(rr, p):
+                                return int(q_idx)
+                        return None
+
+                    ref_candidates = [
+                        _find_ref_idx(b_invest),
+                        _find_ref_idx(b_expiry),
+                        _find_ref_idx(b_opt),
+                        _find_ref_idx(b_call),
+                        _find_ref_idx(b_put),
+                    ]
+                    ref_candidates = [c for c in ref_candidates if c is not None]
+                    ref_idx = int(ref_candidates[0]) if ref_candidates else 0
+                    if ref_candidates:
+                        counts: dict[int, int] = {}
+                        for c in ref_candidates:
+                            counts[int(c)] = int(counts.get(int(c), 0)) + 1
+                        ref_idx = max(counts.items(), key=lambda kv: kv[1])[0]
+
+                    ref_rect = None
+                    for q_idx, qx0, qy0, qx1, qy1 in quads:
+                        if int(q_idx) == int(ref_idx):
+                            ref_rect = _cell_rect_abs(int(qx0), int(qy0), int(qx1), int(qy1))
+                            break
+
+                    if ref_rect is not None and b_invest is not None and b_expiry is not None and b_opt is not None and b_call is not None and b_put is not None:
+                        base_rel = {
+                            "invest": Point(x=int(b_invest.x) - int(ref_rect.left), y=int(b_invest.y) - int(ref_rect.top)),
+                            "expiry": Point(x=int(b_expiry.x) - int(ref_rect.left), y=int(b_expiry.y) - int(ref_rect.top)),
+                            "expiration": Point(x=int(b_expiry.x) - int(ref_rect.left), y=int(b_expiry.y) - int(ref_rect.top)),
+                            "expiry_option": Point(x=int(b_opt.x) - int(ref_rect.left), y=int(b_opt.y) - int(ref_rect.top)),
+                            "expiration_option": Point(x=int(b_opt.x) - int(ref_rect.left), y=int(b_opt.y) - int(ref_rect.top)),
+                            "expiryoption": Point(x=int(b_opt.x) - int(ref_rect.left), y=int(b_opt.y) - int(ref_rect.top)),
+                            "call": Point(x=int(b_call.x) - int(ref_rect.left), y=int(b_call.y) - int(ref_rect.top)),
+                            "put": Point(x=int(b_put.x) - int(ref_rect.left), y=int(b_put.y) - int(ref_rect.top)),
+                        }
+                        base_rel_origin = origin_key
+                    else:
+                        base_rel = None
+                        base_rel_origin = origin_key
+
+                for idx, x0, y0, x1, y1 in quads:
+                    pad = max(0, int(getattr(self._gui, "grid_cell_padding_px", 0) or 0))
+                    sx0 = int(x0) + int(pad)
+                    sy0 = int(y0) + int(pad)
+                    sx1 = int(x1) - int(pad)
+                    sy1 = int(y1) - int(pad)
+                    if sx1 <= sx0 or sy1 <= sy0:
+                        continue
+                    sub = frame[int(sy0) : int(sy1), int(sx0) : int(sx1)]
+                    if sub.size <= 0:
+                        continue
+                    vr = analyze_frame(sub, self._gui)
+                    if vr.price_y is None:
+                        continue
+
+                    price_y = int(vr.price_y)
+                    if vr.support_y is not None:
+                        sy = int(vr.support_y)
+                        if last_support_y[idx] is None or abs(price_y - sy) >= min_update_dist:
+                            last_support_y[idx] = sy
+                    if vr.resistance_y is not None:
+                        ry = int(vr.resistance_y)
+                        if last_resistance_y[idx] is None or abs(price_y - ry) >= min_update_dist:
+                            last_resistance_y[idx] = ry
+
+                    if prev_price_y[idx] is None:
+                        prev_price_y[idx] = price_y
+                        continue
+
+                    if now - float(last_trade_at[idx]) < float(self._gui.cooldown_seconds):
+                        prev_price_y[idx] = price_y
+                        continue
+                    if bool(self._gui.prevent_overlapping_trades) and now < float(trade_lock_until[idx]):
+                        prev_price_y[idx] = price_y
+                        continue
+
+                    action = _decide_action(
+                        int(prev_price_y[idx]),
+                        price_y,
+                        last_support_y[idx],
+                        last_resistance_y[idx],
+                        tolerance_px=int(self._gui.cross_tolerance_px),
+                        require_entry=bool(self._gui.touch_requires_entry),
+                    )
+                    prev_price_y[idx] = price_y
+
+                    if action is None:
+                        if auto_adjust and (last_support_y[idx] is None or last_resistance_y[idx] is None):
+                            if now - float(last_adjust_at[idx]) >= 1.0:
+                                last_adjust_at[idx] = now
+                                cell = Rect(
+                                    left=int(roi.left) + int(x0),
+                                    top=int(roi.top) + int(y0),
+                                    width=int(x1 - x0),
+                                    height=int(y1 - y0),
+                                )
+                                _try_make_lines_visible_in_rect(cell)
+                        continue
+
+                    direction, reason = action
+                    cell_rect = Rect(
+                        left=int(roi.left) + int(x0),
+                        top=int(roi.top) + int(y0),
+                        width=int(x1 - x0),
+                        height=int(y1 - y0),
+                    )
+                    select_pt = Point(
+                        x=int(cell_rect.left + int(round(float(cell_rect.width) * 0.25))),
+                        y=int(cell_rect.top + int(round(float(cell_rect.height) * 0.35))),
+                    )
+                    invest_pt = _offset_pt(cell_rect, "invest")
+                    expiry_pt = _offset_pt(cell_rect, "expiry")
+                    option_pt = _offset_pt(cell_rect, "expiry_option")
+                    click_pt = _offset_pt(cell_rect, direction)
+                    action_pt = "COMPRA" if str(direction) == "call" else "VENDA"
+                    logger.info("GRID cell=%d %s (%s) motivo=%s", int(idx), action_pt, str(direction), str(reason))
+                    logger.debug(
+                        "Grid pontos: cell=%d invest=%s expiry=%s expiry_opt=%s click=%s",
+                        int(idx),
+                        invest_pt,
+                        expiry_pt,
+                        option_pt,
+                        click_pt,
+                    )
+
+                    if self._dry_run:
+                        last_trade_at[idx] = now
+                        if bool(self._gui.prevent_overlapping_trades):
+                            trade_lock_until[idx] = now + float(self._gui.expiry_seconds)
+                        continue
+
+                    if allow_simul and trade_queue is not None and trade_cond is not None:
+                        last_trade_at[idx] = now
+                        if bool(self._gui.prevent_overlapping_trades):
+                            trade_lock_until[idx] = now + float(self._gui.expiry_seconds)
+                        with trade_cond:
+                            trade_queue.append(
+                                (
+                                    int(idx),
+                                    str(direction),
+                                    str(reason),
+                                    select_pt,
+                                    invest_pt,
+                                    expiry_pt,
+                                    option_pt,
+                                    click_pt,
+                                    float(now),
+                                )
+                            )
+                            trade_cond.notify()
+                        continue
+
+                    _execute_trade_points(select_pt, invest_pt, expiry_pt, option_pt, click_pt)
+                    last_trade_at[idx] = now
+                    if bool(self._gui.prevent_overlapping_trades):
+                        trade_lock_until[idx] = now + float(self._gui.expiry_seconds)
+
+                if now - float(last_log_at) >= max(0.2, float(log_interval_seconds)):
+                    last_log_at = now
+                    parts: list[str] = []
+                    for i in (0, 1, 2, 3):
+                        parts.append(
+                            f"{i}:p={prev_price_y[i]} s={last_support_y[i]} r={last_resistance_y[i]} lock={'1' if now < float(trade_lock_until[i]) else '0'}"
+                        )
+                    logger.debug("Grid status: %s", " | ".join(parts))
+
+                time.sleep(dt)
+        finally:
+            if stop_evt is not None:
+                stop_evt.set()
+            if trade_cond is not None:
+                try:
+                    with trade_cond:
+                        trade_cond.notify_all()
+                except Exception:
+                    pass
+            if executor_thread is not None:
+                try:
+                    executor_thread.join(timeout=1.5)
+                except Exception:
+                    pass
+
+    def run_multi(
+        self,
+        timeout_seconds: float = 0.0,
+    ) -> None:
+        self._ensure_emergency_stop()
+        _, ui_capturer = self._ensure_capturers()
+        assets: list[GuiMultiAssetConfig] = list(getattr(self._gui, "multi_assets", []) or [])
+        if not assets:
+            raise RuntimeError("gui.multi_assets não configurado (adicione uma lista de ROIs e botões no config.toml)")
+
+        dt = 1.0 / max(24.0, float(self._gui.fps) * float(len(assets)))
+        min_update_dist = max(0, int(self._gui.line_update_min_distance_px))
+        deadline = None if float(timeout_seconds) <= 0.0 else (time.monotonic() + float(timeout_seconds))
+
+        prev_price_y: dict[int, int | None] = {i: None for i in range(len(assets))}
+        last_support_y: dict[int, int | None] = {i: None for i in range(len(assets))}
+        last_resistance_y: dict[int, int | None] = {i: None for i in range(len(assets))}
+        last_trade_at: dict[int, float] = {i: 0.0 for i in range(len(assets))}
+        trade_lock_until: dict[int, float] = {i: 0.0 for i in range(len(assets))}
+        last_warn_at = 0.0
+
+        def _execute_asset_trade(asset: GuiMultiAssetConfig, direction: str) -> None:
+            roi = asset.roi
+            focus_pt = Point(x=int(roi.left + roi.width // 2), y=int(roi.top + roi.height // 2))
+            stake_text = _format_stake(self._gui.stake_value)
+            _click(focus_pt)
+            time.sleep(0.06)
+            _click(asset.invest_click)
+            time.sleep(0.05)
+            send_ctrl_a()
+            time.sleep(0.03)
+            type_text(stake_text)
+            time.sleep(0.05)
+            _click(asset.expiry_click)
+            time.sleep(0.20)
+            _click(asset.expiry_option_click)
+            time.sleep(0.20)
+            if str(direction) == "call":
+                _click(asset.call_click)
+            else:
+                _click(asset.put_click)
+
+        while True:
+            self._ensure_emergency_stop()
+            now = time.monotonic()
+            if deadline is not None and now >= float(deadline):
+                return
+
+            any_price = False
+            for idx, asset in enumerate(assets):
+                roi = asset.roi
+                if int(roi.width) <= 0 or int(roi.height) <= 0:
+                    continue
+                frame, _, _ = ui_capturer.grab_bgr_with_origin(roi)
+                vr = analyze_frame(frame, self._gui)
+                if vr.price_y is None:
+                    continue
+                any_price = True
+
+                price_y = int(vr.price_y)
+                if vr.support_y is not None:
+                    sy = int(vr.support_y)
+                    if last_support_y[idx] is None or abs(price_y - sy) >= min_update_dist:
+                        last_support_y[idx] = sy
+                if vr.resistance_y is not None:
+                    ry = int(vr.resistance_y)
+                    if last_resistance_y[idx] is None or abs(price_y - ry) >= min_update_dist:
+                        last_resistance_y[idx] = ry
+
+                if prev_price_y[idx] is None:
+                    prev_price_y[idx] = price_y
+                    continue
+
+                if now - float(last_trade_at[idx]) < float(self._gui.cooldown_seconds):
+                    prev_price_y[idx] = price_y
+                    continue
+                if bool(self._gui.prevent_overlapping_trades) and now < float(trade_lock_until[idx]):
+                    prev_price_y[idx] = price_y
+                    continue
+
+                action = _decide_action(
+                    int(prev_price_y[idx]),
+                    price_y,
+                    last_support_y[idx],
+                    last_resistance_y[idx],
+                    tolerance_px=int(self._gui.cross_tolerance_px),
+                    require_entry=bool(self._gui.touch_requires_entry),
+                )
+                prev_price_y[idx] = price_y
+                if action is None:
+                    continue
+
+                direction, reason = action
+                action_pt = "COMPRA" if str(direction) == "call" else "VENDA"
+                nm = str(getattr(asset, "name", "") or "").strip()
+                if nm:
+                    logger.info("MULTI idx=%d %s (%s) nome=%s motivo=%s", int(idx), action_pt, str(direction), nm, str(reason))
+                else:
+                    logger.info("MULTI idx=%d %s (%s) motivo=%s", int(idx), action_pt, str(direction), str(reason))
+
+                last_trade_at[idx] = now
+                if bool(self._gui.prevent_overlapping_trades):
+                    trade_lock_until[idx] = now + float(self._gui.expiry_seconds)
+                if self._dry_run:
+                    continue
+
+                try:
+                    _execute_asset_trade(asset, str(direction))
+                except Exception:
+                    logger.exception("Falha ao executar trade MULTI idx=%d direction=%s", int(idx), str(direction))
+
+            if (not any_price) and (now - float(last_warn_at) >= 8.0):
+                last_warn_at = now
+                logger.warning(
+                    "MULTI: sem preço detectado em nenhuma ROI. Ajuste gui.price_hsv_* / gui.min_row_coverage "
+                    "ou ative gui.price_from_resistance_mask=true."
+                )
+
+            time.sleep(dt)
+
+    def _norm_asset_text(self, s: str) -> str:
+        return "".join(ch for ch in str(s or "").upper() if ch.isalnum())
+
+    def _read_window_asset_text(self) -> tuple[str, str]:
+        try:
+            import cv2  # type: ignore[import-not-found]
+        except Exception:
+            return "", ""
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except Exception:
+            np = None  # type: ignore[assignment]
+        try:
+            import pytesseract  # type: ignore[import-not-found]
+        except Exception:
+            return "", ""
+
+        try:
+            pytesseract.pytesseract.tesseract_cmd = str(self._gui.tesseract_cmd)
+        except Exception:
+            pass
+        if not bool(self._tesseract_checked):
+            self._tesseract_checked = True
+            try:
+                _ = pytesseract.get_tesseract_version()
+                self._tesseract_ok = True
+            except Exception:
+                self._tesseract_ok = False
+        if not bool(self._tesseract_ok):
+            now = time.monotonic()
+            if now - float(self._last_tesseract_warn_at) >= 30.0:
+                self._last_tesseract_warn_at = now
+                logger.warning(
+                    "Tesseract não disponível (gui.tesseract_cmd=%s). Confirmação de ativo pode falhar.",
+                    str(self._gui.tesseract_cmd),
+                )
+            return "", ""
+
+        _, ui_capturer = self._ensure_capturers()
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+        if win is None:
+            return "", ""
+
+        def _ocr_best(img_bgr) -> tuple[str, str]:
+            h2, w2 = img_bgr.shape[:2]
+            if h2 <= 0 or w2 <= 0:
+                return "", ""
+            crops2: list[tuple[int, int, int, int]] = [
+                (0, 0, min(w2, int(round(w2 * 0.55))), min(h2, int(round(h2 * 0.55)))),
+                (0, 0, min(w2, int(round(w2 * 0.40))), min(h2, int(round(h2 * 0.40)))),
+            ]
+            best_txt2 = ""
+            best_norm2 = ""
+            for x0, y0, x1, y1 in crops2:
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                crop2 = img_bgr[int(y0) : int(y1), int(x0) : int(x1)]
+                if getattr(crop2, "size", 0) == 0:
+                    continue
+                gray = cv2.cvtColor(crop2, cv2.COLOR_BGR2GRAY)
+                gray2 = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LINEAR)
+                _, th = cv2.threshold(gray2, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                inv = 255 - th
+                th = cv2.GaussianBlur(th, (3, 3), 0)
+                inv = cv2.GaussianBlur(inv, (3, 3), 0)
+                for img in (inv, th, gray2):
+                    for psm in (7, 6, 11):
+                        try:
+                            t1 = pytesseract.image_to_string(img, config=f"--psm {int(psm)} -l eng")
+                        except Exception:
+                            t1 = ""
+                        t1 = str(t1 or "").strip()
+                        if not t1:
+                            continue
+                        n1 = self._norm_asset_text(t1)
+                        if n1:
+                            n1 = (
+                                n1.replace("0", "O")
+                                .replace("1", "I")
+                                .replace("5", "S")
+                                .replace("8", "B")
+                            )
+                        if len(n1) > len(best_norm2):
+                            best_txt2 = t1
+                            best_norm2 = n1
+            return best_txt2, best_norm2
+
+        if np is not None:
+            try:
+                tab_h = int(max(70, min(160, round(int(win.height) * 0.12))))
+                tab_rect = Rect(left=int(win.left), top=int(win.top), width=int(win.width), height=int(tab_h))
+                tab_bgr, _, _ = ui_capturer.grab_bgr_with_origin(tab_rect)
+                th, tw = tab_bgr.shape[:2]
+                if th > 0 and tw > 0:
+                    hsv = cv2.cvtColor(tab_bgr, cv2.COLOR_BGR2HSV)
+                    lower = np.array([5, 90, 120], dtype=np.uint8)
+                    upper = np.array([30, 255, 255], dtype=np.uint8)
+                    mask = cv2.inRange(hsv, lower, upper)
+                    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+                    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    best = None
+                    best_score = -1.0
+                    for c in cnts:
+                        x, y, w3, h3 = cv2.boundingRect(c)
+                        if w3 < 30 or h3 < 2:
+                            continue
+                        if y < int(th * 0.35):
+                            continue
+                        score = float(w3) + float(y) * 0.1
+                        if score > best_score:
+                            best_score = score
+                            best = (x, y, w3, h3)
+                    if best is not None:
+                        x, y, w3, h3 = best
+                        x0 = max(0, int(x) - 10)
+                        x1 = min(tw, int(x) + int(w3) + 10)
+                        y1 = min(th, int(y) + int(h3) + 4)
+                        y0 = max(0, int(y) - 70)
+                        tab_crop = tab_bgr[y0:y1, x0:x1]
+                        if tab_crop.shape[1] > 40:
+                            tab_crop = tab_crop[:, 28:]
+                        ttxt, tnorm = _ocr_best(tab_crop)
+                        if tnorm:
+                            return ttxt, tnorm
+            except Exception:
+                pass
+
+        grab_rect = win
+        if self._rel_roi is not None:
+            try:
+                dx, dy, ww, hh = self._rel_roi
+                header_h = min(int(hh), max(90, int(round(int(hh) * 0.30))))
+                grab_rect = Rect(
+                    left=int(win.left) + int(dx),
+                    top=int(win.top) + int(dy),
+                    width=int(ww),
+                    height=int(header_h),
+                )
+            except Exception:
+                grab_rect = win
+
+        bgr, _, _ = ui_capturer.grab_bgr_with_origin(grab_rect)
+        return _ocr_best(bgr)
+
+    def _wait_asset_selected(self, iq_symbol: str, timeout_seconds: float = 3.0) -> bool:
+        want = self._norm_asset_text(iq_symbol)
+        if not want:
+            return False
+        deadline = time.monotonic() + float(timeout_seconds)
+        last_raw = ""
+        last_norm = ""
+        while time.monotonic() < deadline:
+            raw, norm = self._read_window_asset_text()
+            if raw:
+                last_raw = raw
+            if norm:
+                last_norm = norm
+            if norm and want in norm:
+                return True
+            time.sleep(0.15)
+        if last_raw or last_norm:
+            logger.warning(
+                "Confirmação OCR falhou: want=%s ocr_raw=%s ocr_norm=%s",
+                want,
+                str(last_raw).replace("\n", " ").strip(),
+                str(last_norm),
+            )
+        return False
+
+    def _grab_frame_for_vision(self):
+        capturer, ui_capturer = self._ensure_capturers()
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+        if win is not None and self._rel_roi is not None:
+            dx, dy, ww, hh = self._rel_roi
+            roi = Rect(left=int(win.left) + int(dx), top=int(win.top) + int(dy), width=int(ww), height=int(hh))
+            frame, _, _ = ui_capturer.grab_bgr_with_origin(roi)
+            return frame
+        return capturer.grab_bgr()
+
+    def _chart_focus_points(self) -> tuple[Point, Point] | None:
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+        if win is None:
+            return None
+        if self._rel_roi is not None:
+            dx, dy, ww, hh = self._rel_roi
+            left = int(win.left) + int(dx)
+            top = int(win.top) + int(dy)
+            center = Point(x=int(left + int(ww) // 2), y=int(top + int(hh) // 2))
+            axis = Point(x=int(left + int(ww) - 8), y=int(top + int(hh) // 2))
+            return center, axis
+        center = Point(x=int(win.left + int(win.width) // 2), y=int(win.top + int(win.height) // 2))
+        axis = Point(x=int(win.left + int(win.width) - 30), y=int(win.top + int(win.height) // 2))
+        return center, axis
+
+    def _try_make_lines_visible(self) -> None:
+        pts = self._chart_focus_points()
+        if pts is None:
+            return
+        center, axis = pts
+        _click(axis)
+        time.sleep(0.04)
+        for _ in range(4):
+            mouse_wheel(-120)
+            time.sleep(0.03)
+        _click(center)
+        time.sleep(0.04)
+
+    def _wait_for_visual_touch(self, direction: str, timeout_seconds: float = 20.0) -> bool:
+        direction_norm = str(direction or "").strip().lower()
+        if direction_norm not in {"call", "put"}:
+            return False
+
+        tolerance_px = int(self._gui.cross_tolerance_px)
+        require_entry = bool(self._gui.touch_requires_entry)
+        min_update_dist = max(0, int(self._gui.line_update_min_distance_px))
+        dt = 1.0 / max(24.0, float(self._gui.fps) * 4.0)
+
+        deadline = time.monotonic() + float(timeout_seconds)
+        last_support_y: int | None = None
+        last_resistance_y: int | None = None
+        was_inside: bool | None = None
+        last_adjust_at = 0.0
+        stable_line_count = 0
+        stable_line_y: int | None = None
+
+        while time.monotonic() < deadline:
+            self._ensure_emergency_stop()
+            frame = self._grab_frame_for_vision()
+            vr = analyze_frame(frame, self._gui)
+            if vr.price_y is None:
+                time.sleep(dt)
+                continue
+
+            price_y = int(vr.price_y)
+            if vr.support_y is not None:
+                sy = int(vr.support_y)
+                if last_support_y is None or abs(price_y - sy) >= min_update_dist:
+                    last_support_y = sy
+            if vr.resistance_y is not None:
+                ry = int(vr.resistance_y)
+                if last_resistance_y is None or abs(price_y - ry) >= min_update_dist:
+                    last_resistance_y = ry
+
+            line_y = last_support_y if direction_norm == "call" else last_resistance_y
+            if line_y is None:
+                now = time.monotonic()
+                if now - float(last_adjust_at) >= 0.8:
+                    last_adjust_at = now
+                    self._try_make_lines_visible()
+                stable_line_count = 0
+                stable_line_y = None
+                time.sleep(dt)
+                continue
+            if stable_line_y is None:
+                stable_line_y = int(line_y)
+                stable_line_count = 1
+            else:
+                if abs(int(line_y) - int(stable_line_y)) <= max(1, tolerance_px):
+                    stable_line_count += 1
+                else:
+                    stable_line_y = int(line_y)
+                    stable_line_count = 1
+            if stable_line_count < 2:
+                time.sleep(dt)
+                continue
+
+            inside = abs(int(price_y) - int(line_y)) <= tolerance_px
+            if require_entry:
+                if was_inside is None:
+                    was_inside = inside
+                elif inside and (not was_inside):
+                    return True
+                was_inside = inside
+            else:
+                if inside:
+                    return True
+
+            time.sleep(dt)
+
+        return False
+
+    def _resolve_price_provider(self) -> str:
+        v = str(os.environ.get("ROBO_PRICE_PROVIDER") or os.environ.get("API_PRICE_PROVIDER") or "").strip()
+        if not v and not self._dotenv_loaded:
+            self._try_load_dotenv(".env")
+            v = str(os.environ.get("ROBO_PRICE_PROVIDER") or os.environ.get("API_PRICE_PROVIDER") or "").strip()
+        if v:
+            return v.lower()
+        api_cfg = getattr(self._cfg, "api", None)
+        price_cfg = getattr(api_cfg, "price", None) if api_cfg is not None else None
+        return str(getattr(price_cfg, "provider", "http") or "http").strip().lower()
+
+    def _normalize_twelvedata_symbol(self, symbol: str) -> str:
+        s = str(symbol or "").strip().upper().replace(" ", "")
+        if not s:
+            return ""
+        if "/" in s:
+            parts = [p for p in s.split("/") if p]
+            if len(parts) == 2:
+                return f"{parts[0]}/{parts[1]}"
+            return s
+        if len(s) == 6 and s.isalpha():
+            return f"{s[:3]}/{s[3:]}"
+        return s
+
+    def _normalize_yahoo_ticker(self, symbol: str) -> str:
+        t = str(symbol or "").strip().upper().replace(" ", "")
+        if not t:
+            return ""
+        if "/" in t:
+            parts = [p for p in t.split("/") if p]
+            if len(parts) == 2:
+                base, quote = parts[0], parts[1]
+                crypto = {
+                    "BTC",
+                    "ETH",
+                    "LTC",
+                    "XRP",
+                    "BCH",
+                    "ADA",
+                    "SOL",
+                    "DOGE",
+                    "DOT",
+                    "BNB",
+                    "AVAX",
+                    "LINK",
+                    "TRX",
+                    "XLM",
+                    "UNI",
+                }
+                if base in crypto or quote in crypto:
+                    t = f"{base}-{quote}"
+                else:
+                    t = f"{base}{quote}"
+        if t and ("=" not in t) and ("^" not in t) and ("-" not in t):
+            t = f"{t}=X"
+        return t
+
+    def _format_api_price(self, p: float | None) -> str:
+        if p is None:
+            return "N/A"
+        try:
+            v = float(p)
+        except Exception:
+            return "N/A"
+        av = abs(v)
+        if av >= 1000.0:
+            return f"{v:.2f}"
+        elif av >= 100.0:
+            return f"{v:.3f}"
+        return f"{v:.6f}"
+
+    def _fetch_prices_from_yahoo(self, symbols: list[str]) -> dict[str, float] | None:
+        api_cfg = getattr(self._cfg, "api", None)
+        if api_cfg is None:
+            return None
+        price_cfg = api_cfg.price
+
+        try:
+            import concurrent.futures
+            import json
+            import urllib.error
+            import urllib.parse
+            import urllib.request
+        except Exception:
+            return None
+
+        out: dict[str, float] = {}
+        ticker_by_symbol: dict[str, str] = {}
+        for s in symbols:
+            t = self._normalize_yahoo_ticker(s)
+            if t:
+                ticker_by_symbol[str(s)] = t
+
+        def _fetch_one(src_symbol: str) -> float | None:
+            ticker = ticker_by_symbol.get(src_symbol) or ""
+            if not ticker:
+                return None
+            url = "https://query1.finance.yahoo.com/v8/finance/chart/{t}".format(
+                t=urllib.parse.quote(ticker, safe="")
+            )
+            url = f"{url}?interval=1m&range=1d"
+            try:
+                req = urllib.request.Request(
+                    url,
+                    method="GET",
+                    headers={
+                        "User-Agent": "Mozilla/5.0",
+                        "Accept": "application/json,text/plain,*/*",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=float(price_cfg.timeout_seconds)) as resp:
+                    raw = resp.read()
+            except urllib.error.HTTPError as e:
+                try:
+                    code = int(getattr(e, "code", 0) or 0)
+                except Exception:
+                    code = 0
+                if code == 429:
+                    now = time.monotonic()
+                    self._api_backoff_until[f"yahoo:{src_symbol}"] = now + 30.0
+                    logger.warning("Yahoo rate limit (429) em %s, aguardando 30s", str(src_symbol))
+                return None
+            except Exception:
+                return None
+
+            try:
+                obj = json.loads(raw.decode("utf-8", errors="ignore"))
+            except Exception:
+                return None
+            closes = self._json_path_get(obj, "chart.result.0.indicators.quote.0.close")
+            if isinstance(closes, list) and closes:
+                for it in reversed(closes):
+                    if it is None:
+                        continue
+                    try:
+                        return float(it)  # type: ignore[arg-type]
+                    except Exception:
+                        continue
+            meta = self._json_path_get(obj, "chart.result.0.meta")
+            closes = self._json_path_get(obj, "chart.result.0.indicators.quote.0.close")
+            if isinstance(closes, list) and closes:
+                for it in reversed(closes):
+                    if it is None:
+                        continue
+                    try:
+                        return float(it)  # type: ignore[arg-type]
+                    except Exception:
+                        continue
+            if isinstance(meta, dict) and "regularMarketPrice" in meta:
+                try:
+                    return float(meta["regularMarketPrice"])  # type: ignore[arg-type]
+                except Exception:
+                    return None
+            return None
+
+        max_workers = max(2, min(8, int(getattr(price_cfg, "yahoo_max_workers", 6) or 6)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+            futs = {ex.submit(_fetch_one, s): s for s in ticker_by_symbol.keys()}
+            for fut in concurrent.futures.as_completed(futs):
+                src = futs.get(fut) or ""
+                try:
+                    px = fut.result()
+                except Exception:
+                    px = None
+                if src and px is not None:
+                    out[src] = float(px)
+        return out
+
+    def _run_api_loop(
+        self,
+        notify_only: bool,
+        ping_prices: bool,
+        ping_interval_seconds: float,
+        asset_step_delay_seconds: float,
+        asset_after_open_delay_seconds: float,
+        touch_timeout_seconds: float,
+    ) -> None:
+        api_cfg = getattr(self._cfg, "api", None)
+        if api_cfg is None or api_cfg.price is None or not bool(api_cfg.price.enabled):
+            raise RuntimeError("api.price.enabled precisa estar true no config.toml")
+
+        provider = self._resolve_price_provider()
+        dt = max(0.05, float(api_cfg.price.poll_interval_seconds))
+        effective_poll = float(api_cfg.price.poll_interval_seconds)
+        if provider in {"yahoo", "yahoo_finance", "yahoo-finance", "yf"}:
+            effective_poll = max(effective_poll, 2.0)
+        base_triggers = list(api_cfg.triggers)
+        base_levels = list(getattr(api_cfg, "levels", []) or [])
+        fired: set[str] = set()
+        last_fire_at: dict[str, float] = {}
+        last_fetch_at: dict[str, float] = {}
+        last_price: dict[str, float] = {}
+        prev_price: dict[str, float] = {}
+        pending_trades: list[dict] = []
+        ping_enabled = bool(ping_prices) and float(ping_interval_seconds) > 0.0
+        ping_dt = max(0.1, float(ping_interval_seconds))
+        last_ping_at = 0.0
+        last_ping_price: dict[str, float] = {}
+
+        while True:
+            self._ensure_emergency_stop()
+            start = time.perf_counter()
+            now = time.monotonic()
+
+            panel = self._panel_cfg()
+            if panel is not None:
+                poll_dt = float(getattr(panel, "levels_poll_interval_seconds", 2.0) or 2.0)
+                if now - float(self._panel_last_levels_fetch_at) >= max(0.25, poll_dt) or not self._panel_levels_cache:
+                    self._panel_last_levels_fetch_at = now
+                    try:
+                        lv = self._panel_fetch_levels()
+                    except Exception:
+                        lv = None
+                    if lv is not None:
+                        self._panel_levels_cache = lv
+                        self._panel_triggers_cache = self._expand_panel_levels_to_triggers(lv)
+
+            panel_triggers: list[ApiTriggerConfig] = []
+            if self._panel_triggers_cache:
+                for it in self._panel_triggers_cache:
+                    try:
+                        panel_triggers.append(
+                            ApiTriggerConfig(
+                                id=str(it.get("id") or "").strip(),
+                                iq_symbol=str(it.get("iq_symbol") or "").strip(),
+                                api_symbol=(str(it.get("api_symbol") or "").strip() or None),
+                                direction=str(it.get("direction") or "").strip(),
+                                condition=str(it.get("condition") or "").strip(),
+                                target_price=float(it.get("target_price")),
+                                once=bool(it.get("once")) if ("once" in it) else True,
+                                cooldown_seconds=float(it.get("cooldown_seconds")) if ("cooldown_seconds" in it) else 5.0,
+                            )
+                        )
+                    except Exception:
+                        continue
+            triggers = [*base_triggers, *panel_triggers]
+
+            watch_symbols: set[str] = set()
+            for t in triggers:
+                try:
+                    watch_symbols.add(str(t.api_symbol or t.iq_symbol))
+                except Exception:
+                    pass
+            for lv in base_levels:
+                try:
+                    watch_symbols.add(str(getattr(lv, "api_symbol", None) or getattr(lv, "iq_symbol", "")))
+                except Exception:
+                    pass
+            for lv in self._panel_levels_cache:
+                try:
+                    watch_symbols.add(str(lv.get("api_symbol") or lv.get("iq_symbol") or ""))
+                except Exception:
+                    pass
+            watch_symbols = {str(s).strip() for s in watch_symbols if str(s).strip()}
+
+            if not watch_symbols:
+                time.sleep(dt)
+                continue
+
+            if (not notify_only) and (not triggers):
+                time.sleep(dt)
+                continue
+
+            if provider in {"yahoo", "yahoo_finance", "yahoo-finance", "yf"}:
+                due: list[str] = []
+                for api_symbol in sorted(watch_symbols):
+                    fetch_at = float(last_fetch_at.get(api_symbol, 0.0))
+                    if now - fetch_at >= float(effective_poll) or api_symbol not in last_price:
+                        backoff_until = float(self._api_backoff_until.get(f"yahoo:{api_symbol}", 0.0))
+                        if now < backoff_until:
+                            continue
+                        due.append(api_symbol)
+
+                if due:
+                    batch = self._fetch_prices_from_yahoo(due) or {}
+                    for api_symbol, px in batch.items():
+                        if api_symbol in last_price:
+                            prev_price[api_symbol] = float(last_price[api_symbol])
+                        last_price[api_symbol] = float(px)
+                        last_fetch_at[api_symbol] = now
+                        if panel is not None:
+                            last_emit = float(self._panel_last_price_emit_at.get(api_symbol, 0.0))
+                            if now - last_emit >= 1.0:
+                                self._panel_last_price_emit_at[api_symbol] = now
+                                self._panel_emit("price", {"symbol": api_symbol, "price": float(px)})
+
+                    for api_symbol in due:
+                        if api_symbol in batch:
+                            continue
+                        last_warn = float(self._last_api_no_price_at.get(api_symbol, 0.0))
+                        if now - last_warn >= 10.0:
+                            self._last_api_no_price_at[api_symbol] = now
+                            logger.debug("Sem preço da API: symbol=%s provider=%s", api_symbol, provider)
+
+                if notify_only:
+                    if now - float(self._last_api_snapshot_log_at) >= 1.0:
+                        self._last_api_snapshot_log_at = now
+                        parts = [f"{s}={self._format_api_price(last_price.get(s))}" for s in sorted(watch_symbols)]
+                        logger.info("API preços: provider=%s %s", provider, " ".join(parts))
+            else:
+                for api_symbol in sorted(watch_symbols):
+                    fetch_at = float(last_fetch_at.get(api_symbol, 0.0))
+                    if now - fetch_at >= float(effective_poll) or api_symbol not in last_price:
+                        backoff_key = f"{provider}:{api_symbol}"
+                        backoff_until = float(self._api_backoff_until.get(backoff_key, 0.0))
+                        if now < backoff_until:
+                            continue
+                        px = self._fetch_price_from_api(api_symbol)
+                        if px is not None:
+                            if api_symbol in last_price:
+                                prev_price[api_symbol] = float(last_price[api_symbol])
+                            last_price[api_symbol] = float(px)
+                            last_fetch_at[api_symbol] = now
+                            if panel is not None:
+                                last_emit = float(self._panel_last_price_emit_at.get(api_symbol, 0.0))
+                                if now - last_emit >= 1.0:
+                                    self._panel_last_price_emit_at[api_symbol] = now
+                                    self._panel_emit("price", {"symbol": api_symbol, "price": float(px)})
+                            if notify_only:
+                                log_key = f"{provider}:{api_symbol}"
+                                last_plog = float(self._last_api_price_log_at.get(log_key, 0.0))
+                                if now - last_plog >= 2.0:
+                                    self._last_api_price_log_at[log_key] = now
+                                    logger.info(
+                                        "API preço: symbol=%s provider=%s price=%s", api_symbol, provider, float(px)
+                                    )
+                        else:
+                            last_warn = float(self._last_api_no_price_at.get(api_symbol, 0.0))
+                            if now - last_warn >= 10.0:
+                                if provider in {"twelvedata", "twelve_data", "twelve-data", "td"}:
+                                    sub_at = float(self._twelvedata_subscribe_at.get(api_symbol, 0.0))
+                                    if sub_at and (now - sub_at) < 6.0:
+                                        continue
+                                if provider in {"finnhub"}:
+                                    sub_at = float(self._finnhub_subscribe_at.get(api_symbol, 0.0))
+                                    if sub_at and (now - sub_at) < 6.0:
+                                        continue
+                                self._last_api_no_price_at[api_symbol] = now
+                                logger.debug(
+                                    "Sem preço da API: symbol=%s provider=%s (verifique url_template/json_path ou credenciais/env)",
+                                    api_symbol,
+                                    provider,
+                                )
+
+            if ping_enabled and (now - float(last_ping_at) >= float(ping_dt)):
+                last_ping_at = now
+                parts: list[str] = []
+                for s in sorted(watch_symbols):
+                    px = last_price.get(s)
+                    prevp = last_ping_price.get(s)
+                    if px is not None:
+                        last_ping_price[s] = float(px)
+                    delta = (float(px) - float(prevp)) if (px is not None and prevp is not None) else None
+                    fetch_age = now - float(last_fetch_at.get(s, 0.0))
+                    tick_age = None
+                    if provider in {"twelvedata", "twelve_data", "twelve-data", "td"}:
+                        tick_at = float(self._twelvedata_last_tick_at.get(s, 0.0))
+                        if tick_at > 0.0:
+                            tick_age = now - tick_at
+                    if provider in {"finnhub"}:
+                        tick_at = float(self._finnhub_last_tick_at.get(s, 0.0))
+                        if tick_at > 0.0:
+                            tick_age = now - tick_at
+                    if provider in {"iq", "iqoption", "iq_option"}:
+                        tick_at = float(self._iq_last_tick_at.get("".join(ch for ch in str(s).upper() if ch.isalnum()), 0.0))
+                        if tick_at > 0.0:
+                            tick_age = now - tick_at
+
+                    ptxt = self._format_api_price(px)
+                    dtxt = ("N/A" if delta is None else f"{delta:+.6f}")
+                    if tick_age is None:
+                        parts.append(f"{s}={ptxt} Δ{dtxt} age={fetch_age:.2f}s")
+                    else:
+                        parts.append(f"{s}={ptxt} Δ{dtxt} age={fetch_age:.2f}s tick_age={tick_age:.2f}s")
+                logger.info("API ping: provider=%s %s", provider, " ".join(parts))
+
+            if pending_trades:
+                done: list[dict] = []
+                for tr in pending_trades:
+                    try:
+                        exp_at = float(tr.get("expiry_at_monotonic") or 0.0)
+                    except Exception:
+                        exp_at = 0.0
+                    if exp_at <= 0.0 or now < exp_at:
+                        continue
+                    api_symbol = str(tr.get("api_symbol") or "")
+                    entry_price = tr.get("entry_price")
+                    if not api_symbol or entry_price is None:
+                        done.append(tr)
+                        continue
+                    px = last_price.get(api_symbol)
+                    if px is None and (now - exp_at) < 10.0:
+                        continue
+                    if px is None:
+                        done.append(tr)
+                        continue
+                    direction = str(tr.get("direction") or "").lower()
+                    result = "draw"
+                    try:
+                        if float(px) > float(entry_price):
+                            result = "win" if direction == "call" else "loss"
+                        elif float(px) < float(entry_price):
+                            result = "loss" if direction == "call" else "win"
+                    except Exception:
+                        result = "draw"
+                    stake = float(getattr(self._gui, "stake_value", 0.0) or 0.0)
+                    payout = float(getattr(self._cfg, "payout", 0.85) or 0.85)
+                    profit = 0.0
+                    if result == "win":
+                        profit = stake * payout
+                    elif result == "loss":
+                        profit = -stake
+                    tr_out = dict(tr)
+                    tr_out["close_price"] = float(px)
+                    tr_out["result"] = str(result)
+                    tr_out["profit_estimate"] = float(profit)
+                    if panel is not None:
+                        self._panel_emit("trade_result", tr_out)
+                    done.append(tr)
+                if done:
+                    pending_trades = [t for t in pending_trades if t not in done]
+
+            for t in triggers:
+                tid = str(getattr(t, "id", "") or "").strip()
+                if not tid:
+                    continue
+                if bool(t.once) and tid in fired:
+                    continue
+                if now - float(last_fire_at.get(tid, 0.0)) < float(t.cooldown_seconds):
+                    continue
+                if (not notify_only) and (not self._dry_run):
+                    if now - float(self._last_trade_at) < float(self._gui.cooldown_seconds):
+                        continue
+                    if bool(self._gui.prevent_overlapping_trades) and now < float(self._trade_lock_until):
+                        continue
+
+                api_symbol = str(t.api_symbol or t.iq_symbol)
+                px = last_price.get(api_symbol)
+                if px is None:
+                    continue
+
+                pprev = prev_price.get(api_symbol)
+                if not self._trigger_match(pprev, float(px), str(t.condition), float(t.target_price), float(api_cfg.price.touch_tolerance)):
+                    continue
+
+                logger.info(
+                    "API sinal: iq_symbol=%s api_symbol=%s direction=%s condition=%s target=%s price=%s",
+                    t.iq_symbol,
+                    api_symbol,
+                    t.direction,
+                    t.condition,
+                    self._format_api_price(float(t.target_price)),
+                    self._format_api_price(float(px)),
+                )
+                if panel is not None:
+                    self._panel_emit(
+                        "trigger_hit",
+                        {
+                            "trigger_id": tid,
+                            "iq_symbol": str(t.iq_symbol),
+                            "api_symbol": api_symbol,
+                            "direction": str(t.direction),
+                            "condition": str(t.condition),
+                            "target_price": float(t.target_price),
+                            "price": float(px),
+                        },
+                    )
+
+                if notify_only:
+                    last_fire_at[tid] = time.monotonic()
+                    if bool(t.once):
+                        fired.add(tid)
+                    continue
+
+                last_fire_at[tid] = time.monotonic()
+
+                executed = False
+                if not self._dry_run:
+                    logger.info(
+                        "API execução: sinal da API em ativo=%s preço=%s (alvo=%s) -> %s",
+                        t.iq_symbol,
+                        self._format_api_price(float(px)),
+                        self._format_api_price(float(t.target_price)),
+                        str(t.direction).upper(),
+                    )
+                    ms = _market_status(api_symbol)
+                    if bool(ms.get("known")):
+                        is_open = bool(ms.get("is_open"))
+                        mtc = ms.get("minutes_to_close")
+                        if (not is_open) or (isinstance(mtc, int) and int(mtc) <= 5):
+                            reason = "market_closed" if (not is_open) else "market_closing_soon"
+                            logger.warning(
+                                "Trade bloqueado (%s): symbol=%s now=%s mtc=%s mto=%s",
+                                reason,
+                                str(ms.get("symbol") or api_symbol),
+                                str(ms.get("now_local") or ""),
+                                str(ms.get("minutes_to_close")),
+                                str(ms.get("minutes_to_open")),
+                            )
+                            if panel is not None:
+                                self._panel_emit(
+                                    "trade_blocked",
+                                    {
+                                        "trigger_id": tid,
+                                        "iq_symbol": str(t.iq_symbol),
+                                        "api_symbol": api_symbol,
+                                        "direction": str(t.direction).lower(),
+                                        "reason": reason,
+                                        "market": ms,
+                                    },
+                                )
+                            continue
+                    tradable_iq_symbols = {
+                        str(x.iq_symbol or "").strip() for x in triggers if str(x.iq_symbol or "").strip()
+                    }
+                    single_iq_symbol = next(iter(tradable_iq_symbols)) if len(tradable_iq_symbols) == 1 else None
+                    can_skip_asset_switch = (self._gui.asset_search_click is None) and (single_iq_symbol is not None)
+                    if can_skip_asset_switch:
+                        logger.warning(
+                            "Ignorando troca de ativo (gui.asset_search_click/asset_first_result_click não configurados). "
+                            "Assumindo ativo já selecionado: %s",
+                            single_iq_symbol,
+                        )
+                    else:
+                        logger.info("API execução: abrindo ativo na IQ: %s", str(t.iq_symbol))
+                    if panel is not None:
+                        self._panel_emit(
+                            "trade_step",
+                            {"trigger_id": tid, "step": "open_asset", "iq_symbol": str(t.iq_symbol), "api_symbol": api_symbol},
+                        )
+                    try:
+                        step_delay = None
+                        if float(asset_step_delay_seconds) > 0.0:
+                            step_delay = float(asset_step_delay_seconds)
+                        self._open_asset(t.iq_symbol, step_delay_seconds=step_delay)
+                    except Exception:
+                        logger.exception("API execução: falha ao abrir/confirmar ativo na IQ: %s", str(t.iq_symbol))
+                        last_fire_at[tid] = time.monotonic()
+                        continue
+                    self._prev_price_y = None
+                    self._last_support_y = None
+                    self._last_resistance_y = None
+                    self._try_make_lines_visible()
+                    if float(asset_after_open_delay_seconds) > 0.0:
+                        time.sleep(float(asset_after_open_delay_seconds))
+                    logger.info(
+                        "API execução: aguardando toque visual na linha (%s) antes do clique",
+                        ("verde/compra" if str(t.direction).lower() == "call" else "roxa/venda"),
+                    )
+                    if panel is not None:
+                        self._panel_emit(
+                            "trade_step",
+                            {"trigger_id": tid, "step": "wait_visual_touch", "iq_symbol": str(t.iq_symbol), "api_symbol": api_symbol},
+                        )
+                    wait_timeout = float(touch_timeout_seconds) if float(touch_timeout_seconds) > 0.0 else 300.0
+                    if self._wait_for_visual_touch(str(t.direction), timeout_seconds=wait_timeout):
+                        logger.info(
+                            "API execução: toque visual confirmado, clicando %s",
+                            ("HIGHER" if str(t.direction).lower() == "call" else "LOWER"),
+                        )
+                        if panel is not None:
+                            self._panel_emit(
+                                "trade_step",
+                                {"trigger_id": tid, "step": "click_trade", "iq_symbol": str(t.iq_symbol), "api_symbol": api_symbol},
+                            )
+                        self._execute_trade(str(t.direction))
+                        executed = True
+                        now2 = time.monotonic()
+                        self._last_trade_at = now2
+                        if self._gui.prevent_overlapping_trades:
+                            self._trade_lock_until = now2 + float(self._gui.expiry_seconds)
+                        tr_id = f"{tid}:{int(time.time() * 1000)}"
+                        try:
+                            entry_px = float(px)
+                        except Exception:
+                            entry_px = None
+                        if entry_px is not None:
+                            tr = {
+                                "trade_id": tr_id,
+                                "trigger_id": tid,
+                                "iq_symbol": str(t.iq_symbol),
+                                "api_symbol": api_symbol,
+                                "direction": str(t.direction).lower(),
+                                "entry_price": float(entry_px),
+                                "entry_at_epoch": time.time(),
+                                "expiry_seconds": float(self._gui.expiry_seconds),
+                                "expiry_at_monotonic": now2 + float(self._gui.expiry_seconds),
+                            }
+                            pending_trades.append(tr)
+                            if panel is not None:
+                                self._panel_emit("trade_started", dict(tr))
+                    else:
+                        logger.warning("API execução: toque visual não confirmado a tempo; trade ignorado")
+                else:
+                    executed = True
+                if executed and bool(t.once):
+                    fired.add(tid)
+
+            elapsed = time.perf_counter() - start
+            time.sleep(max(0.0, dt - elapsed))
+
+    def _open_asset(
+        self,
+        iq_symbol: str,
+        step_delay_seconds: float | None = None,
+        stage_delay_seconds: float | None = None,
+        debug: bool = False,
+    ) -> None:
+        gui = self._gui
+        if gui.asset_search_click is None:
+            raise RuntimeError("gui.asset_search_click precisa estar configurado")
+        if getattr(gui, "asset_first_result_click", None) is None:
+            raise RuntimeError("gui.asset_first_result_click precisa estar configurado")
+
+        sym_raw = str(iq_symbol or "").strip().upper().replace(" ", "")
+        if len(sym_raw) < 3:
+            raise ValueError(f"iq_symbol inválido (muito curto): {sym_raw!r}")
+        logger.info("Abrindo ativo: %s", str(iq_symbol))
+        panel = self._panel_cfg()
+        if panel is not None:
+            self._panel_emit("trade_step", {"step": "open_asset_start", "iq_symbol": str(iq_symbol)})
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+
+        search_click = gui.asset_search_click
+        if win is not None and self._rel_asset_search_click is not None:
+            dx, dy = self._rel_asset_search_click
+            search_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+
+        step_delay = None
+        if step_delay_seconds is not None:
+            try:
+                step_delay = float(step_delay_seconds)
+            except Exception:
+                step_delay = None
+        if step_delay is not None and step_delay <= 0.0:
+            step_delay = None
+
+        stage_delay = None
+        if stage_delay_seconds is not None:
+            try:
+                stage_delay = float(stage_delay_seconds)
+            except Exception:
+                stage_delay = None
+        if stage_delay is not None and stage_delay <= 0.0:
+            stage_delay = None
+        if stage_delay is None:
+            stage_delay = 0.20
+
+        def _stage_sleep() -> None:
+            time.sleep(float(stage_delay))
+
+        def _do_click(pt: Point) -> None:
+            if step_delay is not None:
+                move_mouse(int(pt.x), int(pt.y))
+                time.sleep(float(step_delay))
+            _click(pt)
+            if step_delay is not None:
+                time.sleep(float(step_delay))
+
+        logger.info("Abrindo busca de ativo")
+        if panel is not None:
+            self._panel_emit("trade_step", {"step": "open_asset_search_click", "iq_symbol": sym_raw})
+        if debug:
+            logger.info("Debug clique search: x=%d y=%d", int(search_click.x), int(search_click.y))
+            _stage_sleep()
+        _do_click(search_click)
+        time.sleep(max(0.25, float(stage_delay)))
+        watchlist_click = getattr(gui, "asset_watchlist_click", None)
+        if watchlist_click is not None and win is not None and self._rel_asset_watchlist_click is not None:
+            dx, dy = self._rel_asset_watchlist_click
+            watchlist_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+
+        if watchlist_click is not None:
+            logger.info("Clicando na aba Watchlist")
+            if panel is not None:
+                self._panel_emit("trade_step", {"step": "open_asset_watchlist_click", "iq_symbol": sym_raw})
+            if debug:
+                logger.info("Debug clique watchlist: x=%d y=%d", int(watchlist_click.x), int(watchlist_click.y))
+                _stage_sleep()
+            _do_click(watchlist_click)
+            time.sleep(max(0.15, float(stage_delay)))
+        sym_to_type = sym_raw
+        if len(sym_raw) == 6 and sym_raw.isalpha():
+            sym_to_type = f"{sym_raw[:3]}/{sym_raw[3:]}"
+
+
+        first_click = getattr(gui, "asset_first_result_click", None)
+        if first_click is not None and win is not None and self._rel_asset_first_result_click is not None:
+            dx, dy = self._rel_asset_first_result_click
+            first_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+        if debug:
+            logger.info("Debug actions: ctrl+a then type=%s", str(sym_to_type))
+            _stage_sleep()
+        if panel is not None:
+            self._panel_emit("trade_step", {"step": "open_asset_type_symbol", "iq_symbol": sym_raw, "typed": str(sym_to_type)})
+        send_ctrl_a()
+        time.sleep(max(0.10, float(stage_delay) * 0.5))
+        logger.info("Digitando símbolo: %s", str(sym_to_type))
+        if step_delay is not None:
+            time.sleep(float(step_delay))
+        type_text(str(sym_to_type))
+        time.sleep(max(0.55, float(stage_delay) * 2.0))
+
+        if first_click is not None:
+            logger.info("Clicando no primeiro resultado")
+            if panel is not None:
+                self._panel_emit("trade_step", {"step": "open_asset_first_result_click", "iq_symbol": sym_raw})
+            if debug:
+                logger.info("Debug clique first_result: x=%d y=%d", int(first_click.x), int(first_click.y))
+                _stage_sleep()
+            _do_click(first_click)
+            time.sleep(max(0.70, float(stage_delay) * 2.0))
+
+        if debug:
+            logger.info("Debug action: escape")
+            _stage_sleep()
+        send_escape()
+        time.sleep(max(0.12, float(stage_delay) * 0.6))
+        logger.info("Ativo selecionado (sem OCR): %s", sym_raw)
+        if panel is not None:
+            self._panel_emit("trade_step", {"step": "open_asset_done", "iq_symbol": sym_raw})
+
+    def _fetch_price_from_api(self, symbol: str) -> float | None:
+        api_cfg = getattr(self._cfg, "api", None)
+        if api_cfg is None:
+            return None
+        price_cfg = api_cfg.price
+        provider = self._resolve_price_provider()
+        if provider in {"iq", "iqoption", "iq_option"}:
+            return self._fetch_price_from_iqoption(symbol)
+        if provider in {"twelvedata", "twelve_data", "twelve-data", "td"}:
+            return self._fetch_price_from_twelvedata(symbol)
+        if provider in {"finnhub"}:
+            return self._fetch_price_from_finnhub(symbol)
+        if provider in {"yahoo", "yahoo_finance", "yahoo-finance", "yf"}:
+            try:
+                import json
+                import urllib.error
+                import urllib.parse
+                import urllib.request
+            except Exception:
+                return None
+
+            ticker = str(symbol or "").strip().upper().replace(" ", "")
+            if "/" in ticker:
+                parts = [p for p in ticker.split("/") if p]
+                if len(parts) == 2:
+                    base, quote = parts[0], parts[1]
+                    crypto = {
+                        "BTC",
+                        "ETH",
+                        "LTC",
+                        "XRP",
+                        "BCH",
+                        "ADA",
+                        "SOL",
+                        "DOGE",
+                        "DOT",
+                        "BNB",
+                        "AVAX",
+                        "LINK",
+                        "TRX",
+                        "XLM",
+                        "UNI",
+                    }
+                    if base in crypto or quote in crypto:
+                        ticker = f"{base}-{quote}"
+                    else:
+                        ticker = f"{base}{quote}"
+            if ticker and ("=" not in ticker) and ("^" not in ticker) and ("-" not in ticker):
+                ticker = f"{ticker}=X"
+            if not ticker:
+                return None
+
+            url = "https://query1.finance.yahoo.com/v8/finance/chart/{t}".format(
+                t=urllib.parse.quote(ticker, safe="")
+            )
+            url = f"{url}?interval=1m&range=1d"
+            try:
+                req = urllib.request.Request(
+                    url,
+                    method="GET",
+                    headers={
+                        "User-Agent": "Mozilla/5.0",
+                        "Accept": "application/json,text/plain,*/*",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=float(price_cfg.timeout_seconds)) as resp:
+                    raw = resp.read()
+            except urllib.error.HTTPError as e:
+                try:
+                    code = int(getattr(e, "code", 0) or 0)
+                except Exception:
+                    code = 0
+                if code == 429:
+                    now = time.monotonic()
+                    backoff_key = f"{provider}:{symbol}"
+                    self._api_backoff_until[backoff_key] = now + 30.0
+                    logger.warning("Yahoo rate limit (429) em %s, aguardando 30s", str(symbol))
+                return None
+            except Exception:
+                return None
+
+            try:
+                obj = json.loads(raw.decode("utf-8", errors="ignore"))
+            except Exception:
+                return None
+
+            meta = self._json_path_get(obj, "chart.result.0.meta")
+            if isinstance(meta, dict) and "regularMarketPrice" in meta:
+                try:
+                    return float(meta["regularMarketPrice"])  # type: ignore[arg-type]
+                except Exception:
+                    return None
+            return None
+
+        url_t = str(price_cfg.url_template or "").strip()
+        if not url_t:
+            raise RuntimeError("api.price.url_template está vazio (provider=http). Configure no config.toml")
+
+        try:
+            import json
+            import urllib.parse
+            import urllib.request
+        except Exception:
+            return None
+
+        try:
+            url = url_t.format(symbol=urllib.parse.quote(str(symbol), safe=""))
+        except Exception:
+            return None
+
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=float(price_cfg.timeout_seconds)) as resp:
+                raw = resp.read()
+        except Exception:
+            return None
+
+        try:
+            obj = json.loads(raw.decode("utf-8", errors="ignore"))
+        except Exception:
+            return None
+
+        val = self._json_path_get(obj, str(price_cfg.json_path or "price"))
+        if val is None:
+            return None
+        try:
+            return float(val)  # type: ignore[arg-type]
+        except Exception:
+            return None
+
+    def _fetch_price_from_iqoption(self, symbol: str) -> float | None:
+        api_cfg = getattr(self._cfg, "api", None)
+        if api_cfg is None:
+            return None
+        price_cfg = api_cfg.price
+
+        email_env = str(getattr(price_cfg, "iq_email_env", "IQ_EMAIL") or "IQ_EMAIL").strip()
+        pass_env = str(getattr(price_cfg, "iq_password_env", "IQ_PASSWORD") or "IQ_PASSWORD").strip()
+        email = str(os.environ.get(email_env, "") or "").strip()
+        password = str(os.environ.get(pass_env, "") or "").strip()
+        if (not email or not password) and not self._dotenv_loaded:
+            self._try_load_dotenv(".env")
+            email = str(os.environ.get(email_env, "") or "").strip()
+            password = str(os.environ.get(pass_env, "") or "").strip()
+        if not email or not password:
+            raise RuntimeError(f"Defina as variáveis de ambiente {email_env} e {pass_env}")
+
+        try:
+            from iqoptionapi.api import IQOptionAPI  # type: ignore[import-not-found]
+            from iqoptionapi.constants import ACTIVES  # type: ignore[import-not-found]
+        except Exception as e:
+            raise RuntimeError("Instale iqoptionapi para usar provider=iqoption") from e
+
+        if self._iq_api is None:
+            host = "iqoption.com"
+            api = IQOptionAPI(host, email, password)
+            try:
+                api.connect()
+            except Exception as e:
+                raise RuntimeError(f"Falha ao conectar no IQ Option API: {e}") from e
+            self._iq_api = api
+
+        api = self._iq_api
+        if api is None:
+            return None
+
+        sym = str(symbol or "").strip().upper().replace(" ", "")
+        if not sym:
+            return None
+        sym = "".join(ch for ch in sym if ch.isalnum())
+        if not sym:
+            return None
+
+        active_id = None
+        try:
+            active_id = int(ACTIVES.get(sym))  # type: ignore[arg-type]
+        except Exception:
+            active_id = None
+        if active_id is None:
+            raise RuntimeError(f"Ativo não suportado pelo iqoptionapi: {sym}")
+
+        stream_key = f"candles:{sym}:1"
+        if hasattr(api, "start_candles_stream") and hasattr(api, "get_realtime_candles"):
+            if stream_key not in self._iq_api_streams:
+                try:
+                    api.start_candles_stream(active_id, 1, 1)
+                    self._iq_api_streams.add(stream_key)
+                except Exception:
+                    pass
+
+            deadline = time.monotonic() + float(getattr(price_cfg, "timeout_seconds", 2.5) or 2.5)
+            while time.monotonic() < deadline:
+                try:
+                    candles = api.get_realtime_candles(active_id, 1)
+                except Exception:
+                    candles = None
+                if isinstance(candles, dict) and candles:
+                    try:
+                        k = max(candles.keys())
+                    except Exception:
+                        k = None
+                    if k is not None:
+                        c = candles.get(k)
+                        close = None
+                        if isinstance(c, dict):
+                            close = c.get("close")
+                            if close is None:
+                                close = c.get("c")
+                        if close is not None:
+                            try:
+                                out = float(close)  # type: ignore[arg-type]
+                                self._iq_last_tick_at[sym] = time.monotonic()
+                                return out
+                            except Exception:
+                                pass
+                time.sleep(0.05)
+
+        deadline = time.monotonic() + float(getattr(price_cfg, "timeout_seconds", 2.5) or 2.5)
+        last_direct: float | None = None
+        while time.monotonic() < deadline:
+            ret = None
+            try:
+                if sym not in self._iq_api_streams:
+                    self._iq_api_streams.add(sym)
+                try:
+                    ret = api.getcandles(active_id, 1, 1, int(time.time()))
+                except TypeError:
+                    ret = api.getcandles(active_id, 1)
+            except Exception:
+                ret = None
+
+            if isinstance(ret, list) and ret:
+                try:
+                    c0 = ret[-1]
+                    if isinstance(c0, dict) and "close" in c0:
+                        last_direct = float(c0["close"])  # type: ignore[arg-type]
+                    elif isinstance(c0, (list, tuple)) and len(c0) >= 3:
+                        last_direct = float(c0[2])  # type: ignore[arg-type]
+                except Exception:
+                    pass
+
+            data = getattr(api, "candles", None)
+            candles_data = getattr(data, "candles_data", None) if data is not None else None
+            if isinstance(candles_data, list) and candles_data:
+                try:
+                    close = candles_data[-1][2]
+                    out = float(close)  # type: ignore[arg-type]
+                    self._iq_last_tick_at[sym] = time.monotonic()
+                    return out
+                except Exception:
+                    return last_direct
+            if last_direct is not None:
+                self._iq_last_tick_at[sym] = time.monotonic()
+                return last_direct
+            time.sleep(0.05)
+
+        return None
+
+    def _fetch_price_from_twelvedata(self, symbol: str) -> float | None:
+        api_cfg = getattr(self._cfg, "api", None)
+        if api_cfg is None:
+            return None
+        price_cfg = api_cfg.price
+
+        key_env = str(getattr(price_cfg, "twelvedata_api_key_env", "TWELVEDATA_API_KEY") or "TWELVEDATA_API_KEY").strip()
+        api_key = str(os.environ.get(key_env, "") or "").strip()
+        if not api_key and not self._dotenv_loaded:
+            self._try_load_dotenv(".env")
+            api_key = str(os.environ.get(key_env, "") or "").strip()
+        if not api_key:
+            raise RuntimeError(f"Defina a variável de ambiente {key_env} para usar provider=twelvedata")
+
+        sym = str(symbol or "").strip()
+        if not sym:
+            return None
+
+        try:
+            import json
+            import websocket  # type: ignore[import-not-found]
+        except Exception as e:
+            raise RuntimeError(
+                "Dependência ausente: instale 'websocket-client' (python -m pip install websocket-client) "
+                "ou rode com .\\.venv\\Scripts\\python.exe"
+            ) from e
+
+        def _on_open(ws) -> None:  # type: ignore[no-untyped-def]
+            ev = self._twelvedata_ws_open_event
+            if ev is not None:
+                ev.set()
+
+        def _on_close(ws, close_status_code, close_msg) -> None:  # type: ignore[no-untyped-def]
+            with self._twelvedata_ws_lock:
+                self._twelvedata_ws = None
+                self._twelvedata_ws_thread = None
+                self._twelvedata_ws_open_event = None
+                self._twelvedata_subscribed = set()
+                self._twelvedata_subscribe_at = {}
+                self._twelvedata_last_tick_at = {}
+                self._twelvedata_last_tick_log_at = {}
+                self._twelvedata_rest_last_fetch_at = {}
+                self._twelvedata_rest_last_log_at = {}
+                self._twelvedata_rest_last_err_log_at = {}
+                self._twelvedata_last_heartbeat_at = 0.0
+
+        def _on_error(ws, error) -> None:  # type: ignore[no-untyped-def]
+            logger.warning("Twelve Data WS erro: %s", str(error))
+
+        def _on_message(ws, message) -> None:  # type: ignore[no-untyped-def]
+            try:
+                obj = json.loads(str(message))
+            except Exception:
+                return
+            if not isinstance(obj, dict):
+                return
+
+            ev = obj.get("event")
+            if ev == "subscribe-status":
+                status = str(obj.get("status") or "").strip().lower()
+                if status and status != "ok":
+                    fails0 = obj.get("fails")
+                    if isinstance(fails0, list) and fails0:
+                        now0 = time.monotonic()
+                        for item in fails0:
+                            try:
+                                fs = str((item or {}).get("symbol") or "").strip() if isinstance(item, dict) else str(item).strip()
+                            except Exception:
+                                fs = ""
+                            if not fs:
+                                continue
+                            try:
+                                self._twelvedata_subscribed.discard(fs)
+                            except Exception:
+                                pass
+                            try:
+                                self._api_backoff_until[f"twelvedata_ws:{fs}"] = now0 + 60.0
+                            except Exception:
+                                pass
+                    logger.warning("Twelve Data WS subscribe-status: %s", str(obj))
+                    return
+                success = obj.get("success")
+                fails = obj.get("fails")
+                if isinstance(fails, list) and fails:
+                    logger.warning("Twelve Data WS subscribe falhou: %s", str(fails))
+                if isinstance(success, list) and success:
+                    logger.info("Twelve Data WS subscribe ok: %s", str(success))
+                    now1 = time.monotonic()
+                    for item in success:
+                        if not isinstance(item, dict):
+                            continue
+                        s1 = str(item.get("symbol") or "").strip()
+                        if not s1:
+                            continue
+                        self._twelvedata_subscribe_at[s1] = now1
+                return
+
+            if ev == "error" or str(obj.get("status") or "").strip().lower() == "error":
+                msg = obj.get("message") or obj.get("code") or obj
+                logger.warning("Twelve Data WS erro: %s", str(msg))
+                return
+
+            payload: object = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+            if isinstance(payload, dict) and "price" in payload and "symbol" in payload:
+                try:
+                    p = float(payload.get("price"))  # type: ignore[arg-type]
+                    s = str(payload.get("symbol") or "").strip()
+                except Exception:
+                    return
+                if s:
+                    self._twelvedata_prices[s] = p
+                    nowp = time.monotonic()
+                    prevp = float(self._twelvedata_last_tick_at.get(s, 0.0))
+                    self._twelvedata_last_tick_at[s] = nowp
+                    last_log = float(self._twelvedata_last_tick_log_at.get(s, 0.0))
+                    if nowp - last_log >= 0.2:
+                        self._twelvedata_last_tick_log_at[s] = nowp
+                        dtp = (nowp - prevp) if prevp else 0.0
+                        logger.info("Twelve Data tick: symbol=%s price=%s dt=%.3fs", s, p, dtp)
+
+        with self._twelvedata_ws_lock:
+            ws = self._twelvedata_ws
+            th = self._twelvedata_ws_thread
+            if ws is None or th is None or (not th.is_alive()):
+                url = f"wss://ws.twelvedata.com/v1/quotes/price?apikey={api_key}"
+                open_event = threading.Event()
+                self._twelvedata_ws_open_event = open_event
+                ws = websocket.WebSocketApp(
+                    url,
+                    on_open=_on_open,
+                    on_message=_on_message,
+                    on_error=_on_error,
+                    on_close=_on_close,
+                )
+                self._twelvedata_ws = ws
+
+                def _run() -> None:
+                    try:
+                        ws.run_forever(ping_interval=20, ping_timeout=10)
+                    finally:
+                        _on_close(ws, None, None)
+
+                th = threading.Thread(target=_run, daemon=True, name="twelvedata-ws")
+                self._twelvedata_ws_thread = th
+                th.start()
+
+        ev = self._twelvedata_ws_open_event
+        if ev is not None:
+            ev.wait(timeout=float(getattr(price_cfg, "timeout_seconds", 2.5) or 2.5))
+
+        now = time.monotonic()
+        ws_live = False
+        with self._twelvedata_ws_lock:
+            ws2 = self._twelvedata_ws
+            if ws2 is not None:
+                ws_live = True
+                if now - float(self._twelvedata_last_heartbeat_at) >= 10.0:
+                    try:
+                        ws2.send(json.dumps({"action": "heartbeat"}))
+                        self._twelvedata_last_heartbeat_at = now
+                    except Exception:
+                        pass
+
+                ws_backoff_until = float(self._api_backoff_until.get(f"twelvedata_ws:{sym}", 0.0))
+                if now >= ws_backoff_until and sym not in self._twelvedata_subscribed:
+                    try:
+                        ws2.send(json.dumps({"action": "subscribe", "params": {"symbols": sym}}))
+                        self._twelvedata_subscribed.add(sym)
+                        self._twelvedata_subscribe_at[sym] = now
+                    except Exception:
+                        return None
+
+            cached = self._twelvedata_prices.get(sym)
+            if cached is not None:
+                tick_at = float(self._twelvedata_last_tick_at.get(sym, 0.0))
+                tick_age = (now - tick_at) if tick_at > 0.0 else 9999.0
+                if tick_age <= 6.0:
+                    return cached
+
+            sub_at = float(self._twelvedata_subscribe_at.get(sym, 0.0))
+            if sub_at > 0.0 and (now - sub_at) < 3.0:
+                deadline_ws = time.monotonic() + 0.6
+                while time.monotonic() < deadline_ws:
+                    cached2 = self._twelvedata_prices.get(sym)
+                    if cached2 is not None:
+                        return cached2
+                    time.sleep(0.05)
+                return None
+
+            tick_at2 = float(self._twelvedata_last_tick_at.get(sym, 0.0))
+            tick_age2 = (now - tick_at2) if tick_at2 > 0.0 else None
+            if ws_live:
+                if sub_at > 0.0 and tick_age2 is None and (now - sub_at) >= 5.0:
+                    wk = f"twelvedata_ws_no_tick:{sym}"
+                    last_warn = float(self._last_api_no_price_at.get(wk, 0.0))
+                    if now - last_warn >= 10.0:
+                        self._last_api_no_price_at[wk] = now
+                        logger.warning("Twelve Data WS sem tick: symbol=%s (verifique plano/suporte do par)", sym)
+
+            if not bool(getattr(price_cfg, "twelvedata_rest_fallback", True)):
+                return None
+
+            rest_backoff_key = f"twelvedata_rest:{sym}"
+            rest_backoff_until = float(self._api_backoff_until.get(rest_backoff_key, 0.0))
+            if now < rest_backoff_until:
+                return None
+
+            last_rest_fetch = float(self._twelvedata_rest_last_fetch_at.get(sym, 0.0))
+            rest_min_interval = 1.0
+            if ws_live and (tick_age2 is None or float(tick_age2) > 6.0):
+                rest_min_interval = 15.0
+            if now - last_rest_fetch < rest_min_interval:
+                return None
+            self._twelvedata_rest_last_fetch_at[sym] = now
+
+        try:
+            import urllib.parse
+            import urllib.request
+        except Exception:
+            return None
+
+        url = "https://api.twelvedata.com/price?symbol={s}&apikey={k}".format(
+            s=urllib.parse.quote(sym, safe=""),
+            k=urllib.parse.quote(api_key, safe=""),
+        )
+
+        try:
+            req = urllib.request.Request(
+                url,
+                method="GET",
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "application/json,text/plain,*/*",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=float(price_cfg.timeout_seconds)) as resp:
+                raw = resp.read()
+        except Exception:
+            return None
+
+        try:
+            obj = json.loads(raw.decode("utf-8", errors="ignore"))
+        except Exception:
+            return None
+        if isinstance(obj, dict):
+            if str(obj.get("status") or "").strip().lower() == "error":
+                last_el = float(self._twelvedata_rest_last_err_log_at.get(sym, 0.0))
+                if now - last_el >= 30.0:
+                    self._twelvedata_rest_last_err_log_at[sym] = now
+                    msg = obj.get("message") or obj.get("code") or obj
+                    logger.warning("Twelve Data REST erro: symbol=%s msg=%s", sym, str(msg))
+                self._api_backoff_until[rest_backoff_key] = now + 15.0
+                return None
+            if "price" in obj:
+                try:
+                    p2 = float(obj["price"])  # type: ignore[arg-type]
+                except Exception:
+                    return None
+                self._twelvedata_prices[sym] = p2
+                self._twelvedata_last_tick_at[sym] = now
+                last_rl = float(self._twelvedata_rest_last_log_at.get(sym, 0.0))
+                if now - last_rl >= 5.0:
+                    self._twelvedata_rest_last_log_at[sym] = now
+                    logger.info("Twelve Data REST price: symbol=%s price=%s", sym, p2)
+                return p2
+        return None
+
+    def _normalize_finnhub_symbol(self, symbol: str) -> str:
+        s = str(symbol or "").strip().upper().replace(" ", "")
+        if not s:
+            return ""
+        if ":" in s:
+            return s
+        if "/" in s:
+            parts = [p for p in s.split("/") if p]
+            if len(parts) == 2 and len(parts[0]) == 3 and len(parts[1]) == 3 and parts[0].isalpha() and parts[1].isalpha():
+                return f"OANDA:{parts[0]}_{parts[1]}"
+            return s
+        if "_" in s:
+            parts = [p for p in s.split("_") if p]
+            if len(parts) == 2 and len(parts[0]) == 3 and len(parts[1]) == 3 and parts[0].isalpha() and parts[1].isalpha():
+                return f"OANDA:{parts[0]}_{parts[1]}"
+            return s
+        if len(s) == 6 and s.isalpha():
+            return f"OANDA:{s[:3]}_{s[3:]}"
+        return s
+
+    def _fetch_price_from_finnhub(self, symbol: str) -> float | None:
+        api_cfg = getattr(self._cfg, "api", None)
+        if api_cfg is None:
+            return None
+        price_cfg = api_cfg.price
+
+        key_env = str(getattr(price_cfg, "finnhub_api_key_env", "FINNHUB_API_KEY") or "FINNHUB_API_KEY").strip()
+        api_key = str(os.environ.get(key_env, "") or "").strip()
+        if not api_key and not self._dotenv_loaded:
+            self._try_load_dotenv(".env")
+            api_key = str(os.environ.get(key_env, "") or "").strip()
+        if not api_key:
+            raise RuntimeError(f"Defina a variável de ambiente {key_env} para usar provider=finnhub")
+
+        sym = self._normalize_finnhub_symbol(symbol)
+        if not sym:
+            return None
+
+        try:
+            import json
+            import websocket  # type: ignore[import-not-found]
+        except Exception as e:
+            raise RuntimeError(
+                "Dependência ausente: instale 'websocket-client' (python -m pip install websocket-client) "
+                "ou rode com .\\.venv\\Scripts\\python.exe"
+            ) from e
+
+        def _on_open(ws) -> None:  # type: ignore[no-untyped-def]
+            ev = self._finnhub_ws_open_event
+            if ev is not None:
+                ev.set()
+
+        def _on_close(ws, close_status_code, close_msg) -> None:  # type: ignore[no-untyped-def]
+            with self._finnhub_ws_lock:
+                self._finnhub_ws = None
+                self._finnhub_ws_thread = None
+                self._finnhub_ws_open_event = None
+                self._finnhub_subscribed = set()
+                self._finnhub_subscribe_at = {}
+                self._finnhub_last_tick_at = {}
+                self._finnhub_last_tick_log_at = {}
+                self._finnhub_rest_last_fetch_at = {}
+                self._finnhub_rest_last_log_at = {}
+                self._finnhub_rest_last_err_log_at = {}
+
+        def _on_error(ws, error) -> None:  # type: ignore[no-untyped-def]
+            logger.warning("Finnhub WS erro: %s", str(error))
+
+        def _on_message(ws, message) -> None:  # type: ignore[no-untyped-def]
+            try:
+                obj = json.loads(str(message))
+            except Exception:
+                return
+            if not isinstance(obj, dict):
+                return
+            t = str(obj.get("type") or "").strip().lower()
+            if t == "ping":
+                return
+            if t == "error":
+                msg = obj.get("message") or obj.get("code") or obj
+                logger.warning("Finnhub WS erro: %s", str(msg))
+                return
+            if t != "trade":
+                return
+            data = obj.get("data")
+            if not isinstance(data, list) or not data:
+                return
+            nowp = time.monotonic()
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    s = str(item.get("s") or "").strip()
+                    p = float(item.get("p"))  # type: ignore[arg-type]
+                except Exception:
+                    continue
+                if not s:
+                    continue
+                self._finnhub_prices[s] = p
+                prevp = float(self._finnhub_last_tick_at.get(s, 0.0))
+                self._finnhub_last_tick_at[s] = nowp
+                last_log = float(self._finnhub_last_tick_log_at.get(s, 0.0))
+                if nowp - last_log >= 0.2:
+                    self._finnhub_last_tick_log_at[s] = nowp
+                    dtp = (nowp - prevp) if prevp else 0.0
+                    logger.info("Finnhub tick: symbol=%s price=%s dt=%.3fs", s, p, dtp)
+
+        with self._finnhub_ws_lock:
+            ws = self._finnhub_ws
+            th = self._finnhub_ws_thread
+            if ws is None or th is None or (not th.is_alive()):
+                url = f"wss://ws.finnhub.io?token={api_key}"
+                open_event = threading.Event()
+                self._finnhub_ws_open_event = open_event
+                ws = websocket.WebSocketApp(
+                    url,
+                    on_open=_on_open,
+                    on_message=_on_message,
+                    on_error=_on_error,
+                    on_close=_on_close,
+                )
+                self._finnhub_ws = ws
+
+                def _run() -> None:
+                    try:
+                        ws.run_forever(ping_interval=20, ping_timeout=10)
+                    finally:
+                        _on_close(ws, None, None)
+
+                th = threading.Thread(target=_run, daemon=True, name="finnhub-ws")
+                self._finnhub_ws_thread = th
+                th.start()
+
+        ev = self._finnhub_ws_open_event
+        if ev is not None:
+            ev.wait(timeout=float(getattr(price_cfg, "timeout_seconds", 2.5) or 2.5))
+
+        now = time.monotonic()
+        ws_live = False
+        with self._finnhub_ws_lock:
+            ws2 = self._finnhub_ws
+            if ws2 is not None:
+                ws_live = True
+                ws_backoff_until = float(self._api_backoff_until.get(f"finnhub_ws:{sym}", 0.0))
+                if now >= ws_backoff_until and sym not in self._finnhub_subscribed:
+                    try:
+                        ws2.send(json.dumps({"type": "subscribe", "symbol": sym}))
+                        self._finnhub_subscribed.add(sym)
+                        self._finnhub_subscribe_at[sym] = now
+                    except Exception:
+                        return None
+
+            cached = self._finnhub_prices.get(sym)
+            if cached is not None:
+                tick_at = float(self._finnhub_last_tick_at.get(sym, 0.0))
+                tick_age = (now - tick_at) if tick_at > 0.0 else 9999.0
+                if tick_age <= 6.0:
+                    return cached
+
+            sub_at = float(self._finnhub_subscribe_at.get(sym, 0.0))
+            if sub_at > 0.0 and (now - sub_at) < 3.0:
+                deadline_ws = time.monotonic() + 0.8
+                while time.monotonic() < deadline_ws:
+                    cached2 = self._finnhub_prices.get(sym)
+                    if cached2 is not None:
+                        return cached2
+                    time.sleep(0.05)
+                return None
+
+            tick_at2 = float(self._finnhub_last_tick_at.get(sym, 0.0))
+            tick_age2 = (now - tick_at2) if tick_at2 > 0.0 else None
+            if ws_live:
+                if sub_at > 0.0 and tick_age2 is None and (now - sub_at) >= 8.0:
+                    wk = f"finnhub_ws_no_tick:{sym}"
+                    last_warn = float(self._last_api_no_price_at.get(wk, 0.0))
+                    if now - last_warn >= 10.0:
+                        self._last_api_no_price_at[wk] = now
+                        logger.warning("Finnhub WS sem tick: symbol=%s (pode não ter streaming no plano)", sym)
+
+            if not bool(getattr(price_cfg, "finnhub_rest_fallback", True)):
+                return None
+
+            rest_backoff_key = f"finnhub_rest:{sym}"
+            rest_backoff_until = float(self._api_backoff_until.get(rest_backoff_key, 0.0))
+            if now < rest_backoff_until:
+                return None
+
+            last_rest_fetch = float(self._finnhub_rest_last_fetch_at.get(sym, 0.0))
+            rest_min_interval = 1.0
+            if ws_live and (tick_age2 is None or float(tick_age2) > 6.0):
+                rest_min_interval = 15.0
+            if now - last_rest_fetch < rest_min_interval:
+                return None
+            self._finnhub_rest_last_fetch_at[sym] = now
+
+        try:
+            import urllib.error
+            import urllib.parse
+            import urllib.request
+        except Exception:
+            return None
+
+        url = "https://finnhub.io/api/v1/quote?symbol={s}&token={k}".format(
+            s=urllib.parse.quote(sym, safe=""),
+            k=urllib.parse.quote(api_key, safe=""),
+        )
+
+        try:
+            req = urllib.request.Request(
+                url,
+                method="GET",
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "application/json,text/plain,*/*",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=float(price_cfg.timeout_seconds)) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                code = int(getattr(e, "code", 0) or 0)
+            except Exception:
+                code = 0
+            if code == 429:
+                now2 = time.monotonic()
+                self._api_backoff_until[rest_backoff_key] = now2 + 30.0
+                logger.warning("Finnhub rate limit (429) em %s, aguardando 30s", sym)
+            return None
+        except Exception:
+            return None
+
+        try:
+            obj = json.loads(raw.decode("utf-8", errors="ignore"))
+        except Exception:
+            return None
+        if isinstance(obj, dict):
+            if str(obj.get("error") or "").strip():
+                last_el = float(self._finnhub_rest_last_err_log_at.get(sym, 0.0))
+                if now - last_el >= 30.0:
+                    self._finnhub_rest_last_err_log_at[sym] = now
+                    logger.warning("Finnhub REST erro: symbol=%s msg=%s", sym, str(obj.get("error")))
+                self._api_backoff_until[rest_backoff_key] = now + 15.0
+                return None
+            if "c" in obj:
+                try:
+                    p2 = float(obj["c"])  # type: ignore[arg-type]
+                except Exception:
+                    return None
+                if abs(float(p2)) <= 0.0:
+                    wk = f"finnhub_rest_zero:{sym}"
+                    last_warn = float(self._last_api_no_price_at.get(wk, 0.0))
+                    if now - last_warn >= 10.0:
+                        self._last_api_no_price_at[wk] = now
+                        logger.warning(
+                            "Finnhub REST retornou 0.0: symbol=%s (símbolo inválido ou sem suporte; ex FX: OANDA:EUR_USD)",
+                            sym,
+                        )
+                    return None
+                self._finnhub_prices[sym] = p2
+                self._finnhub_last_tick_at[sym] = now
+                last_rl = float(self._finnhub_rest_last_log_at.get(sym, 0.0))
+                if now - last_rl >= 5.0:
+                    self._finnhub_rest_last_log_at[sym] = now
+                    logger.info("Finnhub REST price: symbol=%s price=%s", sym, p2)
+                return p2
+        return None
+
+    def _json_path_get(self, obj: object, path: str) -> object | None:
+        p = str(path or "").strip()
+        if not p:
+            return None
+        cur: object = obj
+        for part in p.split("."):
+            key = part.strip()
+            if not key:
+                return None
+            if isinstance(cur, dict):
+                cur = cur.get(key)
+                continue
+            if isinstance(cur, list):
+                try:
+                    idx = int(key)
+                except Exception:
+                    return None
+                if idx < 0 or idx >= len(cur):
+                    return None
+                cur = cur[idx]
+                continue
+            return None
+        return cur
+
+    def _trigger_match(
+        self,
+        prev_price: float | None,
+        price: float,
+        condition: str,
+        target: float,
+        touch_tolerance: float,
+    ) -> bool:
+        c = str(condition or "").strip().lower()
+        tol = abs(float(touch_tolerance))
+        if c in {"touch", "cross", "hit"}:
+            p = float(price)
+            t = float(target)
+            b = p - t
+            if prev_price is None:
+                return abs(b) <= tol
+
+            a = float(prev_price) - t
+
+            if (a < -tol and b > tol) or (a > tol and b < -tol):
+                return True
+
+            if abs(b) <= tol:
+                if a < -tol:
+                    return p >= t
+                if a > tol:
+                    return p <= t
+                return True
+
+            return False
+        if c in {"gte", ">=", "above", "up"}:
+            return float(price) >= float(target)
+        if c in {"lte", "<=", "below", "down"}:
+            return float(price) <= float(target)
+        if c in {"eq", "=="}:
+            return abs(float(price) - float(target)) <= tol
+        return False
+
+    def _tick(self, support_y: int | None, resistance_y: int | None, price_y: int | None) -> None:
+        if price_y is None:
+            logger.debug("Sem preço detectado (price_y=None). Ajuste price_hsv_* ou ROI.")
+            return
+        logger.debug("Detect: price_y=%s support_y=%s resistance_y=%s", price_y, support_y, resistance_y)
+
+        min_update_dist = max(0, int(self._gui.line_update_min_distance_px))
+        if support_y is not None:
+            if self._last_support_y is None or abs(int(price_y) - int(support_y)) >= min_update_dist:
+                self._last_support_y = int(support_y)
+        if resistance_y is not None:
+            if self._last_resistance_y is None or abs(int(price_y) - int(resistance_y)) >= min_update_dist:
+                self._last_resistance_y = int(resistance_y)
+
+        now = time.monotonic()
+        if self._prev_price_y is None:
+            self._prev_price_y = price_y
+            return
+
+        if now - self._last_trade_at < float(self._gui.cooldown_seconds):
+            self._prev_price_y = price_y
+            return
+        if self._gui.prevent_overlapping_trades and now < self._trade_lock_until:
+            self._prev_price_y = price_y
+            return
+        if self._gui.alerts_enabled and self._gui.alerts_trade_only_when_alerted:
+            if now > float(self._alert_trade_until):
+                self._prev_price_y = price_y
+                return
+
+        action = _decide_action(
+            self._prev_price_y,
+            price_y,
+            self._last_support_y,
+            self._last_resistance_y,
+            tolerance_px=int(self._gui.cross_tolerance_px),
+            require_entry=bool(self._gui.touch_requires_entry),
+        )
+        self._prev_price_y = price_y
+        if action is None:
+            return
+
+        direction, reason = action
+        support_delta = None if self._last_support_y is None else int(price_y - self._last_support_y)
+        resistance_delta = None if self._last_resistance_y is None else int(price_y - self._last_resistance_y)
+        logger.info(
+            "Diagnóstico: price_y=%s support_y=%s (delta=%s) resistance_y=%s (delta=%s) tol=%s min_update_dist=%s",
+            price_y,
+            self._last_support_y,
+            support_delta,
+            self._last_resistance_y,
+            resistance_delta,
+            int(self._gui.cross_tolerance_px),
+            min_update_dist,
+        )
+        logger.info("Sinal: %s (%s)", direction, reason)
+        if self._dry_run:
+            logger.info("DRY RUN: sinal gerado, nenhum clique será executado")
+            self._last_trade_at = now
+            return
+
+        try:
+            self._execute_trade(direction)
+        except Exception:
+            logger.exception("Falha ao executar trade direction=%s", direction)
+            raise
+        self._last_trade_at = now
+        if self._gui.alerts_enabled and self._gui.alerts_trade_only_when_alerted:
+            self._alert_trade_until = 0.0
+        if self._gui.prevent_overlapping_trades:
+            self._trade_lock_until = now + float(self._gui.expiry_seconds)
+
+    def _execute_trade(self, direction: str) -> None:
+        gui = self._gui
+        direction_norm = str(direction or "").strip().lower()
+        logger.info(
+            "Executando trade: direction=%s valor=%s expiração=%ss",
+            direction_norm,
+            _format_stake(gui.stake_value),
+            int(gui.expiry_seconds),
+        )
+        panel = self._panel_cfg()
+        if panel is not None:
+            self._panel_emit(
+                "trade_step",
+                {
+                    "step": "execute_trade",
+                    "direction": direction_norm,
+                    "stake": float(gui.stake_value),
+                    "expiry_seconds": float(gui.expiry_seconds),
+                },
+            )
+
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+
+        invest_click = gui.invest_click
+        if win is not None and self._rel_invest_click is not None:
+            dx, dy = self._rel_invest_click
+            invest_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+
+        expiry_click = gui.expiry_click
+        if win is not None and self._rel_expiry_click is not None:
+            dx, dy = self._rel_expiry_click
+            expiry_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+
+        call_click = gui.call_click
+        if win is not None and self._rel_call_click is not None:
+            dx, dy = self._rel_call_click
+            call_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+
+        put_click = gui.put_click
+        if win is not None and self._rel_put_click is not None:
+            dx, dy = self._rel_put_click
+            put_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+
+        if invest_click is not None:
+            logger.info("Definindo valor: %s", _format_stake(gui.stake_value))
+            if panel is not None:
+                self._panel_emit("trade_step", {"step": "set_stake", "stake": float(gui.stake_value)})
+            _click(invest_click)
+            time.sleep(0.05)
+            send_ctrl_a()
+            time.sleep(0.03)
+            stake_text = _format_stake(gui.stake_value)
+            type_text(stake_text)
+            time.sleep(0.05)
+        else:
+            logger.warning("Valor não definido: gui.invest_click não configurado")
+
+        if expiry_click is not None:
+            if gui.expiry_auto_select:
+                logger.info("Definindo expiração (auto): %ss", int(gui.expiry_seconds))
+                if panel is not None:
+                    self._panel_emit("trade_step", {"step": "set_expiry_auto", "expiry_seconds": float(gui.expiry_seconds)})
+                _click(expiry_click)
+                time.sleep(0.25)
+                pt = self._find_expiry_option_point(gui)
+                if pt is None:
+                    option = gui.expiry_options.get(int(gui.expiry_seconds))
+                    if win is not None and self._rel_expiry_options is not None and int(gui.expiry_seconds) in self._rel_expiry_options:
+                        odx, ody = self._rel_expiry_options[int(gui.expiry_seconds)]
+                        option = Point(x=int(win.left) + int(odx), y=int(win.top) + int(ody))
+                    if option is None:
+                        logger.warning(
+                            "Não foi possível localizar a expiração por OCR e não há expiry_options configurado; mantendo expiração atual"
+                        )
+                        _click(expiry_click)
+                    else:
+                        logger.info("Selecionando expiração por expiry_options")
+                        _click(option)
+                else:
+                    logger.info("Selecionando expiração por OCR")
+                    _click(pt)
+                time.sleep(0.2)
+            else:
+                logger.info("Definindo expiração: %ss", int(gui.expiry_seconds))
+                if panel is not None:
+                    self._panel_emit("trade_step", {"step": "set_expiry", "expiry_seconds": float(gui.expiry_seconds)})
+                option = gui.expiry_options.get(int(gui.expiry_seconds))
+                if win is not None and self._rel_expiry_options is not None and int(gui.expiry_seconds) in self._rel_expiry_options:
+                    odx, ody = self._rel_expiry_options[int(gui.expiry_seconds)]
+                    option = Point(x=int(win.left) + int(odx), y=int(win.top) + int(ody))
+                if option is not None:
+                    _click(expiry_click)
+                    time.sleep(0.2)
+                    _click(option)
+                    time.sleep(0.2)
+        else:
+            logger.warning("Expiração não definida: gui.expiry_click não configurado")
+
+        if direction_norm == "call":
+            if call_click is None:
+                raise RuntimeError("gui.call_click não configurado")
+            logger.info("Clicando HIGHER (CALL)")
+            if panel is not None:
+                self._panel_emit("trade_step", {"step": "click_call"})
+            _click(call_click)
+        else:
+            if put_click is None:
+                raise RuntimeError("gui.put_click não configurado")
+            logger.info("Clicando LOWER (PUT)")
+            if panel is not None:
+                self._panel_emit("trade_step", {"step": "click_put"})
+            _click(put_click)
+
+    def _try_open_alert_asset(self) -> bool:
+        now = time.monotonic()
+        if now - float(self._last_alert_click_at) < float(self._gui.alerts_click_cooldown_seconds):
+            return False
+
+        anchor = self._find_alert_anchor_point()
+        if anchor is None:
+            return False
+
+        if self._last_alert_card_rect is not None:
+            r = self._last_alert_card_rect
+            dx = int(max(18, min(int(r.width) - 18, int(round(float(r.width) * 0.35)))))
+            dy = int(max(12, min(int(r.height) - 12, int(round(float(r.height) * 0.55)))))
+            open_pt = Point(x=int(r.left) + int(dx), y=int(r.top) + int(dy))
+        else:
+            open_pt = Point(
+                x=int(anchor.x) + int(self._gui.alerts_open_offset_x),
+                y=int(anchor.y) + int(self._gui.alerts_open_offset_y),
+            )
+        close_pt = Point(
+            x=int(anchor.x) + int(self._gui.alerts_close_offset_x),
+            y=int(anchor.y) + int(self._gui.alerts_close_offset_y),
+        )
+
+        trade_running = bool(self._gui.prevent_overlapping_trades) and now < float(self._trade_lock_until)
+        pt = open_pt
+        logger.info("Alerta detectado: anchor=%s open=%s close=%s chosen=%s", anchor, open_pt, close_pt, pt)
+        if self._dry_run:
+            self._last_alert_click_at = now
+            self._last_alert_open_pt = pt
+            self._last_alert_open_pt_at = now
+            self._alert_trade_until = max(float(self._alert_trade_until), now + float(self._gui.alerts_trade_window_seconds))
+            self._prev_price_y = None
+            self._last_support_y = None
+            self._last_resistance_y = None
+            logger.info("DRY RUN: alerta detectado, nenhum clique será executado")
+            return True
+
+        if self._last_alert_open_pt is not None:
+            dx = int(pt.x) - int(self._last_alert_open_pt.x)
+            dy = int(pt.y) - int(self._last_alert_open_pt.y)
+            if (dx * dx + dy * dy) <= (10 * 10) and (now - float(self._last_alert_open_pt_at)) < 8.0:
+                self._last_alert_click_at = now
+                return False
+
+        _click(pt)
+        self._last_alert_click_at = now
+        self._last_alert_open_pt = pt
+        self._last_alert_open_pt_at = now
+        self._alert_trade_until = max(float(self._alert_trade_until), now + float(self._gui.alerts_trade_window_seconds))
+        self._prev_price_y = None
+        self._last_support_y = None
+        self._last_resistance_y = None
+        time.sleep(max(0.0, float(self._gui.alerts_after_click_sleep_seconds)))
+        return True
+
+    def _find_alert_anchor_point(self) -> Point | None:
+        try:
+            import cv2  # type: ignore[import-not-found]
+            import numpy as np  # type: ignore[import-not-found]
+        except Exception:
+            return None
+        try:
+            import pytesseract  # type: ignore[import-not-found]
+        except Exception:
+            pytesseract = None
+        if pytesseract is not None:
+            try:
+                pytesseract.pytesseract.tesseract_cmd = str(self._gui.tesseract_cmd)
+            except Exception:
+                pass
+
+        self._last_alert_card_rect = None
+        _, ui_capturer = self._ensure_capturers()
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+        if win is not None:
+            bgr, left, top = ui_capturer.grab_bgr_with_origin(win)
+        else:
+            bgr, left, top = ui_capturer.grab_bgr_with_origin()
+        h, w = bgr.shape[:2]
+        if h <= 0 or w <= 0:
+            return None
+
+        def _anchor_from_bottom_toast_rects() -> Point | None:
+            try:
+                gray_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            except Exception:
+                return None
+
+            hh_full, ww_full = gray_full.shape[:2]
+            if ww_full <= 0 or hh_full <= 0:
+                return None
+
+            rx0 = max(0, min(int(ww_full), 36))
+            rx1 = min(int(ww_full), max(int(rx0 + 1), min(780, int(ww_full * 0.55))))
+            ry0 = max(0, min(int(hh_full), int(hh_full * 0.58)))
+            ry1 = min(int(hh_full), max(int(ry0 + 1), int(hh_full * 0.998)))
+            if rx1 <= rx0 or ry1 <= ry0:
+                return None
+
+            crop = gray_full[int(ry0) : int(ry1), int(rx0) : int(rx1)]
+            if crop.size <= 0:
+                return None
+
+            try:
+                thr = float(np.percentile(crop, 26))
+                thr = float(max(45.0, min(120.0, thr)))
+                _, dark = cv2.threshold(crop, int(thr), 255, cv2.THRESH_BINARY_INV)
+            except Exception:
+                return None
+
+            dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((9, 9), dtype=np.uint8), iterations=1)
+
+            try:
+                cnts = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                contours = cnts[0] if len(cnts) == 2 else cnts[1]
+            except Exception:
+                return None
+
+            candidates: list[tuple[int, int, int, int, float]] = []
+            for c in contours:
+                try:
+                    x, y, ww, hh = cv2.boundingRect(c)
+                    cont_area = float(cv2.contourArea(c))
+                except Exception:
+                    continue
+
+                if ww < 260 or hh < 64:
+                    continue
+                if ww > int(rx1 - rx0) or hh > 150:
+                    continue
+
+                ar = float(ww) / float(hh) if hh else 0.0
+                if ar < 2.2 or ar > 9.5:
+                    continue
+
+                rect_area = float(ww * hh)
+                if rect_area <= 0.0:
+                    continue
+                fill = cont_area / rect_area
+                if fill < 0.40:
+                    continue
+
+                roi = crop[int(y) : int(y + hh), int(x) : int(x + ww)]
+                if roi.size <= 0:
+                    continue
+
+                mean_v = float(np.mean(roi))
+                if mean_v > 150.0:
+                    continue
+                white_ratio = float(np.mean(roi > 185))
+                if white_ratio < 0.002:
+                    continue
+
+                px0 = max(0, int(x + ww - 58))
+                px1 = min(int(rx1 - rx0), int(x + ww - 10))
+                py0 = max(0, int(y + 6))
+                py1 = min(int(ry1 - ry0), int(y + 46))
+                if px1 <= px0 or py1 <= py0:
+                    continue
+                patch = crop[int(py0) : int(py1), int(px0) : int(px1)]
+                if patch.size <= 0:
+                    continue
+                try:
+                    pedges = cv2.Canny(patch, 60, 180)
+                except Exception:
+                    continue
+                s = min(int(pedges.shape[0]), int(pedges.shape[1]))
+                if s < 10:
+                    continue
+                e = pedges[:s, :s]
+                yy, xx = np.indices((s, s))
+                d1 = np.abs(xx - yy) <= 1
+                d2 = np.abs((xx + yy) - (s - 1)) <= 1
+                diag1 = int(np.count_nonzero(e[d1]))
+                diag2 = int(np.count_nonzero(e[d2]))
+                total = int(np.count_nonzero(e))
+                if diag1 < 2 or diag2 < 2 or total < 10:
+                    continue
+                diag_ratio = float(diag1 + diag2) / float(total) if total else 0.0
+                if diag_ratio < 0.26:
+                    continue
+
+                score = float(rect_area) * float(fill) * float(0.7 + min(0.35, white_ratio)) * float(0.6 + diag_ratio)
+                candidates.append((int(y), int(x), int(ww), int(hh), float(score)))
+
+            if not candidates:
+                return None
+
+            candidates.sort(key=lambda t: (-t[4], t[0]))
+            y, x, ww, hh, _ = candidates[0]
+
+            pad_x = max(16, min(28, int(hh * 0.28)))
+            pad_y = max(14, min(26, int(hh * 0.28)))
+            self._last_alert_card_rect = Rect(
+                left=int(left) + int(rx0) + int(x),
+                top=int(top) + int(ry0) + int(y),
+                width=int(ww),
+                height=int(hh),
+            )
+            close_x = int(left) + int(rx0) + int(x + ww - pad_x)
+            close_y = int(top) + int(ry0) + int(y + pad_y)
+            anchor_x = int(close_x) - int(self._gui.alerts_close_offset_x)
+            anchor_y = int(close_y) - int(self._gui.alerts_close_offset_y)
+            return Point(x=int(anchor_x), y=int(anchor_y))
+
+        def _anchor_from_bottom_toast_badges() -> Point | None:
+            try:
+                hsv_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+            except Exception:
+                return None
+
+            rx0 = max(0, min(int(w), 52))
+            rx1 = min(int(w), max(int(rx0 + 1), min(980, int(w * 0.70))))
+            ry0 = max(0, min(int(h), int(h * 0.72)))
+            ry1 = min(int(h), max(int(ry0 + 1), int(h * 0.999)))
+            if rx1 <= rx0 or ry1 <= ry0:
+                return None
+
+            roi = hsv_full[int(ry0) : int(ry1), int(rx0) : int(rx1)]
+            if roi.size <= 0:
+                return None
+
+            blue_lo = np.array([90, 55, 40], dtype=np.uint8)
+            blue_hi = np.array([140, 255, 255], dtype=np.uint8)
+            orange_lo = np.array([5, 80, 80], dtype=np.uint8)
+            orange_hi = np.array([28, 255, 255], dtype=np.uint8)
+            try:
+                blue = cv2.inRange(roi, blue_lo, blue_hi)
+                orange = cv2.inRange(roi, orange_lo, orange_hi)
+            except Exception:
+                return None
+
+            blue = cv2.morphologyEx(blue, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            blue = cv2.morphologyEx(blue, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8), iterations=1)
+            orange = cv2.morphologyEx(orange, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            orange = cv2.morphologyEx(orange, cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8), iterations=1)
+
+            try:
+                cnts = cv2.findContours(blue, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                contours = cnts[0] if len(cnts) == 2 else cnts[1]
+            except Exception:
+                return None
+
+            candidates: list[tuple[int, float, int, int, int, int]] = []
+            for c in contours:
+                try:
+                    x, y, ww, hh = cv2.boundingRect(c)
+                    a = float(cv2.contourArea(c))
+                except Exception:
+                    continue
+                if ww < 10 or hh < 10 or ww > 70 or hh > 70:
+                    continue
+                if a < 70.0 or a > 4500.0:
+                    continue
+                ar = float(ww) / float(hh) if hh else 0.0
+                if ar < 0.65 or ar > 1.75:
+                    continue
+
+                cx = int(x + (ww / 2.0))
+                cy = int(y + (hh / 2.0))
+                abs_x = int(rx0) + int(cx)
+                abs_y = int(ry0) + int(cy)
+                if abs_x < 70:
+                    continue
+                if abs_x > int(w * 0.35):
+                    continue
+                if abs_y < int(h * 0.76):
+                    continue
+
+                fill_blue = float(cv2.countNonZero(blue[int(y) : int(y + hh), int(x) : int(x + ww)])) / float(ww * hh)
+                if fill_blue < 0.38:
+                    continue
+
+                ox0 = max(0, int(x + ww - 2))
+                oy0 = max(0, int(y) - 8)
+                ox1 = min(int(rx1 - rx0), int(x + ww + 86))
+                oy1 = min(int(ry1 - ry0), int(y + hh + 8))
+                if ox1 <= ox0 or oy1 <= oy0:
+                    continue
+                orange_patch = orange[int(oy0) : int(oy1), int(ox0) : int(ox1)]
+                if orange_patch.size <= 0:
+                    continue
+                orange_count = int(cv2.countNonZero(orange_patch))
+                orange_ratio = float(orange_count) / float(orange_patch.size) if orange_patch.size else 0.0
+                if orange_count < 28 and orange_ratio < 0.006:
+                    continue
+
+                try:
+                    ocnts = cv2.findContours(orange_patch, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    ocontours = ocnts[0] if len(ocnts) == 2 else ocnts[1]
+                except Exception:
+                    continue
+                ok_orange = False
+                for oc in ocontours:
+                    try:
+                        ox, oy, oww, ohh = cv2.boundingRect(oc)
+                        oa = float(cv2.contourArea(oc))
+                    except Exception:
+                        continue
+                    if oww < 10 or ohh < 8 or oww > 95 or ohh > 44:
+                        continue
+                    orect = float(oww * ohh)
+                    if orect <= 0.0:
+                        continue
+                    ofill = oa / orect
+                    if ofill < 0.30:
+                        continue
+                    ok_orange = True
+                    break
+                if not ok_orange:
+                    continue
+
+                score = float(a) * float(0.6 + min(0.12, orange_ratio))
+                candidates.append((int(abs_y), float(score), int(abs_x), int(abs_y), int(ww), int(hh)))
+
+            if not candidates:
+                return None
+
+            candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+            _, _, abs_x, abs_y, ww, hh = candidates[0]
+
+            toast_left = int(max(0, min(int(w - 320), int(abs_x) - 34)))
+            toast_top = int(max(0, min(int(h - 90), int(abs_y) - 56)))
+            toast_w = int(min(int(w - toast_left), 560))
+            toast_h = int(min(int(h - toast_top), 130))
+            if toast_w < 300 or toast_h < 80:
+                return None
+
+            toast_patch = bgr[int(toast_top) : int(toast_top + toast_h), int(toast_left) : int(toast_left + toast_w)]
+            if toast_patch.size <= 0:
+                return None
+            try:
+                g = cv2.cvtColor(toast_patch, cv2.COLOR_BGR2GRAY)
+            except Exception:
+                return None
+            mean_v = float(np.mean(g))
+            std_v = float(np.std(g))
+            white_ratio = float(np.mean(g > 200))
+            dark_ratio = float(np.mean(g < 120))
+            if mean_v > 165.0:
+                return None
+            if std_v > 95.0:
+                return None
+            if white_ratio < 0.0015 or white_ratio > 0.30:
+                return None
+            if dark_ratio < 0.05:
+                return None
+
+            try:
+                thr = float(np.percentile(g, 35))
+                thr = float(max(60.0, min(140.0, thr)))
+                _, dark = cv2.threshold(g, int(thr), 255, cv2.THRESH_BINARY_INV)
+            except Exception:
+                return None
+            dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((9, 9), dtype=np.uint8), iterations=1)
+            try:
+                cnts = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                contours = cnts[0] if len(cnts) == 2 else cnts[1]
+            except Exception:
+                return None
+            if not contours:
+                return None
+            best = None
+            for c in contours:
+                try:
+                    x0, y0, ww0, hh0 = cv2.boundingRect(c)
+                    a0 = float(cv2.contourArea(c))
+                except Exception:
+                    continue
+                if ww0 < int(toast_w * 0.60) or hh0 < int(toast_h * 0.40):
+                    continue
+                rect0 = float(ww0 * hh0)
+                if rect0 <= 0.0:
+                    continue
+                fill0 = a0 / rect0
+                if fill0 < 0.42:
+                    continue
+                key = (rect0 * fill0, ww0)
+                if best is None or key > best[0]:
+                    best = (key, x0, y0, ww0, hh0)
+            if best is None:
+                return None
+            _, bx, by, bww, bhh = best
+            roi2 = g[int(by) : int(by + bhh), int(bx) : int(bx + bww)]
+            if roi2.size <= 0:
+                return None
+            white_ratio2 = float(np.mean(roi2 > 190))
+            if white_ratio2 < 0.0025:
+                return None
+
+            self._last_alert_card_rect = Rect(
+                left=int(left) + int(toast_left),
+                top=int(top) + int(toast_top),
+                width=int(toast_w),
+                height=int(toast_h),
+            )
+
+            close_x = int(left) + int(toast_left + toast_w - 24)
+            close_y = int(top) + int(toast_top + 22)
+            anchor_x = int(close_x) - int(self._gui.alerts_close_offset_x)
+            anchor_y = int(close_y) - int(self._gui.alerts_close_offset_y)
+            return Point(x=int(anchor_x), y=int(anchor_y))
+
+        def _anchor_from_toast_icon() -> Point | None:
+            try:
+                hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+            except Exception:
+                return None
+
+            x0 = max(0, min(int(w), 42))
+            x1 = max(x0 + 1, min(int(w), int(w * 0.42)))
+            y0 = max(0, min(int(h), int(h * 0.18)))
+            y1 = max(y0 + 1, min(int(h), int(h * 0.995)))
+
+            roi = hsv[int(y0) : int(y1), int(x0) : int(x1)]
+            if roi.size <= 0:
+                return None
+
+            lo = np.array(self._gui.alerts_icon_hsv_lower, dtype=np.uint8)
+            hi = np.array(self._gui.alerts_icon_hsv_upper, dtype=np.uint8)
+            try:
+                mask = cv2.inRange(roi, lo, hi)
+            except Exception:
+                return None
+
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8), iterations=1)
+
+            try:
+                cnts = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                contours = cnts[0] if len(cnts) == 2 else cnts[1]
+            except Exception:
+                return None
+
+            candidates: list[tuple[int, int, int, int, float]] = []
+            for c in contours:
+                try:
+                    x, y, ww, hh = cv2.boundingRect(c)
+                    a = float(cv2.contourArea(c))
+                except Exception:
+                    continue
+                if a < float(self._gui.alerts_min_area_px):
+                    continue
+                if ww < 12 or hh < 12 or ww > 60 or hh > 60:
+                    continue
+                ar = float(ww) / float(hh) if hh else 0.0
+                if ar < 0.70 or ar > 1.45:
+                    continue
+                rect_area = float(ww * hh)
+                if rect_area <= 0.0:
+                    continue
+                fill = a / rect_area
+                if fill < 0.35:
+                    continue
+
+                score = float(a) * float(fill)
+                candidates.append((int(x), int(y), int(ww), int(hh), float(score)))
+
+            if not candidates:
+                return None
+
+            candidates.sort(key=lambda t: (t[1], -t[4]))
+            x, y, ww, hh, _ = candidates[0]
+
+            icon_cx = int(x + ww / 2)
+            icon_cy = int(y + hh / 2)
+            abs_icon_x = int(x0) + int(icon_cx)
+            abs_icon_y = int(y0) + int(icon_cy)
+
+            vx0 = int(x0) + int(x) + int(ww) + 8
+            vy0 = int(abs_icon_y) - 45
+            vx1 = int(vx0) + 360
+            vy1 = int(vy0) + 90
+            vx0 = max(0, min(int(w - 1), int(vx0)))
+            vy0 = max(0, min(int(h - 1), int(vy0)))
+            vx1 = max(vx0 + 1, min(int(w), int(vx1)))
+            vy1 = max(vy0 + 1, min(int(h), int(vy1)))
+
+            patch = bgr[int(vy0) : int(vy1), int(vx0) : int(vx1)]
+            if patch.size <= 0:
+                return None
+            try:
+                gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+            except Exception:
+                return None
+
+            mean_v = float(np.mean(gray))
+            std_v = float(np.std(gray))
+            white_ratio = float(np.mean(gray > 205))
+            dark_ratio = float(np.mean(gray < 85))
+            if mean_v > 135.0:
+                return None
+            if std_v > 75.0:
+                return None
+            if white_ratio < 0.003 or white_ratio > 0.28:
+                return None
+            if dark_ratio < 0.20:
+                return None
+
+            card_left_px = max(0, int(x0) + int(x) - 18)
+            card_right_px = min(int(w), int(vx1) + 18)
+            card_top_px = max(0, int(vy0) - 8)
+            card_bot_px = min(int(h), int(vy1) + 8)
+            card_w = int(card_right_px - card_left_px)
+            card_h = int(card_bot_px - card_top_px)
+            if card_w > 80 and card_h > 50:
+                self._last_alert_card_rect = Rect(
+                    left=int(left) + int(card_left_px),
+                    top=int(top) + int(card_top_px),
+                    width=int(card_w),
+                    height=int(card_h),
+                )
+
+            return Point(x=int(left) + int(abs_icon_x), y=int(top) + int(abs_icon_y))
+
+        def _norm(w: str) -> str:
+            return "".join(ch for ch in w.lower() if ("a" <= ch <= "z"))
+
+        def _has_price(w: str) -> bool:
+            n = _norm(w)
+            return n.startswith("pric") or n == "price"
+
+        def _has_reached(w: str) -> bool:
+            n = _norm(w)
+            return "reach" in n or n.startswith("reac")
+
+        def _try_data(img, psm: int):
+            if pytesseract is None:
+                return None
+            try:
+                return pytesseract.image_to_data(
+                    img, output_type=pytesseract.Output.DICT, config=f"--psm {int(psm)} -l eng"
+                )
+            except Exception:
+                return None
+
+        def _scan_box(x0: int, y0: int, x1: int, y1: int) -> Point | None:
+            if x1 <= x0 or y1 <= y0:
+                return None
+            if pytesseract is None:
+                return None
+
+            crop = bgr[y0:y1, x0:x1]
+            try:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            except Exception:
+                return None
+            gray = cv2.GaussianBlur(gray, (3, 3), 0)
+            scale = 3.0
+
+            _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            inv = 255 - th
+            adap = cv2.adaptiveThreshold(
+                gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 5
+            )
+            adap_inv = 255 - adap
+
+            candidates_imgs = [inv, th, adap_inv, adap]
+            best = None
+
+            for base in candidates_imgs:
+                img = cv2.resize(base, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+                img = cv2.morphologyEx(img, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8), iterations=1)
+                for psm in (6, 11, 12):
+                    data = _try_data(img, psm)
+                    if not isinstance(data, dict):
+                        continue
+
+                    n = len(data.get("text", []))
+                    words: list[tuple[int, int, int, int, bool, bool, float]] = []
+                    for i in range(n):
+                        wraw = str(data["text"][i]).strip()
+                        if not wraw:
+                            continue
+                        is_price = _has_price(wraw)
+                        is_reached = _has_reached(wraw)
+                        if not (is_price or is_reached):
+                            continue
+                        try:
+                            x = int(data["left"][i])
+                            y = int(data["top"][i])
+                            ww = int(data["width"][i])
+                            hh = int(data["height"][i])
+                        except Exception:
+                            continue
+                        try:
+                            conf = float(data.get("conf", ["0"])[i])
+                        except Exception:
+                            conf = 0.0
+                        words.append((x, y, x + ww, y + hh, is_price, is_reached, conf))
+
+                    if not words:
+                        continue
+
+                    has_price_any = any(w[4] for w in words)
+                    has_reached_any = any(w[5] for w in words)
+                    if not (has_price_any and has_reached_any):
+                        continue
+
+                    img_h = int(img.shape[0]) if hasattr(img, "shape") else 0
+                    y_tol = max(10, int(img_h * 0.04))
+
+                    best_pair = None
+                    for (x0a, y0a, x1a, y1a, pa, ra, ca) in words:
+                        if not pa:
+                            continue
+                        yca = int((y0a + y1a) / 2)
+                        xa = int((x0a + x1a) / 2)
+                        for (x0b, y0b, x1b, y1b, pb, rb, cb) in words:
+                            if not rb:
+                                continue
+                            ycb = int((y0b + y1b) / 2)
+                            if abs(yca - ycb) > y_tol:
+                                continue
+                            xb = int((x0b + x1b) / 2)
+                            dx = abs(xa - xb)
+                            dy = abs(yca - ycb)
+                            score = (min(y0a, y0b), dy, dx, -(ca + cb))
+                            if best_pair is None or score < best_pair[0]:
+                                best_pair = (score, x0a, y0a, x1a, y1a, x0b, y0b, x1b, y1b, ca + cb)
+
+                    if best_pair is None:
+                        continue
+
+                    _, x0a, y0a, x1a, y1a, x0b, y0b, x1b, y1b, conf_sum = best_pair
+                    bx0 = min(int(x0a), int(x0b))
+                    by0 = min(int(y0a), int(y0b))
+                    bx1 = max(int(x1a), int(x1b))
+                    by1 = max(int(y1a), int(y1b))
+                    best_item = (int(by0), -float(conf_sum), int(bx0), int(by0), int(bx1), int(by1))
+                    if best is None or best_item < best:
+                        best = best_item
+
+            if best is None:
+                return None
+
+            _, _, bx0, by0, bx1, by1 = best
+            cx = int(((bx0 + bx1) / 2.0) / scale)
+            cy = int(((by0 + by1) / 2.0) / scale)
+            return Point(x=int(left) + int(x0) + int(cx), y=int(top) + int(y0) + int(cy))
+
+        def _anchor_from_icon_and_text(rx0: int, ry0: int, rx1: int, ry1: int) -> Point | None:
+            if rx1 <= rx0 or ry1 <= ry0:
+                return None
+            crop = bgr[ry0:ry1, rx0:rx1]
+            try:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            except Exception:
+                return None
+            try:
+                hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            except Exception:
+                return None
+
+            cw = int(crop.shape[1])
+            ch = int(crop.shape[0])
+            if cw <= 0 or ch <= 0:
+                return None
+
+            try:
+                l0, l1, l2 = self._gui.alerts_icon_hsv_lower
+                u0, u1, u2 = self._gui.alerts_icon_hsv_upper
+                lower = np.array([int(l0), int(l1), int(l2)], dtype=np.uint8)
+                upper = np.array([int(u0), int(u1), int(u2)], dtype=np.uint8)
+            except Exception:
+                lower = np.array([5, 70, 80], dtype=np.uint8)
+                upper = np.array([25, 255, 255], dtype=np.uint8)
+
+            icon_mask = cv2.inRange(hsv, lower, upper)
+            try:
+                smin = 55
+                vmin = 30
+                red1 = cv2.inRange(
+                    hsv,
+                    np.array([0, smin, vmin], dtype=np.uint8),
+                    np.array([12, 255, 255], dtype=np.uint8),
+                )
+                red2 = cv2.inRange(
+                    hsv, np.array([170, smin, vmin], dtype=np.uint8), np.array([180, 255, 255], dtype=np.uint8)
+                )
+                orange = cv2.inRange(
+                    hsv,
+                    np.array([0, smin, vmin], dtype=np.uint8),
+                    np.array([40, 255, 255], dtype=np.uint8),
+                )
+                icon_mask = cv2.bitwise_or(icon_mask, cv2.bitwise_or(orange, cv2.bitwise_or(red1, red2)))
+            except Exception:
+                pass
+            icon_mask = cv2.morphologyEx(icon_mask, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            icon_mask = cv2.morphologyEx(icon_mask, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8), iterations=1)
+
+            try:
+                cnts = cv2.findContours(icon_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                contours = cnts[0] if len(cnts) == 2 else cnts[1]
+            except Exception:
+                return None
+
+            candidates: list[tuple[int, int, int]] = []
+            for c in contours:
+                try:
+                    cont_area = float(cv2.contourArea(c))
+                except Exception:
+                    continue
+                if cont_area < 25.0 or cont_area > 2600.0:
+                    continue
+                try:
+                    (fx, fy), fr = cv2.minEnclosingCircle(c)
+                except Exception:
+                    continue
+                r = float(fr)
+                if r < 3.5 or r > 22.0:
+                    continue
+                cx = int(fx)
+                cy = int(fy)
+                if cx < 0 or cy < 0 or cx >= cw or cy >= ch:
+                    continue
+                circle_area = float(3.141592653589793 * r * r)
+                if circle_area <= 0.0:
+                    continue
+                fill = float(cont_area) / float(circle_area)
+                if fill < 0.25:
+                    continue
+
+                x0p = max(0, int(cx) - int(r) - 2)
+                x1p = min(cw, int(cx) + int(r) + 2)
+                y0p = max(0, int(cy) - int(r) - 2)
+                y1p = min(ch, int(cy) + int(r) + 2)
+                patch = gray[y0p:y1p, x0p:x1p]
+                if patch.size <= 0:
+                    continue
+                yy, xx = np.indices(patch.shape)
+                ox = int(cx) - int(x0p)
+                oy = int(cy) - int(y0p)
+                inside = ((xx - ox) * (xx - ox) + (yy - oy) * (yy - oy)) <= int((r * 0.95) * (r * 0.95))
+                bright_inside = float(np.mean((patch >= 190) & inside))
+                if bright_inside < 0.002 or bright_inside > 0.35:
+                    continue
+
+                x0t = min(cw, max(0, int(cx) + int(r) + 6))
+                x1t = min(cw, max(0, int(cx) + int(r) + 320))
+                y0t = max(0, int(cy) - 25)
+                y1t = min(ch, int(cy) + 55)
+                if x1t <= x0t or y1t <= y0t:
+                    continue
+                text_area = gray[y0t:y1t, x0t:x1t]
+                if text_area.size <= 0:
+                    continue
+                bright_text = float(np.mean(text_area >= 180))
+                if bright_text < 0.006:
+                    continue
+
+                x0b = max(0, int(cx) - int(r) - 6)
+                x1b = min(cw, int(cx) + int(r) + 340)
+                y0b = max(0, int(cy) - 35)
+                y1b = min(ch, int(cy) + 75)
+                if x1b <= x0b or y1b <= y0b:
+                    continue
+                bg_area = gray[y0b:y1b, x0b:x1b]
+                if bg_area.size <= 0:
+                    continue
+                bg_mean = float(np.mean(bg_area))
+                if bg_mean < 15.0 or bg_mean > 155.0:
+                    continue
+
+                candidates.append((int(cy), int(cx), int(max(1.0, r))))
+
+            if not candidates:
+                return None
+
+            candidates.sort(key=lambda t: (t[0], t[1]))
+            if len(candidates) < 3:
+                return None
+            for cy, cx, r in candidates[2:]:
+                y0s = max(0, int(cy) - 30)
+                y1s = min(ch, int(cy) + 30)
+                x0s = min(cw, max(0, int(cx) + int(r) + 140))
+                x1s = min(cw, max(0, int(cx) + int(r) + 460))
+                if int(x1s - x0s) < 60:
+                    x0s = max(0, int(cw * 0.55))
+                    x1s = cw
+                if x1s <= x0s or y1s <= y0s:
+                    continue
+                strip = gray[y0s:y1s, x0s:x1s]
+                if strip.size <= 0:
+                    continue
+                try:
+                    _, sth = cv2.threshold(strip, 120, 255, cv2.THRESH_BINARY)
+                except Exception:
+                    continue
+                sth = cv2.morphologyEx(sth, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
+                try:
+                    cnts = cv2.findContours(sth, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    sc = cnts[0] if len(cnts) == 2 else cnts[1]
+                except Exception:
+                    continue
+                strip_w = int(strip.shape[1])
+                best_x: tuple[int, int] | None = None
+                for c in sc:
+                    try:
+                        x, y, ww, hh = cv2.boundingRect(c)
+                    except Exception:
+                        continue
+                    if ww < 8 or hh < 8 or ww > 26 or hh > 26:
+                        continue
+                    if int(x + ww) < int(strip_w - 35):
+                        continue
+                    ar = float(ww) / float(hh) if hh else 0.0
+                    if ar < 0.6 or ar > 1.7:
+                        continue
+                    if int(x) < int(strip.shape[1] * 0.55):
+                        continue
+                    px0 = max(0, int(x) - 2)
+                    px1 = min(int(strip.shape[1]), int(x + ww + 2))
+                    py0 = max(0, int(y) - 2)
+                    py1 = min(int(strip.shape[0]), int(y + hh + 2))
+                    p = strip[py0:py1, px0:px1]
+                    if p.size <= 0:
+                        continue
+                    try:
+                        edges = cv2.Canny(p, 60, 180)
+                    except Exception:
+                        continue
+                    s = min(int(edges.shape[0]), int(edges.shape[1]))
+                    if s < 10:
+                        continue
+                    e = edges[:s, :s]
+                    yy, xx = np.indices((s, s))
+                    d1 = np.abs(xx - yy) <= 1
+                    d2 = np.abs((xx + yy) - (s - 1)) <= 1
+                    diag1 = int(np.count_nonzero(e[d1]))
+                    diag2 = int(np.count_nonzero(e[d2]))
+                    total = int(np.count_nonzero(e))
+                    if diag1 < 3 or diag2 < 3 or total < 10:
+                        continue
+                    diag_ratio = float(diag1 + diag2) / float(total) if total else 0.0
+                    if diag_ratio < 0.35:
+                        continue
+                    cx2 = int(x + (ww / 2.0))
+                    cy2 = int(y + (hh / 2.0))
+                    cand = (int(cx2), int(cy2))
+                    if best_x is None or cand[0] > best_x[0]:
+                        best_x = cand
+
+                if best_x is None:
+                    continue
+
+                close_cx = int(x0s) + int(best_x[0])
+                close_cy = int(y0s) + int(best_x[1])
+                close_x = int(left) + int(rx0) + int(close_cx)
+                close_y = int(top) + int(ry0) + int(close_cy)
+                anchor_x = int(close_x) - int(self._gui.alerts_close_offset_x)
+                anchor_y = int(close_y) - int(self._gui.alerts_close_offset_y)
+                return Point(x=int(anchor_x), y=int(anchor_y))
+
+            return None
+
+        def _anchor_from_close_x(rx0: int, ry0: int, rx1: int, ry1: int) -> Point | None:
+            if rx1 <= rx0 or ry1 <= ry0:
+                return None
+            crop = bgr[ry0:ry1, rx0:rx1]
+            try:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            except Exception:
+                return None
+
+            cw = int(crop.shape[1])
+            ch = int(crop.shape[0])
+            if cw <= 0 or ch <= 0:
+                return None
+
+            try:
+                edges = cv2.Canny(gray, 40, 140)
+            except Exception:
+                return None
+            edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            try:
+                cnts = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                contours = cnts[0] if len(cnts) == 2 else cnts[1]
+            except Exception:
+                return None
+
+            candidates: list[tuple[int, int, int, int, float, float, float]] = []
+            for c in contours:
+                try:
+                    x, y, ww, hh = cv2.boundingRect(c)
+                except Exception:
+                    continue
+                if ww < 9 or hh < 9 or ww > 52 or hh > 52:
+                    continue
+                if int(x) < int(cw * 0.55):
+                    continue
+                ar = float(ww) / float(hh) if hh else 0.0
+                if ar < 0.65 or ar > 1.6:
+                    continue
+
+                px0 = max(0, int(x) - 2)
+                px1 = min(cw, int(x + ww + 2))
+                py0 = max(0, int(y) - 2)
+                py1 = min(ch, int(y + hh + 2))
+                p = edges[py0:py1, px0:px1]
+                if p.size <= 0:
+                    continue
+                s = min(int(p.shape[0]), int(p.shape[1]))
+                if s < 10:
+                    continue
+                e = p[:s, :s]
+                yy, xx = np.indices((s, s))
+                d1 = np.abs(xx - yy) <= 1
+                d2 = np.abs((xx + yy) - (s - 1)) <= 1
+                diag1 = int(np.count_nonzero(e[d1]))
+                diag2 = int(np.count_nonzero(e[d2]))
+                total = int(np.count_nonzero(e))
+                if diag1 < 3 or diag2 < 3 or total < 10:
+                    continue
+                diag_ratio = float(diag1 + diag2) / float(total) if total else 0.0
+                if diag_ratio < 0.30:
+                    continue
+                cx0 = max(0, int(x) - min(520, max(240, int(cw * 0.95))))
+                cx1 = min(cw, int(x + ww + 22))
+                cy0 = max(0, int(y) - 10)
+                cy1 = min(ch, int(y + hh + 105))
+                if cx1 <= cx0 or cy1 <= cy0:
+                    continue
+                card_roi = gray[cy0:cy1, cx0:cx1]
+                if card_roi.size <= 0:
+                    continue
+                dark_ratio = float(np.mean(card_roi < 135))
+                white_ratio = float(np.mean(card_roi > 185))
+                if dark_ratio < 0.10:
+                    continue
+                if white_ratio < 0.0015:
+                    continue
+
+                candidates.append((int(y), int(x), int(ww), int(hh), float(diag_ratio), float(dark_ratio), float(white_ratio)))
+
+            if not candidates:
+                return None
+            centers: list[tuple[int, int, int, int, float, float, float]] = []
+            for y, x, ww, hh, diag_ratio, dark_ratio, white_ratio in candidates:
+                cx = int(x + (ww / 2.0))
+                cy = int(y + (hh / 2.0))
+                centers.append((int(cy), int(cx), int(y), int(x), float(diag_ratio), float(dark_ratio), float(white_ratio)))
+            centers.sort(key=lambda t: (t[1], t[0]))
+
+            groups: list[list[tuple[int, int, int, int, float, float, float]]] = []
+            for it in centers:
+                if not groups:
+                    groups.append([it])
+                    continue
+                if abs(int(it[1]) - int(groups[-1][-1][1])) <= 22:
+                    groups[-1].append(it)
+                else:
+                    groups.append([it])
+
+            best_group = None
+            best_key = None
+            for g in groups:
+                if len(g) < 3:
+                    continue
+                ys = [int(t[0]) for t in g]
+                if (max(ys) - min(ys)) < 60:
+                    continue
+                g_sorted = sorted(g, key=lambda t: t[0])
+                key = (len(g_sorted), -int(g_sorted[0][0]))
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_group = g_sorted
+
+            pick = None
+            if best_group is not None:
+                pick = best_group[2]
+            else:
+                return None
+
+            cy, cx, y, x, _, _, _ = pick
+            close_x = int(left) + int(rx0) + int(cx)
+            close_y = int(top) + int(ry0) + int(cy)
+            anchor_x = int(close_x) - int(self._gui.alerts_close_offset_x)
+            anchor_y = int(close_y) - int(self._gui.alerts_close_offset_y)
+
+            cx_abs = int(rx0) + int(cx)
+            cy_abs = int(ry0) + int(cy)
+            card_left_px = max(0, int(cx_abs) - 520)
+            card_right_px = min(int(w), int(cx_abs) + 30)
+            card_top_px = max(0, int(cy_abs) - 34)
+            card_bot_px = min(int(h), int(card_top_px) + 156)
+            card_w = int(card_right_px - card_left_px)
+            card_h = int(card_bot_px - card_top_px)
+            if card_w >= 160 and card_h >= 70:
+                self._last_alert_card_rect = Rect(
+                    left=int(left) + int(card_left_px),
+                    top=int(top) + int(card_top_px),
+                    width=int(card_w),
+                    height=int(card_h),
+                )
+            return Point(x=int(anchor_x), y=int(anchor_y))
+
+        def _anchor_from_bottom_toast_close_x() -> Point | None:
+            rx0 = 0
+            rx1 = min(int(w), max(700, int(w * 0.62)))
+            ry0 = max(0, min(int(h), int(h * 0.52)))
+            ry1 = int(h)
+            if rx1 <= rx0 or ry1 <= ry0:
+                return None
+            crop = bgr[int(ry0) : int(ry1), int(rx0) : int(rx1)]
+            if crop.size <= 0:
+                return None
+            try:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            except Exception:
+                return None
+
+            cw = int(gray.shape[1])
+            ch = int(gray.shape[0])
+            if cw <= 0 or ch <= 0:
+                return None
+
+            try:
+                blur = cv2.GaussianBlur(gray, (3, 3), 0)
+                edges = cv2.Canny(blur, 18, 85)
+            except Exception:
+                return None
+
+            edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            try:
+                cnts = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                contours = cnts[0] if len(cnts) == 2 else cnts[1]
+            except Exception:
+                return None
+
+            candidates: list[tuple[int, int, int, int, float]] = []
+            for c in contours:
+                try:
+                    x, y, ww, hh = cv2.boundingRect(c)
+                except Exception:
+                    continue
+                if ww < 7 or hh < 7 or ww > 34 or hh > 34:
+                    continue
+                if int(x) < int(cw * 0.58):
+                    continue
+                ar = float(ww) / float(hh) if hh else 0.0
+                if ar < 0.55 or ar > 1.9:
+                    continue
+
+                px0 = max(0, int(x) - 2)
+                px1 = min(cw, int(x + ww + 2))
+                py0 = max(0, int(y) - 2)
+                py1 = min(ch, int(y + hh + 2))
+                p = edges[int(py0) : int(py1), int(px0) : int(px1)]
+                if p.size <= 0:
+                    continue
+                s = min(int(p.shape[0]), int(p.shape[1]))
+                if s < 9:
+                    continue
+                e = p[:s, :s]
+                yy, xx = np.indices((s, s))
+                d1 = np.abs(xx - yy) <= 1
+                d2 = np.abs((xx + yy) - (s - 1)) <= 1
+                diag1 = int(np.count_nonzero(e[d1]))
+                diag2 = int(np.count_nonzero(e[d2]))
+                total = int(np.count_nonzero(e))
+                if diag1 < 2 or diag2 < 2 or total < 8:
+                    continue
+                diag_ratio = float(diag1 + diag2) / float(total) if total else 0.0
+                if diag_ratio < 0.22:
+                    continue
+
+                cx0 = max(0, int(x) - min(560, max(280, int(cw * 0.98))))
+                cx1 = min(cw, int(x + ww + 26))
+                cy0 = max(0, int(y) - 10)
+                cy1 = min(ch, int(y + hh + 130))
+                if cx1 <= cx0 or cy1 <= cy0:
+                    continue
+                card_roi = gray[int(cy0) : int(cy1), int(cx0) : int(cx1)]
+                if card_roi.size <= 0:
+                    continue
+                dark_ratio = float(np.mean(card_roi < 155))
+                white_ratio = float(np.mean(card_roi > 175))
+                if dark_ratio < 0.08:
+                    continue
+                if white_ratio < 0.0009:
+                    continue
+
+                score = float(diag_ratio) * float(0.6 + dark_ratio + (6.0 * white_ratio))
+                candidates.append((int(y), int(x), int(ww), int(hh), float(score)))
+
+            if not candidates:
+                return None
+
+            candidates.sort(key=lambda t: (-t[0], -t[4], -t[1]))
+            y, x, ww, hh, _ = candidates[0]
+            close_cx = int(x + (ww / 2.0))
+            close_cy = int(y + (hh / 2.0))
+            close_x = int(left) + int(rx0) + int(close_cx)
+            close_y = int(top) + int(ry0) + int(close_cy)
+            anchor_x = int(close_x) - int(self._gui.alerts_close_offset_x)
+            anchor_y = int(close_y) - int(self._gui.alerts_close_offset_y)
+
+            cx_abs = int(close_x) - int(left)
+            cy_abs = int(close_y) - int(top)
+            card_left_px = max(0, int(cx_abs) - 520)
+            card_right_px = min(int(w), int(cx_abs) + 30)
+            card_top_px = max(0, int(cy_abs) - 34)
+            card_bot_px = min(int(h), int(card_top_px) + 156)
+            card_w = int(card_right_px - card_left_px)
+            card_h = int(card_bot_px - card_top_px)
+            if card_w >= 160 and card_h >= 70:
+                self._last_alert_card_rect = Rect(
+                    left=int(left) + int(card_left_px),
+                    top=int(top) + int(card_top_px),
+                    width=int(card_w),
+                    height=int(card_h),
+                )
+
+            return Point(x=int(anchor_x), y=int(anchor_y))
+
+        def _anchor_from_rect_box(rx0: int, ry0: int, rx1: int, ry1: int) -> Point | None:
+            if rx1 <= rx0 or ry1 <= ry0:
+                return None
+            crop = bgr[ry0:ry1, rx0:rx1]
+            try:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            except Exception:
+                return None
+
+            cw = int(crop.shape[1])
+            ch = int(crop.shape[0])
+            if cw <= 0 or ch <= 0:
+                return None
+
+            try:
+                blur = cv2.GaussianBlur(gray, (5, 5), 0)
+                edges = cv2.Canny(blur, 25, 90)
+            except Exception:
+                return None
+            edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8), iterations=1)
+            try:
+                cnts = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                contours = cnts[0] if len(cnts) == 2 else cnts[1]
+            except Exception:
+                return None
+
+            candidates: list[tuple[int, int, int, int, float]] = []
+            for c in contours:
+                try:
+                    x, y, ww, hh = cv2.boundingRect(c)
+                except Exception:
+                    continue
+                if ww < 160 or hh < 45:
+                    continue
+                if ww > int(cw * 0.98) or hh > int(ch * 0.40):
+                    continue
+                if int(x) > int(cw * 0.45):
+                    continue
+                ar = float(ww) / float(hh) if hh else 0.0
+                if ar < 2.2 or ar > 9.0:
+                    continue
+                try:
+                    cont_area = float(cv2.contourArea(c))
+                except Exception:
+                    continue
+                rect_area = float(ww * hh)
+                if rect_area <= 0.0:
+                    continue
+                fill = cont_area / rect_area
+                if fill < 0.30:
+                    continue
+
+                roi = gray[int(y) : int(y + hh), int(x) : int(x + ww)]
+                if roi.size <= 0:
+                    continue
+                mean_v = float(np.mean(roi))
+                if mean_v > 95.0:
+                    continue
+
+                score = float(rect_area) * float(fill)
+                candidates.append((int(y), int(x), int(ww), int(hh), float(score)))
+
+            if not candidates:
+                return None
+
+            candidates.sort(key=lambda t: (t[0], -t[4]))
+            y, x, ww, hh, _ = candidates[0]
+
+            pad_x = max(12, min(28, int(hh * 0.35)))
+            pad_y = max(12, min(28, int(hh * 0.35)))
+            close_x = int(left) + int(rx0) + int(x + ww - pad_x)
+            close_y = int(top) + int(ry0) + int(y + pad_y)
+            anchor_x = int(close_x) - int(self._gui.alerts_close_offset_x)
+            anchor_y = int(close_y) - int(self._gui.alerts_close_offset_y)
+            return Point(x=int(anchor_x), y=int(anchor_y))
+
+        def _anchor_from_left_card_rects() -> Point | None:
+            try:
+                gray_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            except Exception:
+                return None
+
+            hh_full, ww_full = gray_full.shape[:2]
+            if ww_full <= 0 or hh_full <= 0:
+                return None
+
+            x0 = 0
+            x1 = min(int(ww_full), max(520, min(1100, int(ww_full * 0.45))))
+            y0 = max(0, int(hh_full * 0.10))
+            y1 = min(int(hh_full), int(hh_full * 0.985))
+            if x1 <= x0 or y1 <= y0:
+                return None
+
+            crop = gray_full[int(y0) : int(y1), int(x0) : int(x1)]
+            if crop.size <= 0:
+                return None
+
+            try:
+                thr = float(np.percentile(crop, 30))
+                thr = float(max(45.0, min(120.0, thr)))
+                _, dark = cv2.threshold(crop, int(thr), 255, cv2.THRESH_BINARY_INV)
+            except Exception:
+                return None
+
+            dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8), iterations=1)
+
+            try:
+                cnts = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                contours = cnts[0] if len(cnts) == 2 else cnts[1]
+            except Exception:
+                return None
+
+            candidates: list[tuple[int, int, int, int, float]] = []
+            for c in contours:
+                try:
+                    x, y, ww, hh = cv2.boundingRect(c)
+                except Exception:
+                    continue
+                if ww < 180 or hh < 55:
+                    continue
+                if ww > min(620, int(x1 * 0.95)) or hh > 230:
+                    continue
+                ar = float(ww) / float(hh) if hh else 0.0
+                if ar < 1.7 or ar > 7.5:
+                    continue
+                if int(x) > int(x1 * 0.42):
+                    continue
+
+                try:
+                    cont_area = float(cv2.contourArea(c))
+                except Exception:
+                    continue
+                rect_area = float(ww * hh)
+                if rect_area <= 0.0:
+                    continue
+                fill = cont_area / rect_area
+                if fill < 0.38:
+                    continue
+
+                roi = crop[int(y) : int(y + hh), int(x) : int(x + ww)]
+                if roi.size <= 0:
+                    continue
+                mean_v = float(np.mean(roi))
+                if mean_v > 145.0:
+                    continue
+                white_ratio = float(np.mean(roi > 170))
+                if white_ratio < 0.0015 or white_ratio > 0.35:
+                    continue
+
+                px0 = max(0, int(x + ww - 54))
+                px1 = min(int(x1 - x0), int(x + ww - 10))
+                py0 = max(0, int(y + 6))
+                py1 = min(int(y1 - y0), int(y + 44))
+                if px1 <= px0 or py1 <= py0:
+                    continue
+                patch = crop[int(py0) : int(py1), int(px0) : int(px1)]
+                if patch.size <= 0:
+                    continue
+                try:
+                    pedges = cv2.Canny(patch, 40, 140)
+                except Exception:
+                    continue
+                s = min(int(pedges.shape[0]), int(pedges.shape[1]))
+                if s < 10:
+                    continue
+                e = pedges[:s, :s]
+                yy, xx = np.indices((s, s))
+                d1 = np.abs(xx - yy) <= 1
+                d2 = np.abs((xx + yy) - (s - 1)) <= 1
+                diag1 = int(np.count_nonzero(e[d1]))
+                diag2 = int(np.count_nonzero(e[d2]))
+                total = int(np.count_nonzero(e))
+                if diag1 < 2 or diag2 < 2 or total < 8:
+                    continue
+                diag_ratio = float(diag1 + diag2) / float(total) if total else 0.0
+                if diag_ratio < 0.22:
+                    continue
+
+                score = float(rect_area) * float(fill) * float(white_ratio) * float(0.6 + diag_ratio)
+                candidates.append((int(y), int(x), int(ww), int(hh), float(score)))
+
+            if len(candidates) < 3:
+                return None
+
+            candidates.sort(key=lambda t: (t[0], -t[4]))
+            y, x, ww, hh, _ = candidates[0]
+
+            pad_x = 18
+            pad_y = 18
+            self._last_alert_card_rect = Rect(
+                left=int(left) + int(x0) + int(x),
+                top=int(top) + int(y0) + int(y),
+                width=int(ww),
+                height=int(hh),
+            )
+            close_x = int(left) + int(x0) + int(x + ww - pad_x)
+            close_y = int(top) + int(y0) + int(y + pad_y)
+            anchor_x = int(close_x) - int(self._gui.alerts_close_offset_x)
+            anchor_y = int(close_y) - int(self._gui.alerts_close_offset_y)
+            return Point(x=int(anchor_x), y=int(anchor_y))
+
+        anchor = _anchor_from_left_card_rects()
+        if anchor is not None:
+            return anchor
+
+        def _anchor_from_dark_blocks() -> Point | None:
+            try:
+                gray_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            except Exception:
+                return None
+
+            hh_full, ww_full = gray_full.shape[:2]
+            if ww_full <= 0 or hh_full <= 0:
+                return None
+
+            scale = 1.0
+            if ww_full >= 2400 or hh_full >= 1400:
+                scale = 0.5
+            elif ww_full >= 1700 or hh_full >= 1000:
+                scale = 0.7
+
+            if scale != 1.0:
+                try:
+                    gray = cv2.resize(gray_full, None, fx=float(scale), fy=float(scale), interpolation=cv2.INTER_AREA)
+                except Exception:
+                    gray = gray_full
+                    scale = 1.0
+            else:
+                gray = gray_full
+
+            h2, w2 = gray.shape[:2]
+            if w2 <= 0 or h2 <= 0:
+                return None
+
+            left_w = max(1, int(w2 * 0.52))
+            left_gray = gray[:, :left_w]
+
+            try:
+                thr = float(np.percentile(left_gray, 28))
+                thr = float(max(55.0, min(120.0, thr)))
+                _, dark = cv2.threshold(left_gray, int(thr), 255, cv2.THRESH_BINARY_INV)
+            except Exception:
+                return None
+
+            dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((11, 3), dtype=np.uint8), iterations=1)
+            dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
+
+            try:
+                cnts = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                contours = cnts[0] if len(cnts) == 2 else cnts[1]
+            except Exception:
+                return None
+
+            candidates: list[tuple[int, int, int, int, float]] = []
+            for c in contours:
+                try:
+                    x, y, ww, hh = cv2.boundingRect(c)
+                except Exception:
+                    continue
+                if int(y) > int(h2 * 0.72):
+                    continue
+                if ww < 140 or hh < 40:
+                    continue
+                if ww > int(left_w * 0.98) or hh > int(h2 * 0.22):
+                    continue
+                ar = float(ww) / float(hh) if hh else 0.0
+                if ar < 2.0 or ar > 12.0:
+                    continue
+
+                roi_dark = dark[int(y) : int(y + hh), int(x) : int(x + ww)]
+                if roi_dark.size <= 0:
+                    continue
+                dark_ratio = float(np.mean(roi_dark > 0))
+                if dark_ratio < 0.45:
+                    continue
+
+                roi_gray = left_gray[int(y) : int(y + hh), int(x) : int(x + ww)]
+                if roi_gray.size <= 0:
+                    continue
+                white_ratio = float(np.mean(roi_gray > 190))
+                if white_ratio < 0.004 or white_ratio > 0.20:
+                    continue
+
+                px0 = max(0, int(x + ww - 58))
+                px1 = min(int(left_w), int(x + ww - 10))
+                py0 = max(0, int(y + 6))
+                py1 = min(int(h2), int(y + 48))
+                if px1 <= px0 or py1 <= py0:
+                    continue
+                patch = left_gray[int(py0) : int(py1), int(px0) : int(px1)]
+                if patch.size <= 0:
+                    continue
+                try:
+                    pedges = cv2.Canny(patch, 60, 180)
+                except Exception:
+                    continue
+                s = min(int(pedges.shape[0]), int(pedges.shape[1]))
+                if s < 10:
+                    continue
+                e = pedges[:s, :s]
+                yy, xx = np.indices((s, s))
+                d1 = np.abs(xx - yy) <= 1
+                d2 = np.abs((xx + yy) - (s - 1)) <= 1
+                diag1 = int(np.count_nonzero(e[d1]))
+                diag2 = int(np.count_nonzero(e[d2]))
+                total = int(np.count_nonzero(e))
+                if diag1 < 3 or diag2 < 3 or total < 12:
+                    continue
+                diag_ratio = float(diag1 + diag2) / float(total) if total else 0.0
+                if diag_ratio < 0.30:
+                    continue
+
+                score = float(ww * hh) * float(dark_ratio) * float(white_ratio)
+                candidates.append((int(y), int(x), int(ww), int(hh), float(score)))
+
+            if not candidates:
+                return None
+
+            candidates.sort(key=lambda t: (t[0], -t[4]))
+            y2, x2, ww2, hh2, _ = candidates[0]
+
+            inv = 1.0 / float(scale) if scale else 1.0
+            x = int(round(float(x2) * inv))
+            y = int(round(float(y2) * inv))
+            ww = int(round(float(ww2) * inv))
+            hh = int(round(float(hh2) * inv))
+
+            pad_x = max(14, min(34, int(hh * 0.22)))
+            pad_y = max(12, min(30, int(hh * 0.32)))
+            self._last_alert_card_rect = Rect(left=int(left) + int(x), top=int(top) + int(y), width=int(ww), height=int(hh))
+            close_x = int(left) + int(x + ww - pad_x)
+            close_y = int(top) + int(y + pad_y)
+            anchor_x = int(close_x) - int(self._gui.alerts_close_offset_x)
+            anchor_y = int(close_y) - int(self._gui.alerts_close_offset_y)
+            return Point(x=int(anchor_x), y=int(anchor_y))
+
+        alerts_roi = self._gui.alerts_roi
+        if win is not None and self._rel_alerts_roi is not None:
+            dx, dy, ww, hh = self._rel_alerts_roi
+            alerts_roi = Rect(left=int(win.left) + int(dx), top=int(win.top) + int(dy), width=int(ww), height=int(hh))
+
+        if alerts_roi is not None:
+            rx0 = max(0, int(alerts_roi.left) - int(left))
+            ry0 = max(0, int(alerts_roi.top) - int(top))
+            rx1 = min(w, rx0 + int(alerts_roi.width))
+            ry1 = min(h, ry0 + int(alerts_roi.height))
+            anchor = _anchor_from_icon_and_text(int(rx0), int(ry0), int(rx1), int(ry1))
+            if anchor is None:
+                anchor = _anchor_from_close_x(int(rx0), int(ry0), int(rx1), int(ry1))
+            if anchor is None:
+                anchor = _anchor_from_rect_box(int(rx0), int(ry0), int(rx1), int(ry1))
+            if anchor is not None:
+                return anchor
+
+        rx0 = 0
+        rx1 = min(int(w), max(700, int(w * 0.60)))
+        ry0 = max(0, min(int(h), int(h * 0.10)))
+        ry1 = max(ry0 + 1, min(int(h), int(h * 0.92)))
+        anchor = _anchor_from_close_x(int(rx0), int(ry0), int(rx1), int(ry1))
+        if anchor is not None:
+            return anchor
+
+        anchor = _anchor_from_left_card_rects()
+        if anchor is not None:
+            return anchor
+        return None
+
+    def _find_expiry_option_point(self, gui: GuiConfig) -> Point | None:
+        if gui.expiry_click is None:
+            return None
+        try:
+            import cv2  # type: ignore[import-not-found]
+            import numpy as np  # type: ignore[import-not-found]
+        except Exception:
+            return None
+        try:
+            import pytesseract  # type: ignore[import-not-found]
+        except Exception:
+            return None
+        try:
+            pytesseract.pytesseract.tesseract_cmd = str(gui.tesseract_cmd)
+        except Exception:
+            pass
+
+        _, ui_capturer = self._ensure_capturers()
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+        if win is not None:
+            bgr, left, top = ui_capturer.grab_bgr_with_origin(win)
+        else:
+            bgr, left, top = ui_capturer.grab_bgr_with_origin()
+
+        expiry_click = gui.expiry_click
+        if win is not None and self._rel_expiry_click is not None:
+            dx, dy = self._rel_expiry_click
+            expiry_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+
+        if expiry_click is None:
+            return None
+
+        ex = int(expiry_click.x) - int(left)
+        ey = int(expiry_click.y) - int(top)
+
+        x0 = max(0, ex - int(gui.expiry_ocr_left_offset))
+        y0 = max(0, ey - int(gui.expiry_ocr_top_offset))
+        x1 = min(int(bgr.shape[1]), x0 + int(gui.expiry_ocr_width))
+        y1 = min(int(bgr.shape[0]), y0 + int(gui.expiry_ocr_height))
+        if x1 <= x0 or y1 <= y0:
+            return None
+
+        crop = bgr[y0:y1, x0:x1]
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        inv = 255 - th
+        inv = cv2.resize(inv, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LINEAR)
+        inv = cv2.GaussianBlur(inv, (3, 3), 0)
+
+        try:
+            data = pytesseract.image_to_data(inv, output_type=pytesseract.Output.DICT)
+        except Exception:
+            return None
+        tokens = [t for t in str(gui.expiry_label).lower().split() if t]
+        if not tokens:
+            return None
+
+        by_line: dict[tuple[int, int], list[int]] = {}
+        n = len(data.get("text", []))
+        for i in range(n):
+            txt = str(data["text"][i]).strip().lower()
+            if not txt:
+                continue
+            try:
+                block = int(data.get("block_num", [0])[i])
+                line = int(data.get("line_num", [0])[i])
+            except Exception:
+                block = 0
+                line = 0
+            by_line.setdefault((block, line), []).append(i)
+
+        best_box = None
+        for _, idxs in by_line.items():
+            line_text = " ".join(str(data["text"][i]).strip().lower() for i in idxs if str(data["text"][i]).strip())
+            if not all(tok in line_text for tok in tokens):
+                continue
+            xs = []
+            ys = []
+            xe = []
+            ye = []
+            for i in idxs:
+                word = str(data["text"][i]).strip().lower()
+                if not word:
+                    continue
+                if not any(tok in word for tok in tokens):
+                    continue
+                x = int(data["left"][i])
+                y = int(data["top"][i])
+                w = int(data["width"][i])
+                h = int(data["height"][i])
+                xs.append(x)
+                ys.append(y)
+                xe.append(x + w)
+                ye.append(y + h)
+            if not xs:
+                continue
+            box = (min(xs), min(ys), max(xe), max(ye))
+            best_box = box
+            break
+
+        if best_box is None:
+            return None
+
+        bx0, by0, bx1, by1 = best_box
+        cx = int((bx0 + bx1) / 2)
+        cy = int((by0 + by1) / 2)
+        cx = int(cx / 2)
+        cy = int(cy / 2)
+        return Point(x=int(left) + x0 + cx, y=int(top) + y0 + cy)
+
+
+def _click(pt: Point) -> None:
+    if _EMERGENCY_STOP.is_set() or emergency_stop_pressed():
+        request_emergency_stop()
+        raise KeyboardInterrupt()
+    left_click(pt.x, pt.y)
+    delay = float(_CLICK_DELAY_SECONDS or 0.0)
+    if delay > 0.0:
+        time.sleep(delay)
+
+
+def _format_stake(value: float) -> str:
+    if float(value).is_integer():
+        return str(int(value))
+    return str(value).replace(",", ".")
+
+
+def _decide_action(
+    prev_price_y: int,
+    price_y: int,
+    support_y: int | None,
+    resistance_y: int | None,
+    tolerance_px: int,
+    require_entry: bool,
+) -> tuple[str, str] | None:
+    candidates: list[tuple[str, str, int]] = []
+
+    if support_y is not None:
+        prev_delta = prev_price_y - support_y
+        delta = price_y - support_y
+        if _touched(prev_delta, delta, tolerance_px, require_entry=require_entry):
+            candidates.append(("call", "tocou suporte", abs(delta)))
+
+    if resistance_y is not None:
+        prev_delta = prev_price_y - resistance_y
+        delta = price_y - resistance_y
+        if _touched(prev_delta, delta, tolerance_px, require_entry=require_entry):
+            candidates.append(("put", "tocou resistência", abs(delta)))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda x: x[2])
+    direction, reason, _ = candidates[0]
+    return direction, reason
+
+
+def _crossed(prev_delta: int, delta: int) -> bool:
+    if delta == 0:
+        return True
+    return (prev_delta < 0 <= delta) or (prev_delta > 0 >= delta)
+
+
+def _touched(prev_delta: int, delta: int, tolerance_px: int, require_entry: bool) -> bool:
+    tol = max(0, int(tolerance_px))
+    if tol <= 0:
+        return delta == 0 and (prev_delta != 0 if require_entry else True)
+    if require_entry:
+        return abs(prev_delta) > tol and abs(delta) <= tol
+    if abs(delta) <= tol:
+        return True
+    return (prev_delta < -tol and delta > tol) or (prev_delta > tol and delta < -tol)

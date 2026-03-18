@@ -1,0 +1,207 @@
+[bot]
+symbol = "EURUSD"
+timeframe_seconds = 60
+order_duration_seconds = 60
+payout = 0.85
+max_candles_buffer = 1000
+
+[bot.risk]
+initial_stake = 2.0
+martingale_multiplier = 2.0
+max_martingale_steps = 3
+stop_loss = 50.0
+stop_win = 50.0
+
+[bot.strategy]
+name = "rsi"
+rsi_period = 14
+oversold = 30.0
+overbought = 70.0
+
+[gui]
+stake_value = 50
+expiry_seconds = 300
+invest_click = [3761, 130]
+expiry_click = [3769, 198]
+expiry_option_click=[3637, 338]
+call_click = [3780, 408]
+put_click = [3770, 530]
+asset_search_click = [2081, 127]
+asset_watchlist_click = [2101, 517]
+asset_first_result_click = [2363, 330]
+cooldown_seconds = 10
+click_delay_seconds = 0.12
+fps = 15
+roi = [2495, 123, 2164, 1041]
+grid_roi = [2495, 123, 2164, 1041]
+grid_seam_px = 4
+grid_split_mode = "fixed"
+grid_cell_padding_px = 10
+grid_allow_simultaneous_trades = true
+grid_base_invest_click = [3545, 168]
+grid_base_expiry_click = [3544, 235]
+grid_base_expiry_option_click = [3378, 360]
+grid_base_call_click = [3558, 483]
+grid_base_put_click = [3561, 585]
+grid_invest_offset = [0.9722, 0.0869]
+grid_expiry_offset = [0.9713, 0.2162]
+grid_expiry_option_offset = [0.8176, 0.4575]
+grid_call_offset = [0.9843, 0.6950]
+grid_put_offset = [0.9870, 0.8919]
+multi_assets = [
+  { name="TELA0", roi=[1978, 138, 491, 304], invest_click=[2495, 156], expiry_click=[2500, 203], expiry_option_click=[2408, 320], call_click=[2509, 351], put_click=[2507, 410] },
+  { name="TELA1", roi=[2619, 137, 484, 299], invest_click=[3138, 167], expiry_click=[3140, 205], expiry_option_click=[3048, 276], call_click=[3147, 356], put_click=[3142, 411] },
+  { name="TELA2", roi=[3260, 138, 488, 300], invest_click=[3775, 163], expiry_click=[3780, 203], expiry_option_click=[3690, 275], call_click=[3799, 348], put_click=[3790, 409] },
+  { name="TELA3", roi=[1978, 651, 488, 300], invest_click=[2498, 672], expiry_click=[2500, 719], expiry_option_click=[2380, 911], call_click=[2505, 866], put_click=[2513, 920] },
+  { name="TELA4", roi=[2617, 649, 487, 303], invest_click=[3138, 676], expiry_click=[3141, 724], expiry_option_click=[3021, 912], call_click=[3146, 866], put_click=[3148, 926] },
+  { name="TELA5", roi=[3259, 651, 486, 301], invest_click=[3779, 677], expiry_click=[3781, 719], expiry_option_click=[3658, 918], call_click=[3798, 861], put_click=[3788, 924] },
+]
+ignore_right_ratio = 0.25
+min_row_coverage = 0.10
+price_force_from_resistance_mask = false
+price_from_resistance_mask = true
+expiry_auto_select = true
+expiry_label = "5 min"
+support_hsv_lower = [40, 80, 80]
+support_hsv_upper = [90, 255, 255]
+tesseract_cmd = "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
+cross_tolerance_px = 10
+touch_requires_entry = false
+alerts_enabled = true
+alerts_trade_only_when_alerted = true
+alerts_min_area_px = 30
+alerts_roi = [2545, 264, 378, 924]
+alerts_open_offset_x = 70
+alerts_open_offset_y = 0
+alerts_close_offset_x = 263
+alerts_close_offset_y = -25
+prevent_overlapping_trades = true
+price_secondary_max_ratio = 0.7
+exclude_line_band_px = 3
+ignore_blue = true
+blue_hsv_lower = [95, 80, 80]
+blue_hsv_upper = [140, 255, 255]
+resistance_hsv_lower = [145, 80, 80]
+resistance_hsv_upper = [170, 255, 255]
+resistance2_hsv_lower = [145, 80, 80]
+resistance2_hsv_upper = [170, 255, 255]
+price_hsv_lower = [8, 80, 80]
+price_hsv_upper = [30, 255, 255]
+
+[gui.expiry_options]
+"300" = [360, 545]
+
+[api.price]
+enabled = true
+provider = "finnhub"
+finnhub_api_key_env = "FINNHUB_API_KEY"
+finnhub_rest_fallback = true
+url_template = ""
+json_path = "price"
+timeout_seconds = 2.5
+poll_interval_seconds = 0.25
+touch_tolerance = 0.00008
+twelvedata_api_key_env = "TWELVEDATA_API_KEY"
+iq_email_env = "IQ_EMAIL"
+iq_password_env = "IQ_PASSWORD"
+iq_account_type = "PRACTICE"
+
+[api.panel]
+enabled = true
+base_url = "http://127.0.0.1:8000"
+robot_id = "demo"
+api_key_env = "ROBO_PANEL_API_KEY"
+levels_path = "/api/robot/levels"
+events_path = "/api/robot/events"
+timeout_seconds = 1.5
+levels_poll_interval_seconds = 2.0
+
+[[api.levels]]
+iq_symbol = "EURJPY"
+api_symbol = "EUR/JPY"
+buy_price = 1.82669
+sell_price = 1.83568
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5.0
+
+[[api.levels]]
+iq_symbol = "EURUSD"
+api_symbol = "EUR/USD"
+buy_price = 1.14481
+sell_price = 1.15767
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5.0
+
+[[api.levels]]
+iq_symbol = "NZDCAD"
+api_symbol = "NZD/CAD"
+buy_price = 0.79684
+sell_price = 0.80429
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5.0
+
+[[api.levels]]
+iq_symbol = "GBPCHF"
+api_symbol = "GBP/CHF"
+buy_price = 1.04540
+sell_price = 1.05007
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5.0
+
+[[api.levels]]
+iq_symbol = "EURAUD"
+api_symbol = "EUR/AUD"
+buy_price = 1.61750
+sell_price = 1.63128
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5.0
+
+[[api.levels]]
+iq_symbol = "EURNZD"
+api_symbol = "EUR/NZD"
+buy_price = 1.96244
+sell_price = 1.97766
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5.0
+
+[[api.levels]]
+iq_symbol = "GBPAUD"
+api_symbol = "GBP/AUD"
+buy_price = 1.86980
+sell_price = 1.88901
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5.0
+
+[[api.levels]]
+iq_symbol = "GBPNZD"
+api_symbol = "GBP/NZD"
+buy_price = 2.28352
+sell_price = 2.28447
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5.0
+
+[[api.levels]]
+iq_symbol = "USDCAD"
+api_symbol = "USD/CAD"
+buy_price = 1.36998
+sell_price = 1.37104
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5.0
