@@ -77,6 +77,8 @@ class GuiConfig:
     asset_search_click: Point | None = None
     asset_watchlist_click: Point | None = None
     asset_first_result_click: Point | None = None
+    asset_use_watchlist: bool = True
+    asset_select_by_keyboard: bool = True
     alerts_enabled: bool = False
     alerts_roi: Rect | None = None
     alerts_icon_hsv_lower: tuple[int, int, int] = (5, 70, 80)
@@ -141,6 +143,8 @@ class ApiPriceConfig:
     iq_email_env: str = "IQ_EMAIL"
     iq_password_env: str = "IQ_PASSWORD"
     iq_account_type: str = "PRACTICE"
+    asset_step_delay_seconds: float = 0.3
+    asset_after_open_delay_seconds: float = 0.3
 
 
 @dataclass(frozen=True)
@@ -159,6 +163,7 @@ class ApiTriggerConfig:
 class ApiLevelConfig:
     id: str
     iq_symbol: str
+    enabled: bool = True
     api_symbol: str | None = None
     buy_price: float | None = None
     sell_price: float | None = None
@@ -174,10 +179,14 @@ class ApiPanelConfig:
     base_url: str = ""
     robot_id: str = "default"
     api_key_env: str = "ROBO_PANEL_API_KEY"
+    config_path: str = "/api/robot/config"
     levels_path: str = "/api/robot/levels"
     events_path: str = "/api/robot/events"
     timeout_seconds: float = 1.5
     levels_poll_interval_seconds: float = 2.0
+    fetch_remote_config: bool = False
+    send_price_events: bool = False
+    send_verbose_events: bool = False
 
 
 @dataclass(frozen=True)
@@ -425,6 +434,12 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         asset_search_click=_parse_point(gui.get("asset_search_click")) if isinstance(gui, dict) else None,
         asset_watchlist_click=_parse_point(gui.get("asset_watchlist_click")) if isinstance(gui, dict) else None,
         asset_first_result_click=_parse_point(gui.get("asset_first_result_click")) if isinstance(gui, dict) else None,
+        asset_use_watchlist=_coerce_bool(gui.get("asset_use_watchlist"), GuiConfig.asset_use_watchlist)
+        if isinstance(gui, dict)
+        else GuiConfig.asset_use_watchlist,
+        asset_select_by_keyboard=_coerce_bool(gui.get("asset_select_by_keyboard"), GuiConfig.asset_select_by_keyboard)
+        if isinstance(gui, dict)
+        else GuiConfig.asset_select_by_keyboard,
         alerts_enabled=_coerce_bool(gui.get("alerts_enabled"), GuiConfig.alerts_enabled)
         if isinstance(gui, dict)
         else GuiConfig.alerts_enabled,
@@ -649,6 +664,14 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
                 (price_raw.get("iq_account_type") if isinstance(price_raw, dict) else None),
                 ApiPriceConfig.iq_account_type,
             ),
+            asset_step_delay_seconds=_coerce_float(
+                (price_raw.get("asset_step_delay_seconds") if isinstance(price_raw, dict) else None),
+                ApiPriceConfig.asset_step_delay_seconds,
+            ),
+            asset_after_open_delay_seconds=_coerce_float(
+                (price_raw.get("asset_after_open_delay_seconds") if isinstance(price_raw, dict) else None),
+                ApiPriceConfig.asset_after_open_delay_seconds,
+            ),
         )
         panel_cfg = ApiPanelConfig(
             enabled=_coerce_bool(
@@ -663,6 +686,9 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
             api_key_env=_coerce_str(
                 (panel_raw.get("api_key_env") if isinstance(panel_raw, dict) else None), ApiPanelConfig.api_key_env
             ),
+            config_path=_coerce_str(
+                (panel_raw.get("config_path") if isinstance(panel_raw, dict) else None), ApiPanelConfig.config_path
+            ),
             levels_path=_coerce_str(
                 (panel_raw.get("levels_path") if isinstance(panel_raw, dict) else None), ApiPanelConfig.levels_path
             ),
@@ -676,6 +702,18 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
             levels_poll_interval_seconds=_coerce_float(
                 (panel_raw.get("levels_poll_interval_seconds") if isinstance(panel_raw, dict) else None),
                 ApiPanelConfig.levels_poll_interval_seconds,
+            ),
+            fetch_remote_config=_coerce_bool(
+                (panel_raw.get("fetch_remote_config") if isinstance(panel_raw, dict) else None),
+                ApiPanelConfig.fetch_remote_config,
+            ),
+            send_price_events=_coerce_bool(
+                (panel_raw.get("send_price_events") if isinstance(panel_raw, dict) else None),
+                ApiPanelConfig.send_price_events,
+            ),
+            send_verbose_events=_coerce_bool(
+                (panel_raw.get("send_verbose_events") if isinstance(panel_raw, dict) else None),
+                ApiPanelConfig.send_verbose_events,
             ),
         )
         triggers: list[ApiTriggerConfig] = []
@@ -734,6 +772,7 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
                         sell_price = None
                 buy_condition = _coerce_str(lv.get("buy_condition"), ApiLevelConfig.buy_condition)
                 sell_condition = _coerce_str(lv.get("sell_condition"), ApiLevelConfig.sell_condition)
+                enabled = _coerce_bool(lv.get("enabled"), ApiLevelConfig.enabled)
                 once = _coerce_bool(lv.get("once"), ApiLevelConfig.once)
                 cooldown_seconds = _coerce_float(lv.get("cooldown_seconds"), ApiLevelConfig.cooldown_seconds)
                 if not lid:
@@ -742,6 +781,7 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
                     ApiLevelConfig(
                         id=lid,
                         iq_symbol=iq_symbol,
+                        enabled=enabled,
                         api_symbol=(api_symbol if api_symbol else None),
                         buy_price=buy_price,
                         sell_price=sell_price,
@@ -754,6 +794,8 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
 
         expanded_triggers: list[ApiTriggerConfig] = []
         for lv in levels:
+            if not bool(lv.enabled):
+                continue
             sym = lv.iq_symbol
             api_sym = lv.api_symbol
             if lv.buy_price is not None:

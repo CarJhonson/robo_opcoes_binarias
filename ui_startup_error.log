@@ -1,0 +1,7 @@
+Traceback (most recent call last):
+  File "C:\projetos\robo\robo_opcoes_binarias\run_ui.pyw", line 32, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "C:\projetos\robo\robo_opcoes_binarias\run_ui.pyw", line 16, in main
+    from robo_opcoes_binarias.ui import run_ui
+ImportError: cannot import name 'run_ui' from 'robo_opcoes_binarias.ui' (C:\projetos\robo\robo_opcoes_binarias\robo_opcoes_binarias\ui.py)

@@ -352,3 +352,31 @@ def find_window_rect(title_substring: str) -> tuple[int, int, int, int] | None:
     if rect is None:
         return None
     return rect
+
+
+def find_window_hwnds(title_substring: str) -> list[int]:
+    needle = (title_substring or "").strip().lower()
+    if not needle:
+        return []
+
+    hwnds = []
+
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _enum_proc(hwnd: int, lparam: int) -> bool:
+        try:
+            ln = int(user32.GetWindowTextLengthW(hwnd))
+            if ln <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(int(ln) + 1)
+            user32.GetWindowTextW(hwnd, buf, int(ln) + 1)
+            title = str(buf.value or "")
+            if needle in title.lower():
+                hwnds.append(int(hwnd))
+        except Exception:
+            pass
+        return True
+
+    cb = WNDENUMPROC(_enum_proc)
+    user32.EnumWindows(cb, 0)
+    return hwnds

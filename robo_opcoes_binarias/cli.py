@@ -40,14 +40,17 @@ def build_parser() -> argparse.ArgumentParser:
     mousepos.add_argument("--watch", action="store_true")
     mousepos.add_argument("--interval", type=float, default=0.2)
 
+    ui = sub.add_parser("ui", help="Abre a interface gráfica (Windows)")
+
     gui = sub.add_parser("gui", help="Roda o robô via visão computacional + automação (IQ Option)")
     gui.add_argument("--dry-run", action="store_true")
+    gui.add_argument("--no-alerts", action="store_true", help="Ignora detecção/abertura de alertas")
 
     api = sub.add_parser("api", help="Monitora preços via API e executa cliques no IQ Option")
     api.add_argument("--dry-run", action="store_true")
     api.add_argument("--ping", action="store_true", help="Imprime preços da API no console continuamente")
     api.add_argument("--ping-interval", type=float, default=1.0, help="Intervalo (s) do ping de preço")
-    api.add_argument("--asset-step-delay", type=float, default=0.0, help="Atraso (s) antes/depois de cada clique ao abrir ativo")
+    api.add_argument("--asset-step-delay", type=float, default=None, help="Atraso (s) antes/depois de cada clique ao abrir ativo (padrão: gui.click_delay_seconds)")
     api.add_argument("--asset-after-open-delay", type=float, default=0.0, help="Atraso (s) após selecionar o ativo (debug)")
     api.add_argument("--touch-timeout", type=float, default=300.0, help="Tempo máx (s) aguardando toque visual antes de desistir")
 
@@ -80,6 +83,9 @@ def build_parser() -> argparse.ArgumentParser:
     asset_cycle.add_argument("--interval", type=float, default=2.0, help="Pausa (s) entre trocas")
     asset_cycle.add_argument("--loops", type=int, default=1, help="Quantas vezes repetir a lista")
     asset_cycle.add_argument("--step-delay", type=float, default=0.0, help="Atraso (s) antes/depois de cada clique")
+    asset_cycle.add_argument("--stage-delay", type=float, default=0.0, help="Atraso (s) entre etapas (debug)")
+    asset_cycle.add_argument("--debug", action="store_true", help="Loga coordenadas e pausa por etapa (debug)")
+    asset_cycle.add_argument("--panel", action="store_true", help="Inclui ativos vindos do painel (api.panel)")
     asset_cycle.add_argument("--dry-run", action="store_true", help="Só imprime (não clica)")
 
     asset_open = sub.add_parser(
@@ -87,13 +93,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Abre um ativo na IQ Option e confirma por OCR (teste)",
     )
     asset_open.add_argument("--symbol", type=str, required=True, help="Símbolo IQ (ex: NZDCAD ou NZD/CAD)")
+    asset_open.add_argument("--panel-price", type=float, default=None, help="Preço vindo do painel (simulação/diagnóstico)")
     asset_open.add_argument("--step-delay", type=float, default=0.0, help="Atraso (s) antes/depois de cada clique")
     asset_open.add_argument("--stage-delay", type=float, default=0.0, help="Atraso (s) entre etapas (debug)")
     asset_open.add_argument("--after-delay", type=float, default=0.0, help="Atraso (s) após selecionar (debug)")
+    asset_open.add_argument("--direction", type=str, choices=["call", "put"], default=None, help="Se definido, espera toque e executa trade")
+    asset_open.add_argument("--touch-timeout", type=float, default=120.0, help="Tempo máx (s) aguardando toque (quando --direction for usado)")
+    asset_open.add_argument("--touch-log-interval", type=float, default=1.0, help="Intervalo (s) entre logs durante espera do toque")
+    asset_open.add_argument("--auto-adjust", action="store_true", help="Tenta tornar linhas visíveis durante espera do toque (pode clicar/scroll)")
     asset_open.add_argument("--timeout", type=float, default=5.0, help="Tempo máx (s) aguardando confirmação OCR")
     asset_open.add_argument("--debug", action="store_true", help="Loga coordenadas e pausa por etapa (debug)")
     asset_open.add_argument("--ocr", action="store_true", help="Confirma ativo por OCR (pode falhar)")
     asset_open.add_argument("--dry-run", action="store_true", help="Só imprime (não clica)")
+
+    arm_vision = sub.add_parser(
+        "arm-vision",
+        help="Arma por proximidade no preço da API e executa trade por toque visual (suporte/resistência)",
+    )
+    arm_vision.add_argument("--symbol", type=str, default=None, help="Símbolo IQ (ex: USD/CAD)")
+    arm_vision.add_argument("--target-price", type=float, default=None, help="Preço alvo (simulando painel)")
+    arm_vision.add_argument("--from-levels", action="store_true", help="Usa api.triggers (derivados de api.levels)")
+    arm_vision.add_argument("--iq-symbol", type=str, default=None, help="Filtra por iq_symbol (quando --from-levels)")
+    arm_vision.add_argument("--price-tolerance", type=float, default=None, help="Tolerância (abs) no preço para armar (padrão: api.price.touch_tolerance)")
+    arm_vision.add_argument("--poll-interval", type=float, default=None, help="Intervalo (s) de consulta do preço (padrão: api.price.poll_interval_seconds)")
+    arm_vision.add_argument("--price-timeout", type=float, default=300.0, help="Tempo máx (s) esperando proximidade")
+    arm_vision.add_argument("--asset-step-delay", type=float, default=None, help="Atraso (s) antes/depois de cada clique ao abrir ativo")
+    arm_vision.add_argument("--asset-stage-delay", type=float, default=None, help="Atraso (s) entre etapas ao abrir ativo")
+    arm_vision.add_argument("--touch-timeout", type=float, default=180.0, help="Tempo máx (s) aguardando toque visual")
+    arm_vision.add_argument("--touch-log-interval", type=float, default=1.0, help="Intervalo (s) entre logs durante espera do toque")
+    arm_vision.add_argument("--auto-adjust", action="store_true", help="Tenta tornar linhas visíveis (pode clicar/scroll)")
+    arm_vision.add_argument("--continuous", action="store_true", help="Após operar, continua monitorando e buscando novo armamento")
+    arm_vision.add_argument("--max-trades", type=int, default=0, help="Quantidade máxima de operações (0=infinito)")
+    arm_vision.add_argument("--debug", action="store_true", help="Log detalhado")
+    arm_vision.add_argument("--debug-top", type=int, default=0, help="Quantidade de candidatos (delta) para imprimir quando --debug (0=todos)")
+    arm_vision.add_argument("--dry-run", action="store_true", help="Só imprime (não clica)")
 
     hsv = sub.add_parser("hsv", help="Lê HSV/BGR na posição do mouse (na ROI)")
     hsv.add_argument("--watch", action="store_true")
@@ -144,6 +177,15 @@ def build_parser() -> argparse.ArgumentParser:
     alerts.add_argument("--watch", action="store_true")
     alerts.add_argument("--interval", type=float, default=0.2)
 
+    mt5 = sub.add_parser("mt5-monitor", help="Monitora sinais vindos do MetaTrader 5 via HTTP")
+    mt5.add_argument("--port", type=int, default=8080, help="Porta para o servidor local")
+    mt5.add_argument("--bridge-path", type=str, default=None, help="Caminho para a pasta Files do MT4/MT5")
+    mt5.add_argument("--asset-step-delay", type=float, default=None)
+    mt5.add_argument("--asset-stage-delay", type=float, default=None)
+    mt5.add_argument("--touch-timeout", type=float, default=180.0)
+    mt5.add_argument("--auto-adjust", action="store_true")
+    mt5.add_argument("--dry-run", action="store_true")
+
     return parser
 
 
@@ -178,6 +220,121 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.cmd == "mt5-monitor":
+        import time
+        import os
+        import json
+        from pathlib import Path
+        from .mt5_server import Mt5SignalServer
+        
+        bot = IqOptionGuiBot(config=config, dry_run=bool(args.dry_run))
+        
+        # 1. Tenta iniciar o servidor HTTP (como backup)
+        server = Mt5SignalServer(port=int(args.port))
+        
+        # 2. Configura monitoramento por arquivo (Busca Automática ou Manual)
+        def find_mt4_dirs():
+            manual = getattr(args, "bridge_path", None)
+            if manual:
+                p = Path(manual)
+                if (p / "MQL4" / "Files").exists():
+                    return [p / "MQL4" / "Files"]
+                return [p]
+
+            base = Path(os.path.expanduser("~")) / "AppData" / "Roaming" / "MetaQuotes" / "Terminal"
+            if not base.exists():
+                return []
+            
+            # Encontra todas as pastas MQL4/Files e ordena pela data de modificação
+            folders = sorted(base.glob("*/MQL4/Files"), key=lambda x: x.stat().st_mtime, reverse=True)
+            return folders
+
+        all_dirs = find_mt4_dirs()
+        if not all_dirs:
+            logger.warning("Nenhuma pasta MQL4/Files encontrada no MetaQuotes/Terminal. Usando pasta local mt4_bridge.")
+            bridge_dir = Path.cwd() / "mt4_bridge"
+            bridge_dir.mkdir(exist_ok=True)
+            all_dirs = [bridge_dir]
+        else:
+            bridge_dir = all_dirs[0] # Padrão: a mais recente
+            logger.info("Monitor de ARQUIVOS: %d pastas detectadas.", len(all_dirs))
+            for i, d in enumerate(all_dirs):
+                logger.info("  [%d] Pasta: %s", i, d)
+            logger.info(">>> MONITORANDO ATIVAMENTE: %s", bridge_dir)
+            logger.info("Se esta não for a pasta correta, cole o caminho da 'Pasta de Dados' na aba MetaTrader do Robô.")
+
+        asset_step_delay = getattr(args, "asset_step_delay", None)
+        asset_stage_delay = getattr(args, "asset_stage_delay", None)
+
+        def process_signal(data: dict):
+            symbol = str(data.get("symbol", "")).strip()
+            direction = str(data.get("direction", "")).strip().lower()
+            action = str(data.get("action", "execute")).strip().lower()
+            
+            # Normalização de direção (call/put/buy/sell/up/down)
+            if direction in ("buy", "up"): direction = "call"
+            if direction in ("sell", "down"): direction = "put"
+            
+            if action == "ping":
+                logger.info("MT5 sinal: PING recebido (via %s) - %s", data.get("source", "rede"), symbol)
+                return
+
+            if not symbol or direction not in ("call", "put"):
+                logger.warning("MT5 sinal: Dados inválidos ou direção não suportada: %s", data)
+                return
+            
+            logger.info("MT5 sinal: %s %s %s", symbol, direction, action)
+            try:
+                bot._open_asset(symbol, step_delay_seconds=asset_step_delay, stage_delay_seconds=asset_stage_delay)
+                if action != "arm":
+                    bot._execute_trade(direction)
+            except Exception as e:
+                logger.error("Erro ao processar sinal: %s", e)
+
+        server.start(process_signal)
+        
+        try:
+            logger.info("Aguardando sinais do MT4... (Rede ou Arquivo)")
+            while True:
+                # Agora monitoramos TODAS as pastas detectadas (caso o usuário tenha vários MT4 abertos)
+                found_any = False
+                for d in all_dirs:
+                    if not d.exists(): continue
+                    
+                    for sig_file in d.iterdir():
+                        if sig_file.is_dir(): continue
+                        
+                        fname = sig_file.name.lower()
+                        if ".signal" in fname or "signal" in fname:
+                            found_any = True
+                            try:
+                                # Tenta ler com um pequeno delay para garantir que o MT4 terminou de escrever
+                                time.sleep(0.04) 
+                                content = sig_file.read_text(encoding="utf-8", errors="replace").strip()
+                                
+                                if not content: continue
+                                
+                                logger.info("Arquivo detectado em %s: %s", d.parent.parent.name, sig_file.name)
+                                sig_file.unlink() # Deleta IMEDIATAMENTE
+                                
+                                try:
+                                    data = json.loads(content)
+                                except Exception as json_err:
+                                    logger.error("Erro ao ler JSON do arquivo %s: %s | Conteúdo: %s", sig_file.name, json_err, content)
+                                    continue
+
+                                data["source"] = f"arquivo ({d.parent.parent.name})"
+                                process_signal(data)
+                            except Exception as e:
+                                logger.error("Erro ao processar arquivo %s: %s", sig_file.name, e)
+                                pass
+                
+                time.sleep(0.05 if found_any else 0.15) 
+        except KeyboardInterrupt:
+            server.stop()
+            return 0
+        return 0
+
     if args.cmd == "mousepos":
         if not args.watch:
             x, y = get_cursor_pos()
@@ -193,8 +350,16 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             return 0
 
+    if args.cmd == "ui":
+        cfg_path = str(getattr(args, "config", None) or "config.toml")
+        if not Path(cfg_path).is_absolute():
+            cfg_path = str((Path.cwd() / cfg_path).resolve())
+        from .ui import run_ui
+
+        return int(run_ui(cfg_path))
+
     if args.cmd == "gui":
-        bot = IqOptionGuiBot(config=config, dry_run=bool(args.dry_run))
+        bot = IqOptionGuiBot(config=config, dry_run=bool(args.dry_run), disable_alerts=bool(getattr(args, "no_alerts", False)))
         try:
             bot.run()
         except KeyboardInterrupt:
@@ -203,11 +368,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "api":
         bot = IqOptionGuiBot(config=config, dry_run=bool(args.dry_run))
         try:
+            asset_step_delay = getattr(args, "asset_step_delay", None)
+            if asset_step_delay is None:
+                api_step = float(getattr(getattr(config, "api", None).price, "asset_step_delay_seconds", 0.0) or 0.0)
+                if api_step > 0.0:
+                    asset_step_delay = api_step
+                else:
+                    asset_step_delay = float(getattr(config.gui, "click_delay_seconds", 0.0) or 0.0)
+            asset_after_delay = getattr(args, "asset_after_open_delay", None)
+            if asset_after_delay is None:
+                asset_after_delay = float(
+                    getattr(getattr(config, "api", None).price, "asset_after_open_delay_seconds", 0.0) or 0.0
+                )
             bot.run_api(
                 ping_prices=bool(args.ping),
                 ping_interval_seconds=float(args.ping_interval),
-                asset_step_delay_seconds=float(getattr(args, "asset_step_delay", 0.0) or 0.0),
-                asset_after_open_delay_seconds=float(getattr(args, "asset_after_open_delay", 0.0) or 0.0),
+                asset_step_delay_seconds=float(asset_step_delay or 0.0),
+                asset_after_open_delay_seconds=float(asset_after_delay or 0.0),
                 touch_timeout_seconds=float(getattr(args, "touch_timeout", 300.0) or 300.0),
             )
         except KeyboardInterrupt:
@@ -253,6 +430,11 @@ def main(argv: list[str] | None = None) -> int:
         api_cfg = getattr(config, "api", None)
         if api_cfg is not None:
             for lv in list(getattr(api_cfg, "levels", []) or []):
+                try:
+                    if hasattr(lv, "enabled") and (not bool(getattr(lv, "enabled"))):
+                        continue
+                except Exception:
+                    pass
                 sym = str(getattr(lv, "iq_symbol", "") or "").strip()
                 if not sym:
                     continue
@@ -266,6 +448,45 @@ def main(argv: list[str] | None = None) -> int:
                 if sym not in seen:
                     symbols.append(sym)
                     seen.add(sym)
+        if bool(getattr(args, "panel", False)):
+            try:
+                cfg = bot._panel_fetch_config()
+            except Exception:
+                cfg = None
+            levels = None
+            assets = None
+            if isinstance(cfg, dict):
+                levels = cfg.get("levels")
+                assets = cfg.get("assets")
+            if isinstance(levels, list):
+                lv = [dict(it) for it in levels if isinstance(it, dict)]
+            else:
+                try:
+                    lv = bot._panel_fetch_levels()
+                except Exception:
+                    lv = None
+            if isinstance(lv, list):
+                for it in lv:
+                    if not isinstance(it, dict):
+                        continue
+                    sym = str(it.get("iq_symbol") or "").strip()
+                    if not sym:
+                        continue
+                    if sym not in seen:
+                        symbols.append(sym)
+                        seen.add(sym)
+            if isinstance(assets, list):
+                for it in assets:
+                    if not isinstance(it, dict):
+                        continue
+                    if ("enabled" in it) and (not bool(it.get("enabled"))):
+                        continue
+                    sym = str(it.get("iq_symbol") or "").strip()
+                    if not sym:
+                        continue
+                    if sym not in seen:
+                        symbols.append(sym)
+                        seen.add(sym)
         if not symbols:
             raise RuntimeError("Nenhum ativo encontrado em api.levels/api.triggers no config.toml")
         interval = max(0.2, float(args.interval))
@@ -278,7 +499,9 @@ def main(argv: list[str] | None = None) -> int:
                     logger.info("Troca de ativo (teste): %s (%d/%d) loop=%d/%d", sym, idx, len(symbols), lap, loops)
                     if not bool(args.dry_run):
                         step_delay = float(getattr(args, "step_delay", 0.0) or 0.0)
-                        bot._open_asset(sym, step_delay_seconds=step_delay)
+                        stage_delay = float(getattr(args, "stage_delay", 0.0) or 0.0)
+                        debug = bool(getattr(args, "debug", False))
+                        bot._open_asset(sym, step_delay_seconds=step_delay, stage_delay_seconds=stage_delay, debug=debug)
                     time.sleep(interval)
         except KeyboardInterrupt:
             return 0
@@ -289,9 +512,18 @@ def main(argv: list[str] | None = None) -> int:
         sym = str(getattr(args, "symbol", "") or "").strip()
         if not sym:
             raise RuntimeError("--symbol está vazio")
+        panel_price = getattr(args, "panel_price", None)
         step_delay = float(getattr(args, "step_delay", 0.0) or 0.0)
         stage_delay = float(getattr(args, "stage_delay", 0.0) or 0.0)
         after_delay = max(0.0, float(getattr(args, "after_delay", 0.0) or 0.0))
+        direction_norm = getattr(args, "direction", None)
+        if direction_norm is not None:
+            direction_norm = str(direction_norm or "").strip().lower()
+            if direction_norm not in {"call", "put"}:
+                raise RuntimeError("--direction inválido, use call|put")
+        touch_timeout_seconds = float(getattr(args, "touch_timeout", 120.0) or 120.0)
+        touch_log_interval = float(getattr(args, "touch_log_interval", 1.0) or 1.0)
+        auto_adjust = bool(getattr(args, "auto_adjust", False))
         timeout = max(0.5, float(getattr(args, "timeout", 5.0) or 5.0))
         debug = bool(getattr(args, "debug", False))
         use_ocr = bool(getattr(args, "ocr", False))
@@ -304,6 +536,22 @@ def main(argv: list[str] | None = None) -> int:
             str(debug).lower(),
             str(use_ocr).lower(),
         )
+        if panel_price is not None:
+            try:
+                api_px = bot._fetch_price_from_api(sym)
+            except Exception:
+                api_px = None
+            if api_px is not None:
+                delta = float(api_px) - float(panel_price)
+                logger.info(
+                    "Comparação painel vs API: symbol=%s panel=%.6f api=%.6f delta=%.6f",
+                    sym,
+                    float(panel_price),
+                    float(api_px),
+                    float(delta),
+                )
+            else:
+                logger.warning("Comparação painel vs API: não foi possível obter preço da API para %s", sym)
         if bool(args.dry_run):
             return 0
         bot._open_asset(sym, step_delay_seconds=step_delay, stage_delay_seconds=stage_delay, debug=debug)
@@ -319,7 +567,559 @@ def main(argv: list[str] | None = None) -> int:
             if not ok:
                 raise RuntimeError(f"Falha ao confirmar ativo por OCR: {sym}")
             logger.info("OK: ativo confirmado por OCR: %s", sym)
+        if direction_norm is not None:
+            import time
+
+            tolerance_px = int(config.gui.cross_tolerance_px)
+            require_entry = bool(config.gui.touch_requires_entry)
+            min_update_dist = max(0, int(config.gui.line_update_min_distance_px))
+            dt = 1.0 / max(24.0, float(config.gui.fps) * 4.0)
+
+            deadline = time.monotonic() + float(touch_timeout_seconds)
+            last_support_y: int | None = None
+            last_resistance_y: int | None = None
+            was_inside: bool | None = None
+            last_adjust_at = 0.0
+            last_log_at = 0.0
+            stable_line_count = 0
+            stable_line_y: int | None = None
+
+            logger.info("Aguardando toque: direction=%s timeout=%ss", direction_norm, float(touch_timeout_seconds))
+            while time.monotonic() < deadline:
+                now = time.monotonic()
+                frame = bot._grab_frame_for_vision()
+                vr = analyze_frame(frame, config.gui)
+                if vr.price_y is None:
+                    time.sleep(dt)
+                    continue
+
+                price_y = int(vr.price_y)
+                if vr.support_y is not None:
+                    sy = int(vr.support_y)
+                    if last_support_y is None or abs(price_y - sy) >= min_update_dist:
+                        last_support_y = sy
+                if vr.resistance_y is not None:
+                    ry = int(vr.resistance_y)
+                    if last_resistance_y is None or abs(price_y - ry) >= min_update_dist:
+                        last_resistance_y = ry
+
+                line_y = last_support_y if direction_norm == "call" else last_resistance_y
+                if line_y is None:
+                    if auto_adjust and (now - float(last_adjust_at) >= 0.8):
+                        last_adjust_at = now
+                        bot._try_make_lines_visible()
+                    stable_line_count = 0
+                    stable_line_y = None
+                else:
+                    if stable_line_y is None:
+                        stable_line_y = int(line_y)
+                        stable_line_count = 1
+                    else:
+                        if abs(int(line_y) - int(stable_line_y)) <= max(1, tolerance_px):
+                            stable_line_count += 1
+                        else:
+                            stable_line_y = int(line_y)
+                            stable_line_count = 1
+
+                touched = False
+                inside = None
+                if line_y is not None and stable_line_count >= 2:
+                    inside = abs(int(price_y) - int(line_y)) <= tolerance_px
+                    if require_entry:
+                        if was_inside is None:
+                            was_inside = inside
+                        elif bool(inside) and (not bool(was_inside)):
+                            touched = True
+                        was_inside = inside
+                    else:
+                        if bool(inside):
+                            touched = True
+
+                if now - float(last_log_at) >= max(0.2, float(touch_log_interval)):
+                    last_log_at = now
+                    logger.info(
+                        "TouchWait: price_y=%s support_y=%s resistance_y=%s line_y=%s stable=%s inside=%s tol=%s require_entry=%s",
+                        int(price_y),
+                        (None if last_support_y is None else int(last_support_y)),
+                        (None if last_resistance_y is None else int(last_resistance_y)),
+                        (None if line_y is None else int(line_y)),
+                        int(stable_line_count),
+                        inside,
+                        int(tolerance_px),
+                        bool(require_entry),
+                    )
+
+                if touched:
+                    logger.info("TOQUE DETECTADO: direction=%s line_y=%s price_y=%s", direction_norm, line_y, price_y)
+                    bot._execute_trade(direction_norm)
+                    return 0
+
+                time.sleep(dt)
+
+            logger.info("Sem toque (timeout): direction=%s timeout=%ss", direction_norm, float(touch_timeout_seconds))
+            return 2
         return 0
+
+    if args.cmd == "arm-vision":
+        import time
+
+        bot = IqOptionGuiBot(config=config, dry_run=bool(args.dry_run))
+        price_cfg = getattr(config, "api", None).price if getattr(config, "api", None) is not None else None
+        poll_interval = float(getattr(args, "poll_interval", None) or 0.0)
+        if poll_interval <= 0.0:
+            poll_interval = float(getattr(price_cfg, "poll_interval_seconds", 0.25) or 0.25) if price_cfg is not None else 0.25
+        poll_interval = max(0.1, float(poll_interval))
+
+        tol = getattr(args, "price_tolerance", None)
+        if tol is None:
+            tol = float(getattr(price_cfg, "touch_tolerance", 0.0) or 0.0) if price_cfg is not None else 0.0
+        tol = max(0.0, float(tol))
+
+        from_levels = bool(getattr(args, "from_levels", False))
+        sym = str(getattr(args, "symbol", "") or "").strip()
+        target_price = getattr(args, "target_price", None)
+        iq_filter = str(getattr(args, "iq_symbol", "") or "").strip()
+        if not from_levels:
+            if not sym:
+                raise RuntimeError("--symbol é obrigatório (ou use --from-levels)")
+            if target_price is None:
+                raise RuntimeError("--target-price é obrigatório (ou use --from-levels)")
+        else:
+            if iq_filter:
+                sym = iq_filter
+
+        step_delay = getattr(args, "asset_step_delay", None)
+        stage_delay = getattr(args, "asset_stage_delay", None)
+        touch_timeout_seconds = float(getattr(args, "touch_timeout", 180.0) or 180.0)
+        touch_log_interval = float(getattr(args, "touch_log_interval", 1.0) or 1.0)
+        auto_adjust = bool(getattr(args, "auto_adjust", False))
+        continuous = bool(getattr(args, "continuous", False))
+        max_trades = int(getattr(args, "max_trades", 0) or 0)
+        debug = bool(getattr(args, "debug", False))
+        debug_top = int(getattr(args, "debug_top", 12) or 12)
+        price_timeout = float(getattr(args, "price_timeout", 300.0) or 300.0)
+
+        def _iter_candidates() -> list[tuple[str, str, float, str, bool, float]]:
+            out: list[tuple[str, str, float, str, bool, float]] = []
+            if not from_levels:
+                out.append((sym, sym, float(target_price), f"manual:{sym}:{float(target_price)}", False, 0.0))  # iq_symbol, api_symbol, target, id, once, cooldown
+                return out
+            for tr in getattr(config.api, "triggers", []):
+                if iq_filter and str(tr.iq_symbol).strip().upper() != iq_filter.strip().upper():
+                    continue
+                api_sym = str(tr.api_symbol or tr.iq_symbol).strip()
+                if not api_sym:
+                    continue
+                out.append(
+                    (
+                        str(tr.iq_symbol).strip(),
+                        api_sym,
+                        float(tr.target_price),
+                        str(getattr(tr, "id", "") or f"trigger:{api_sym}:{float(tr.target_price)}"),
+                        bool(getattr(tr, "once", False)),
+                        float(getattr(tr, "cooldown_seconds", 0.0) or 0.0),
+                    )
+                )
+            if not out:
+                raise RuntimeError("Nenhum trigger encontrado em api.triggers/api.levels para armar")
+            return out
+
+        cooldown_until: dict[str, float] = {}
+        fired_once: set[str] = set()
+        trades_done = 0
+        trade_lock_until = 0.0
+        last_panel_ping_at = 0.0
+        latest_prices: dict[str, float] = {}
+
+        def _maybe_panel_ping(now: float, phase: str, extra: dict | None = None) -> None:
+            nonlocal last_panel_ping_at
+            if now - float(last_panel_ping_at) < 30.0:
+                return
+            
+            # Ping de preço no console a cada 30 segundos
+            if latest_prices:
+                prices_str = ", ".join([f"{s}: {p:.6f}" for s, p in latest_prices.items()])
+                logger.info("Ping Preços (API): %s", prices_str)
+
+            try:
+                panel = bot._panel_cfg()
+            except Exception:
+                panel = None
+            if panel is None:
+                return
+            last_panel_ping_at = now
+            payload = {
+                "step": "ping", 
+                "mode": "arm-vision", 
+                "phase": str(phase or "").strip(),
+                "prices": latest_prices, # Envia a lista de preços para o painel
+                "continuous": bool(continuous),
+                "trades_done": int(trades_done)
+            }
+            if isinstance(extra, dict) and extra:
+                payload.update({str(k): v for k, v in extra.items()})
+            try:
+                bot._panel_emit("trade_step", payload)
+            except Exception:
+                pass
+
+        def _eligible(now: float, trigger_id: str, once: bool) -> bool:
+            if once and trigger_id in fired_once:
+                return False
+            until = cooldown_until.get(trigger_id)
+            if until is not None and now < float(until):
+                return False
+            return True
+
+        while True:
+            now = time.monotonic()
+            _maybe_panel_ping(now, "loop", {"continuous": bool(continuous), "trades_done": int(trades_done)})
+            if float(trade_lock_until) > 0.0 and now < float(trade_lock_until):
+                _maybe_panel_ping(now, "trade_lock", {"until": float(trade_lock_until)})
+                time.sleep(0.10)
+                continue
+
+            candidates = _iter_candidates()
+            eligible = [c for c in candidates if _eligible(now, c[3], bool(c[4]))]
+            logger.info(
+                "ArmVision: candidates=%d eligible=%d tol=%.8f poll=%.3fs price_timeout=%.1fs touch_timeout=%.1fs continuous=%s",
+                int(len(candidates)),
+                int(len(eligible)),
+                float(tol),
+                float(poll_interval),
+                float(price_timeout),
+                float(touch_timeout_seconds),
+                str(continuous).lower(),
+            )
+            if not eligible:
+                logger.info("ArmVision: nenhum candidato elegível (once/cooldown). Encerrando.")
+                return 0
+
+            by_api_symbol: dict[str, list[tuple[str, float, str, bool, float]]] = {}
+            for iq_sym, api_sym, tgt, tid, once, cd in eligible:
+                by_api_symbol.setdefault(str(api_sym), []).append((str(iq_sym), float(tgt), str(tid), bool(once), float(cd)))
+
+            deadline = None if float(price_timeout) <= 0.0 else (time.monotonic() + max(1.0, float(price_timeout)))
+            armed_iq: str | None = None
+            armed_api: str | None = None
+            armed_target: float | None = None
+            armed_id: str | None = None
+            armed_once: bool = False
+            armed_cooldown: float = 0.0
+            last_log_at = 0.0
+            last_debug_dump_at = 0.0
+            while True:
+                if deadline is not None and time.monotonic() >= float(deadline):
+                    break
+                _maybe_panel_ping(time.monotonic(), "proximity", {"eligible": int(len(eligible))})
+                best_delta = None
+                best_iq = None
+                best_api = None
+                best_target = None
+                best_px = None
+                best_id = None
+                best_once = False
+                best_cd = 0.0
+                all_deltas: list[tuple[float, str, str, float, float, str]] = []
+                for api_sym, lst in by_api_symbol.items():
+                    try:
+                        px = bot._fetch_price_from_api(api_sym)
+                    except Exception:
+                        px = None
+                    if px is not None:
+                        latest_prices[api_sym] = float(px)
+                    
+                    if px is None:
+                        continue
+                    for iq_sym, tgt, tid, once, cd in lst:
+                        d = abs(float(px) - float(tgt))
+                        all_deltas.append((float(d), str(iq_sym), str(api_sym), float(px), float(tgt), str(tid)))
+                        if (best_delta is None) or (float(d) < float(best_delta)):
+                            best_delta = float(d)
+                            best_iq = str(iq_sym)
+                            best_api = str(api_sym)
+                            best_target = float(tgt)
+                            best_px = float(px)
+                            best_id = str(tid)
+                            best_once = bool(once)
+                            best_cd = float(cd)
+                now2 = time.monotonic()
+                if (now2 - float(last_log_at)) >= max(0.2, float(poll_interval)):
+                    last_log_at = now2
+                    if best_delta is not None:
+                        within = bool(float(best_delta) <= float(tol))
+                        logger.info(
+                            "ArmVision: best iq=%s api=%s px=%.6f target=%.6f delta=%.6f tol=%.6f within=%s",
+                            str(best_iq),
+                            str(best_api),
+                            float(best_px),
+                            float(best_target),
+                            float(best_delta),
+                            float(tol),
+                            str(within).lower(),
+                        )
+                        if bool(debug) and all_deltas:
+                            all_deltas.sort(key=lambda x: float(x[0]))
+                            n = len(all_deltas) if int(debug_top) <= 0 else min(int(debug_top), len(all_deltas))
+                            top = all_deltas[:n]
+                            dump_now = within or (now2 - float(last_debug_dump_at) >= 5.0)
+                            if dump_now:
+                                last_debug_dump_at = now2
+                                for d, iq_sym, api_sym, px, tgt, tid in top:
+                                    logger.info(
+                                        "ArmVision: cand iq=%s api=%s px=%.6f target=%.6f delta=%.6f within=%s id=%s",
+                                        str(iq_sym),
+                                        str(api_sym),
+                                        float(px),
+                                        float(tgt),
+                                        float(d),
+                                        str(float(d) <= float(tol)).lower(),
+                                        str(tid),
+                                    )
+                    else:
+                        logger.info("ArmVision: sem preço da API disponível (aguardando)")
+                if best_delta is not None and float(best_delta) <= float(tol):
+                    armed_iq = str(best_iq)
+                    armed_api = str(best_api)
+                    armed_target = float(best_target)
+                    armed_id = str(best_id)
+                    armed_once = bool(best_once)
+                    armed_cooldown = float(best_cd)
+                    break
+                time.sleep(float(poll_interval))
+
+            if armed_iq is None:
+                logger.info("ArmVision: sem proximidade (timeout): price_timeout=%.1fs", float(price_timeout))
+                if not bool(continuous):
+                    return 2
+                continue
+
+            logger.info(
+                "ArmVision: ARMADO: iq=%s api=%s target=%.6f tol=%.6f id=%s",
+                str(armed_iq),
+                str(armed_api),
+                float(armed_target),
+                float(tol),
+                str(armed_id),
+            )
+            if bool(args.dry_run):
+                if not bool(continuous):
+                    return 0
+                continue
+
+            bot._open_asset(
+                armed_iq,
+                step_delay_seconds=(None if step_delay is None else float(step_delay)),
+                stage_delay_seconds=(None if stage_delay is None else float(stage_delay)),
+                debug=bool(debug),
+            )
+
+            tolerance_px = int(config.gui.cross_tolerance_px)
+            require_entry = bool(config.gui.touch_requires_entry)
+            dt = 1.0 / max(60.0, float(config.gui.fps) * 6.0)
+
+            touch_deadline = time.monotonic() + max(1.0, float(touch_timeout_seconds))
+            last_support_y: int | None = None
+            last_resistance_y: int | None = None
+            was_in_support: bool | None = None
+            was_in_resistance: bool | None = None
+            stable_support = 0
+            stable_resistance = 0
+            stable_support_y: int | None = None
+            stable_resistance_y: int | None = None
+            last_adjust_at = 0.0
+            last_touch_log_at = 0.0
+
+            logger.info("ArmVision: aguardando toque (auto direção) timeout=%.1fs", float(touch_timeout_seconds))
+            touched = False
+            while time.monotonic() < touch_deadline:
+                now3 = time.monotonic()
+                _maybe_panel_ping(now3, "touch", {"iq_symbol": str(armed_iq)})
+                frame = bot._grab_frame_for_vision()
+                vr = analyze_frame(frame, config.gui)
+                if vr.price_y is None:
+                    time.sleep(dt)
+                    continue
+                price_y = int(vr.price_y)
+
+                if vr.support_y is not None:
+                    last_support_y = int(vr.support_y)
+                if vr.resistance_y is not None:
+                    last_resistance_y = int(vr.resistance_y)
+
+                if last_support_y is None:
+                    stable_support = 0
+                    stable_support_y = None
+                else:
+                    if stable_support_y is None:
+                        stable_support_y = int(last_support_y)
+                        stable_support = 1
+                    else:
+                        if abs(int(last_support_y) - int(stable_support_y)) <= max(1, tolerance_px):
+                            stable_support += 1
+                        else:
+                            stable_support_y = int(last_support_y)
+                            stable_support = 1
+
+                if last_resistance_y is None:
+                    stable_resistance = 0
+                    stable_resistance_y = None
+                else:
+                    if stable_resistance_y is None:
+                        stable_resistance_y = int(last_resistance_y)
+                        stable_resistance = 1
+                    else:
+                        if abs(int(last_resistance_y) - int(stable_resistance_y)) <= max(1, tolerance_px):
+                            stable_resistance += 1
+                        else:
+                            stable_resistance_y = int(last_resistance_y)
+                            stable_resistance = 1
+
+                if (stable_support_y is None and stable_resistance_y is None) and auto_adjust and (now3 - float(last_adjust_at) >= 0.8):
+                    last_adjust_at = now3
+                    bot._try_make_lines_visible()
+
+                inside_support = None
+                inside_resistance = None
+                touched_support = False
+                touched_resistance = False
+                if stable_support_y is not None and stable_support >= 1:
+                    inside_support = abs(int(price_y) - int(stable_support_y)) <= tolerance_px
+                    if require_entry:
+                        if was_in_support is None:
+                            was_in_support = inside_support
+                        elif bool(inside_support) and (not bool(was_in_support)):
+                            touched_support = True
+                        was_in_support = inside_support
+                    else:
+                        if bool(inside_support):
+                            touched_support = True
+                if stable_resistance_y is not None and stable_resistance >= 1:
+                    inside_resistance = abs(int(price_y) - int(stable_resistance_y)) <= tolerance_px
+                    if require_entry:
+                        if was_in_resistance is None:
+                            was_in_resistance = inside_resistance
+                        elif bool(inside_resistance) and (not bool(was_in_resistance)):
+                            touched_resistance = True
+                        was_in_resistance = inside_resistance
+                    else:
+                        if bool(inside_resistance):
+                            touched_resistance = True
+
+                if now3 - float(last_touch_log_at) >= max(0.2, float(touch_log_interval)):
+                    last_touch_log_at = now3
+                    logger.info(
+                        "ArmVisionTouch: price_y=%s support_y=%s resistance_y=%s inside_support=%s inside_resistance=%s tol=%s",
+                        int(price_y),
+                        (None if stable_support_y is None else int(stable_support_y)),
+                        (None if stable_resistance_y is None else int(stable_resistance_y)),
+                        inside_support,
+                        inside_resistance,
+                        int(tolerance_px),
+                    )
+
+                if touched_support or touched_resistance:
+                    if touched_support and touched_resistance:
+                        ds = abs(int(price_y) - int(stable_support_y)) if stable_support_y is not None else 10**9
+                        dr = abs(int(price_y) - int(stable_resistance_y)) if stable_resistance_y is not None else 10**9
+                        direction = "call" if ds <= dr else "put"
+                    elif touched_resistance:
+                        direction = "put"
+                    else:
+                        direction = "call"
+                    logger.info("ArmVision: TOQUE DETECTADO: direction=%s price_y=%s", direction, int(price_y))
+                    
+                    # Captura o preço da API no momento do trade
+                    trade_px = None
+                    if armed_api:
+                        try:
+                            trade_px = bot._fetch_price_from_api(armed_api)
+                        except Exception:
+                            trade_px = None
+                    
+                    bot._execute_trade(direction)
+                    
+                    # Envia evento de trade iniciado para o painel
+                    if armed_iq:
+                        try:
+                            bot._panel_emit("trade_step", {
+                                "step": "trade_opened",
+                                "iq_symbol": str(armed_iq),
+                                "api_symbol": str(armed_api or ""),
+                                "direction": str(direction),
+                                "target_price": float(armed_target or 0.0),
+                                "entry_price": float(trade_px) if trade_px is not None else None,
+                                "trigger_id": str(armed_id or "")
+                            })
+                        except Exception:
+                            pass
+
+                    touched = True
+                    break
+
+                time.sleep(dt)
+
+            if not touched:
+                logger.info("ArmVision: Sem toque (timeout): timeout=%.1fs", float(touch_timeout_seconds))
+                if not bool(continuous):
+                    return 2
+            else:
+                trades_done += 1
+                if armed_id is not None:
+                    if bool(armed_once):
+                        fired_once.add(str(armed_id))
+                    cd = max(0.0, float(armed_cooldown))
+                    if cd > 0.0:
+                        cooldown_until[str(armed_id)] = time.monotonic() + cd
+                trade_lock_until = time.monotonic() + max(1.0, float(config.gui.expiry_seconds))
+                if int(max_trades) > 0 and int(trades_done) >= int(max_trades):
+                    logger.info("ArmVision: max_trades atingido: %d", int(trades_done))
+                    return 0
+                
+                # Aguarda o tempo de expiração para verificar o resultado
+                expiry_sec = float(config.gui.expiry_seconds)
+                logger.info("ArmVision: aguardando %ds de expiração para checar resultado...", int(expiry_sec))
+                
+                # Espera 5 segundos a menos para não perder o timing da próxima operação, 
+                # mas o suficiente para o preço ter se movido
+                time.sleep(max(1.0, expiry_sec - 5.0))
+                
+                result_px = None
+                if armed_api:
+                    try:
+                        result_px = bot._fetch_price_from_api(armed_api)
+                    except Exception:
+                        result_px = None
+                
+                if trade_px is not None and result_px is not None:
+                    win = False
+                    if direction == "call":
+                        win = float(result_px) > float(trade_px)
+                    else:
+                        win = float(result_px) < float(trade_px)
+                    
+                    status = "WIN" if win else "LOSS"
+                    logger.info("ArmVision: RESULTADO: %s (Entry: %.6f, Exit: %.6f)", status, float(trade_px), float(result_px))
+                    
+                    # Envia resultado para o painel
+                    try:
+                        bot._panel_emit("trade_result", {
+                            "iq_symbol": str(armed_iq),
+                            "api_symbol": str(armed_api or ""),
+                            "direction": str(direction),
+                            "entry_price": float(trade_px),
+                            "exit_price": float(result_px),
+                            "win": bool(win),
+                            "status": status,
+                            "trigger_id": str(armed_id or "")
+                        })
+                    except Exception:
+                        pass
+                else:
+                    logger.info("ArmVision: não foi possível determinar resultado (preço API indisponível)")
+
+            if not bool(continuous):
+                return 0
 
     if args.cmd == "hsv":
         capturer = ScreenCapturer(None if bool(args.full) else config.gui.roi)

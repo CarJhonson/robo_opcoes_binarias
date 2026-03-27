@@ -12,6 +12,7 @@ from .vision import analyze_frame
 from .win_input import (
     emergency_stop_pressed,
     find_window_rect,
+    find_window_hwnds,
     left_click,
     move_mouse,
     mouse_wheel,
@@ -62,6 +63,7 @@ _MARKET_HOURS = {
     "BTC/USD": {"mon_thu": [("02:00", "14:00")], "fri_close": "14:00", "sun_open": None},
     "GBP/USD": {"mon_thu": [("03:00", "17:00")], "fri_close": "15:30", "sun_open": None},
     "USD/CAD": {"mon_thu": [("03:00", "15:00")], "fri_close": "15:00", "sun_open": None},
+    "USD/CHF": {"mon_thu": [("10:00", "14:00")], "fri_close": "14:00", "sun_open": None},
     "EUR/GBP": {"mon_thu": [("03:00", "13:00")], "fri_close": "13:00", "sun_open": None},
     "EUR/CAD": {"mon_thu": [("04:00", "16:00")], "fri_close": "16:00", "sun_open": None},
     "GBP/CAD": {"mon_thu": [("05:00", "16:00")], "fri_close": "16:00", "sun_open": None},
@@ -227,9 +229,14 @@ def request_emergency_stop() -> None:
 
 
 class IqOptionGuiBot:
-    def __init__(self, config: BotConfig, dry_run: bool = False):
+    def __init__(self, config: BotConfig, dry_run: bool = False, disable_alerts: bool = False):
         self._cfg = config
-        self._gui = config.gui
+        if bool(disable_alerts):
+            from dataclasses import replace
+
+            self._gui = replace(config.gui, alerts_enabled=False, alerts_trade_only_when_alerted=False)
+        else:
+            self._gui = config.gui
         self._dry_run = dry_run
         self._capturer: ScreenCapturer | None = None
         self._ui_capturer: ScreenCapturer | None = None
@@ -248,6 +255,8 @@ class IqOptionGuiBot:
         self._prev_price_y: int | None = None
         self._last_support_y: int | None = None
         self._last_resistance_y: int | None = None
+        self._fired_support_y: int | None = None
+        self._fired_resistance_y: int | None = None
         self._last_trade_at = 0.0
         self._trade_lock_until = 0.0
         self._alert_trade_until = 0.0
@@ -306,7 +315,9 @@ class IqOptionGuiBot:
         self._panel_last_levels_fetch_at = 0.0
         self._panel_levels_cache: list[dict] = []
         self._panel_triggers_cache: list[dict] = []
+        self._panel_assets_cache: list[dict] = []
         self._panel_last_price_emit_at: dict[str, float] = {}
+        self._panel_last_http_err_at = 0.0
 
     def _ensure_emergency_stop(self) -> None:
         if _EMERGENCY_STOP.is_set():
@@ -366,8 +377,10 @@ class IqOptionGuiBot:
             val = v.strip()
             if val and ((val[0] == val[-1]) and val[0] in {"'", '"'}):
                 val = val[1:-1]
-            if key not in os.environ:
-                os.environ[key] = val
+            if key and val:
+                # Sempre define se tiver valor no .env, mesmo que esteja vazio no environ
+                if not os.environ.get(key):
+                    os.environ[key] = val
 
     def _panel_cfg(self):
         api_cfg = getattr(self._cfg, "api", None)
@@ -383,15 +396,53 @@ class IqOptionGuiBot:
             return None
         return panel
 
+    def _panel_fetch_remote_config_enabled(self) -> bool:
+        panel = self._panel_cfg()
+        if panel is None:
+            return False
+        return bool(getattr(panel, "fetch_remote_config", False))
+
+    def _panel_send_price_events(self) -> bool:
+        panel = self._panel_cfg()
+        if panel is None:
+            return False
+        return bool(getattr(panel, "send_price_events", False))
+
+    def _panel_send_verbose_events(self) -> bool:
+        panel = self._panel_cfg()
+        if panel is None:
+            return False
+        return bool(getattr(panel, "send_verbose_events", False))
+
     def _panel_api_key(self) -> str:
         panel = self._panel_cfg()
         if panel is None:
             return ""
-        key_env = str(getattr(panel, "api_key_env", "ROBO_PANEL_API_KEY") or "ROBO_PANEL_API_KEY").strip()
-        v = str(os.environ.get(key_env, "") or "").strip()
+        key_env_raw = str(getattr(panel, "api_key_env", "ROBO_PANEL_API_KEY") or "ROBO_PANEL_API_KEY").strip()
+        robot_id = self._panel_robot_id()
+        robot_sfx = "".join(ch for ch in str(robot_id).upper() if ch.isalnum() or ch == "_")
+        candidates = [key_env_raw]
+        if robot_sfx:
+            candidates.insert(0, f"{key_env_raw}_{robot_sfx}")
+        candidates.append("ROBO_PANEL_API_KEY")
+        v = ""
+        for env_name in candidates:
+            vv = str(os.environ.get(env_name, "") or "").strip()
+            if vv:
+                v = vv
+                break
         if (not v) and (not self._dotenv_loaded):
             self._try_load_dotenv(".env")
-            v = str(os.environ.get(key_env, "") or "").strip()
+            for env_name in candidates:
+                vv = str(os.environ.get(env_name, "") or "").strip()
+                if vv:
+                    v = vv
+                    break
+        if v:
+            mask = f"{v[:4]}...{v[-4:]}" if len(v) > 10 else "***"
+            logger.debug("Painel API Key carregada: %s (len=%d)", mask, len(v))
+        else:
+            logger.warning("Painel API Key não encontrada em %s", candidates)
         return v
 
     def _panel_base_url(self) -> str:
@@ -405,6 +456,71 @@ class IqOptionGuiBot:
         if panel is None:
             return ""
         return str(getattr(panel, "robot_id", "default") or "default").strip()
+
+    def restart_iq_option(self) -> bool:
+        """Encerra e reinicia o processo da IQ Option."""
+        logger.info("Solicitada reinicialização da IQ Option...")
+        
+        # 1. Encontrar o executável (geralmente IQ Option.exe)
+        # Vamos tentar descobrir o path pelo processo rodando
+        import subprocess
+        
+        # Lista de possíveis nomes de executáveis
+        exe_names = ["IQ Option.exe", "IQOption.exe"]
+        
+        # Tenta matar os processos
+        killed = False
+        for name in exe_names:
+            try:
+                # taskkill /F /IM "IQ Option.exe"
+                subprocess.run(["taskkill", "/F", "/IM", name], capture_output=True, check=False)
+                killed = True
+            except Exception:
+                pass
+        
+        if not killed:
+            logger.warning("Nenhum processo da IQ Option encontrado para encerrar.")
+        else:
+            logger.info("Processos da IQ Option encerrados.")
+            time.sleep(2.0)
+
+        # 2. Tentar reiniciar. 
+        # Como não sabemos o path exato, uma abordagem comum é usar o comando 'start' 
+        # que procura no registro ou usar caminhos padrões.
+        # Outra opção é o usuário ter o path no config, mas vamos tentar o mais comum:
+        
+        potential_paths = [
+            os.path.expandvars(r"%LOCALAPPDATA%\IQ Option\IQ Option.exe"),
+            os.path.expandvars(r"%PROGRAMFILES%\IQ Option\IQ Option.exe"),
+            os.path.expandvars(r"%PROGRAMFILES(X86)%\IQ Option\IQ Option.exe"),
+        ]
+        
+        started = False
+        for path in potential_paths:
+            if os.path.exists(path):
+                try:
+                    logger.info("Iniciando IQ Option de: %s", path)
+                    subprocess.Popen([path], cwd=os.path.dirname(path), start_new_session=True)
+                    started = True
+                    break
+                except Exception as e:
+                    logger.error("Erro ao iniciar IQ Option de %s: %s", path, e)
+        
+        if not started:
+            # Tenta via comando shell 'start' que pode resolver o atalho
+            try:
+                logger.info("Tentando iniciar via comando 'start'...")
+                subprocess.run("start \"\" \"IQ Option\"", shell=True, check=False)
+                started = True
+            except Exception:
+                pass
+                
+        if started:
+            logger.info("Comando de inicialização enviado com sucesso.")
+            return True
+        else:
+            logger.error("Não foi possível localizar o executável da IQ Option para reiniciar.")
+            return False
 
     def _panel_start(self) -> None:
         if self._panel_cfg() is None:
@@ -426,11 +542,31 @@ class IqOptionGuiBot:
                 ev_type, payload = item
                 try:
                     self._panel_post_event(str(ev_type), payload)
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._panel_log_http_error("POST", "events", e)
 
         self._panel_thread = threading.Thread(target=_worker, daemon=True, name="panel-events")
         self._panel_thread.start()
+
+    def _panel_log_http_error(self, method: str, kind: str, err: Exception, url: str | None = None, body: bytes | None = None, code: int | None = None) -> None:
+        now = time.monotonic()
+        if now - float(self._panel_last_http_err_at) < 5.0:
+            return
+        self._panel_last_http_err_at = now
+        u = str(url or "").strip()
+        msg = str(err)
+        if body is not None:
+            try:
+                btxt = body.decode("utf-8", errors="ignore")
+            except Exception:
+                btxt = ""
+            btxt = btxt.strip().replace("\n", " ")
+        else:
+            btxt = ""
+        if code is not None:
+            logger.warning("Painel HTTP erro: %s %s code=%s url=%s err=%s body=%s", str(method), str(kind), int(code), u, msg, btxt[:350])
+        else:
+            logger.warning("Painel HTTP erro: %s %s url=%s err=%s body=%s", str(method), str(kind), u, msg, btxt[:350])
 
     def _panel_emit(self, event_type: str, payload: dict) -> None:
         if self._panel_cfg() is None:
@@ -440,6 +576,7 @@ class IqOptionGuiBot:
         obj["event_type"] = str(event_type or "")
         obj["robot_id"] = self._panel_robot_id()
         obj["ts"] = time.time()
+        obj["dt"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
         with self._panel_q_cond:
             self._panel_q.append((str(event_type or ""), obj))
             self._panel_q_cond.notify()
@@ -453,17 +590,32 @@ class IqOptionGuiBot:
         url = f"{base_url}{path}"
         timeout = float(getattr(panel, "timeout_seconds", 1.5) or 1.5)
         key = self._panel_api_key()
+        robot_id = self._panel_robot_id()
 
         import json
+        import urllib.error
         import urllib.request
 
         data = json.dumps(payload or {}).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
+        if robot_id:
+            headers["X-Robot-ID"] = str(robot_id)
         req = urllib.request.Request(url, method="POST", data=data, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp.read()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read(800)
+            except Exception:
+                body = None
+            self._panel_log_http_error("POST", "events", e, url=url, body=body, code=int(getattr(e, "code", 0) or 0))
+            return
+        except Exception as e:
+            self._panel_log_http_error("POST", "events", e, url=url)
+            return
 
     def _panel_fetch_levels(self) -> list[dict] | None:
         panel = self._panel_cfg()
@@ -476,6 +628,7 @@ class IqOptionGuiBot:
         robot_id = self._panel_robot_id()
 
         import json
+        import urllib.error
         import urllib.parse
         import urllib.request
 
@@ -486,9 +639,22 @@ class IqOptionGuiBot:
         headers = {"Accept": "application/json"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
+        if robot_id:
+            headers["X-Robot-ID"] = str(robot_id)
         req = urllib.request.Request(url, method="GET", headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read(800)
+            except Exception:
+                body = None
+            self._panel_log_http_error("GET", "levels", e, url=url, body=body, code=int(getattr(e, "code", 0) or 0))
+            return None
+        except Exception as e:
+            self._panel_log_http_error("GET", "levels", e, url=url)
+            return None
         try:
             obj = json.loads(raw.decode("utf-8", errors="ignore"))
         except Exception:
@@ -501,6 +667,50 @@ class IqOptionGuiBot:
             if isinstance(it, dict):
                 out.append(dict(it))
         return out
+
+    def _panel_fetch_config(self) -> dict | None:
+        panel = self._panel_cfg()
+        if panel is None:
+            return None
+        base_url = self._panel_base_url()
+        path = str(getattr(panel, "config_path", "/api/robot/config") or "/api/robot/config").strip()
+        timeout = float(getattr(panel, "timeout_seconds", 1.5) or 1.5)
+        key = self._panel_api_key()
+        robot_id = self._panel_robot_id()
+
+        import json
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        q = urllib.parse.urlencode({"robot_id": robot_id}) if robot_id else ""
+        url = f"{base_url}{path}"
+        if q:
+            url = f"{url}?{q}"
+        headers = {"Accept": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        if robot_id:
+            headers["X-Robot-ID"] = str(robot_id)
+        req = urllib.request.Request(url, method="GET", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read(800)
+            except Exception:
+                body = None
+            self._panel_log_http_error("GET", "config", e, url=url, body=body, code=int(getattr(e, "code", 0) or 0))
+            return None
+        except Exception as e:
+            self._panel_log_http_error("GET", "config", e, url=url)
+            return None
+        try:
+            obj = json.loads(raw.decode("utf-8", errors="ignore"))
+        except Exception:
+            return None
+        return obj if isinstance(obj, dict) else None
 
     def _expand_panel_levels_to_triggers(self, levels: list[dict]) -> list[dict]:
         out: list[dict] = []
@@ -719,6 +929,8 @@ class IqOptionGuiBot:
         prev_price_y: dict[int, int | None] = {0: None, 1: None, 2: None, 3: None}
         last_support_y: dict[int, int | None] = {0: None, 1: None, 2: None, 3: None}
         last_resistance_y: dict[int, int | None] = {0: None, 1: None, 2: None, 3: None}
+        fired_support_y: dict[int, int | None] = {0: None, 1: None, 2: None, 3: None}
+        fired_resistance_y: dict[int, int | None] = {0: None, 1: None, 2: None, 3: None}
         last_trade_at: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0}
         trade_lock_until: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0}
         last_adjust_at: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0}
@@ -1053,13 +1265,6 @@ class IqOptionGuiBot:
                         prev_price_y[idx] = price_y
                         continue
 
-                    if now - float(last_trade_at[idx]) < float(self._gui.cooldown_seconds):
-                        prev_price_y[idx] = price_y
-                        continue
-                    if bool(self._gui.prevent_overlapping_trades) and now < float(trade_lock_until[idx]):
-                        prev_price_y[idx] = price_y
-                        continue
-
                     action = _decide_action(
                         int(prev_price_y[idx]),
                         price_y,
@@ -1084,6 +1289,45 @@ class IqOptionGuiBot:
                         continue
 
                     direction, reason = action
+
+                    if bool(self._gui.prevent_overlapping_trades) and now < float(trade_lock_until[idx]):
+                        level_lock_dist = max(2, int(getattr(self._gui, "line_update_min_distance_px", 12) or 12))
+                        if str(direction) == "call":
+                            ly = last_support_y[idx]
+                            if ly is None:
+                                continue
+                            prev_ly = fired_support_y[idx]
+                            if prev_ly is not None and abs(int(ly) - int(prev_ly)) <= level_lock_dist:
+                                continue
+                            fired_support_y[idx] = int(ly)
+                        else:
+                            ly = last_resistance_y[idx]
+                            if ly is None:
+                                continue
+                            prev_ly = fired_resistance_y[idx]
+                            if prev_ly is not None and abs(int(ly) - int(prev_ly)) <= level_lock_dist:
+                                continue
+                            fired_resistance_y[idx] = int(ly)
+                        action_pt = "COMPRA" if str(direction) == "call" else "VENDA"
+                        logger.info("GRID cell=%d %s (%s) motivo=%s IGNORADO (operação em andamento)", int(idx), action_pt, str(direction), str(reason))
+                        continue
+
+                    if now - float(last_trade_at[idx]) < float(self._gui.cooldown_seconds):
+                        continue
+
+                    level_lock_dist = max(2, int(getattr(self._gui, "line_update_min_distance_px", 12) or 12))
+                    if str(direction) == "call":
+                        ly = last_support_y[idx]
+                        prev_ly = fired_support_y[idx]
+                        if ly is not None and prev_ly is not None and abs(int(ly) - int(prev_ly)) <= level_lock_dist:
+                            continue
+                        fired_support_y[idx] = ly if ly is not None else fired_support_y[idx]
+                    else:
+                        ly = last_resistance_y[idx]
+                        prev_ly = fired_resistance_y[idx]
+                        if ly is not None and prev_ly is not None and abs(int(ly) - int(prev_ly)) <= level_lock_dist:
+                            continue
+                        fired_resistance_y[idx] = ly if ly is not None else fired_resistance_y[idx]
                     cell_rect = Rect(
                         left=int(roi.left) + int(x0),
                         top=int(roi.top) + int(y0),
@@ -1097,7 +1341,7 @@ class IqOptionGuiBot:
                     invest_pt = _offset_pt(cell_rect, "invest")
                     expiry_pt = _offset_pt(cell_rect, "expiry")
                     option_pt = _offset_pt(cell_rect, "expiry_option")
-                    click_pt = _offset_pt(cell_rect, direction)
+                    click_pt = _offset_pt(cell_rect, str(direction))
                     action_pt = "COMPRA" if str(direction) == "call" else "VENDA"
                     logger.info("GRID cell=%d %s (%s) motivo=%s", int(idx), action_pt, str(direction), str(reason))
                     logger.debug(
@@ -1183,6 +1427,8 @@ class IqOptionGuiBot:
         prev_price_y: dict[int, int | None] = {i: None for i in range(len(assets))}
         last_support_y: dict[int, int | None] = {i: None for i in range(len(assets))}
         last_resistance_y: dict[int, int | None] = {i: None for i in range(len(assets))}
+        fired_support_y: dict[int, int | None] = {i: None for i in range(len(assets))}
+        fired_resistance_y: dict[int, int | None] = {i: None for i in range(len(assets))}
         last_trade_at: dict[int, float] = {i: 0.0 for i in range(len(assets))}
         trade_lock_until: dict[int, float] = {i: 0.0 for i in range(len(assets))}
         last_warn_at = 0.0
@@ -1203,10 +1449,12 @@ class IqOptionGuiBot:
             time.sleep(0.20)
             _click(asset.expiry_option_click)
             time.sleep(0.20)
+            call_pt = asset.call_click
+            put_pt = asset.put_click
             if str(direction) == "call":
-                _click(asset.call_click)
+                _click(call_pt)
             else:
-                _click(asset.put_click)
+                _click(put_pt)
 
         while True:
             self._ensure_emergency_stop()
@@ -1238,14 +1486,6 @@ class IqOptionGuiBot:
                 if prev_price_y[idx] is None:
                     prev_price_y[idx] = price_y
                     continue
-
-                if now - float(last_trade_at[idx]) < float(self._gui.cooldown_seconds):
-                    prev_price_y[idx] = price_y
-                    continue
-                if bool(self._gui.prevent_overlapping_trades) and now < float(trade_lock_until[idx]):
-                    prev_price_y[idx] = price_y
-                    continue
-
                 action = _decide_action(
                     int(prev_price_y[idx]),
                     price_y,
@@ -1259,6 +1499,49 @@ class IqOptionGuiBot:
                     continue
 
                 direction, reason = action
+
+                if bool(self._gui.prevent_overlapping_trades) and now < float(trade_lock_until[idx]):
+                    level_lock_dist = max(2, int(getattr(self._gui, "line_update_min_distance_px", 12) or 12))
+                    if str(direction) == "call":
+                        ly = last_support_y[idx]
+                        if ly is None:
+                            continue
+                        prev_ly = fired_support_y[idx]
+                        if prev_ly is not None and abs(int(ly) - int(prev_ly)) <= level_lock_dist:
+                            continue
+                        fired_support_y[idx] = int(ly)
+                    else:
+                        ly = last_resistance_y[idx]
+                        if ly is None:
+                            continue
+                        prev_ly = fired_resistance_y[idx]
+                        if prev_ly is not None and abs(int(ly) - int(prev_ly)) <= level_lock_dist:
+                            continue
+                        fired_resistance_y[idx] = int(ly)
+                    action_pt = "COMPRA" if str(direction) == "call" else "VENDA"
+                    nm = str(getattr(asset, "name", "") or "").strip()
+                    if nm:
+                        logger.info("MULTI idx=%d %s (%s) nome=%s motivo=%s IGNORADO (operação em andamento)", int(idx), action_pt, str(direction), nm, str(reason))
+                    else:
+                        logger.info("MULTI idx=%d %s (%s) motivo=%s IGNORADO (operação em andamento)", int(idx), action_pt, str(direction), str(reason))
+                    continue
+
+                if now - float(last_trade_at[idx]) < float(self._gui.cooldown_seconds):
+                    continue
+
+                level_lock_dist = max(2, int(getattr(self._gui, "line_update_min_distance_px", 12) or 12))
+                if str(direction) == "call":
+                    ly = last_support_y[idx]
+                    prev_ly = fired_support_y[idx]
+                    if ly is not None and prev_ly is not None and abs(int(ly) - int(prev_ly)) <= level_lock_dist:
+                        continue
+                    fired_support_y[idx] = ly if ly is not None else fired_support_y[idx]
+                else:
+                    ly = last_resistance_y[idx]
+                    prev_ly = fired_resistance_y[idx]
+                    if ly is not None and prev_ly is not None and abs(int(ly) - int(prev_ly)) <= level_lock_dist:
+                        continue
+                    fired_resistance_y[idx] = ly if ly is not None else fired_resistance_y[idx]
                 action_pt = "COMPRA" if str(direction) == "call" else "VENDA"
                 nm = str(getattr(asset, "name", "") or "").strip()
                 if nm:
@@ -1496,13 +1779,18 @@ class IqOptionGuiBot:
         _click(center)
         time.sleep(0.04)
 
-    def _wait_for_visual_touch(self, direction: str, timeout_seconds: float = 20.0) -> bool:
+    def _wait_for_visual_touch(
+        self,
+        direction: str,
+        timeout_seconds: float = 20.0,
+        require_entry_override: bool | None = None,
+    ) -> bool:
         direction_norm = str(direction or "").strip().lower()
         if direction_norm not in {"call", "put"}:
             return False
 
         tolerance_px = int(self._gui.cross_tolerance_px)
-        require_entry = bool(self._gui.touch_requires_entry)
+        require_entry = bool(require_entry_override) if require_entry_override is not None else bool(self._gui.touch_requires_entry)
         min_update_dist = max(0, int(self._gui.line_update_min_distance_px))
         dt = 1.0 / max(24.0, float(self._gui.fps) * 4.0)
 
@@ -1511,6 +1799,8 @@ class IqOptionGuiBot:
         last_resistance_y: int | None = None
         was_inside: bool | None = None
         last_adjust_at = 0.0
+        adjust_count = 0
+        max_adjusts = 3
         stable_line_count = 0
         stable_line_y: int | None = None
 
@@ -1535,8 +1825,9 @@ class IqOptionGuiBot:
             line_y = last_support_y if direction_norm == "call" else last_resistance_y
             if line_y is None:
                 now = time.monotonic()
-                if now - float(last_adjust_at) >= 0.8:
+                if now - float(last_adjust_at) >= 0.8 and int(adjust_count) < int(max_adjusts):
                     last_adjust_at = now
+                    adjust_count += 1
                     self._try_make_lines_visible()
                 stable_line_count = 0
                 stable_line_y = None
@@ -1768,6 +2059,7 @@ class IqOptionGuiBot:
         ping_dt = max(0.1, float(ping_interval_seconds))
         last_ping_at = 0.0
         last_ping_price: dict[str, float] = {}
+        last_panel_ping_at = 0.0
 
         while True:
             self._ensure_emergency_stop()
@@ -1775,20 +2067,35 @@ class IqOptionGuiBot:
             now = time.monotonic()
 
             panel = self._panel_cfg()
-            if panel is not None:
+            fetch_remote = (panel is not None) and self._panel_fetch_remote_config_enabled()
+            if fetch_remote:
                 poll_dt = float(getattr(panel, "levels_poll_interval_seconds", 2.0) or 2.0)
                 if now - float(self._panel_last_levels_fetch_at) >= max(0.25, poll_dt) or not self._panel_levels_cache:
                     self._panel_last_levels_fetch_at = now
                     try:
-                        lv = self._panel_fetch_levels()
+                        cfg = self._panel_fetch_config()
                     except Exception:
-                        lv = None
+                        cfg = None
+                    levels = None
+                    assets = None
+                    if isinstance(cfg, dict):
+                        levels = cfg.get("levels")
+                        assets = cfg.get("assets")
+                    if isinstance(levels, list):
+                        lv = [dict(it) for it in levels if isinstance(it, dict)]
+                    else:
+                        try:
+                            lv = self._panel_fetch_levels()
+                        except Exception:
+                            lv = None
                     if lv is not None:
                         self._panel_levels_cache = lv
                         self._panel_triggers_cache = self._expand_panel_levels_to_triggers(lv)
+                    if isinstance(assets, list):
+                        self._panel_assets_cache = [dict(it) for it in assets if isinstance(it, dict)]
 
             panel_triggers: list[ApiTriggerConfig] = []
-            if self._panel_triggers_cache:
+            if fetch_remote and self._panel_triggers_cache:
                 for it in self._panel_triggers_cache:
                     try:
                         panel_triggers.append(
@@ -1818,12 +2125,30 @@ class IqOptionGuiBot:
                     watch_symbols.add(str(getattr(lv, "api_symbol", None) or getattr(lv, "iq_symbol", "")))
                 except Exception:
                     pass
-            for lv in self._panel_levels_cache:
+            if fetch_remote:
+                for lv in self._panel_levels_cache:
+                    try:
+                        watch_symbols.add(str(lv.get("api_symbol") or lv.get("iq_symbol") or ""))
+                    except Exception:
+                        pass
+                for a in self._panel_assets_cache:
+                    try:
+                        if ("enabled" in a) and (not bool(a.get("enabled"))):
+                            continue
+                        watch_symbols.add(str(a.get("api_symbol") or a.get("iq_symbol") or ""))
+                    except Exception:
+                        pass
+            watch_symbols = {str(s).strip() for s in watch_symbols if str(s).strip()}
+
+            if panel is not None and (now - float(last_panel_ping_at) >= 10.0):
+                last_panel_ping_at = now
                 try:
-                    watch_symbols.add(str(lv.get("api_symbol") or lv.get("iq_symbol") or ""))
+                    self._panel_emit(
+                        "trade_step",
+                        {"step": "ping", "mode": "api", "provider": str(provider), "watch_symbols": int(len(watch_symbols))},
+                    )
                 except Exception:
                     pass
-            watch_symbols = {str(s).strip() for s in watch_symbols if str(s).strip()}
 
             if not watch_symbols:
                 time.sleep(dt)
@@ -1850,7 +2175,7 @@ class IqOptionGuiBot:
                             prev_price[api_symbol] = float(last_price[api_symbol])
                         last_price[api_symbol] = float(px)
                         last_fetch_at[api_symbol] = now
-                        if panel is not None:
+                        if panel is not None and self._panel_send_price_events():
                             last_emit = float(self._panel_last_price_emit_at.get(api_symbol, 0.0))
                             if now - last_emit >= 1.0:
                                 self._panel_last_price_emit_at[api_symbol] = now
@@ -1883,7 +2208,7 @@ class IqOptionGuiBot:
                                 prev_price[api_symbol] = float(last_price[api_symbol])
                             last_price[api_symbol] = float(px)
                             last_fetch_at[api_symbol] = now
-                            if panel is not None:
+                            if panel is not None and self._panel_send_price_events():
                                 last_emit = float(self._panel_last_price_emit_at.get(api_symbol, 0.0))
                                 if now - last_emit >= 1.0:
                                     self._panel_last_price_emit_at[api_symbol] = now
@@ -1941,9 +2266,9 @@ class IqOptionGuiBot:
                     ptxt = self._format_api_price(px)
                     dtxt = ("N/A" if delta is None else f"{delta:+.6f}")
                     if tick_age is None:
-                        parts.append(f"{s}={ptxt} Δ{dtxt} age={fetch_age:.2f}s")
+                        parts.append(f"{s}={ptxt} d{dtxt} age={fetch_age:.2f}s")
                     else:
-                        parts.append(f"{s}={ptxt} Δ{dtxt} age={fetch_age:.2f}s tick_age={tick_age:.2f}s")
+                        parts.append(f"{s}={ptxt} d{dtxt} age={fetch_age:.2f}s tick_age={tick_age:.2f}s")
                 logger.info("API ping: provider=%s %s", provider, " ".join(parts))
 
             if pending_trades:
@@ -2003,8 +2328,9 @@ class IqOptionGuiBot:
                 if (not notify_only) and (not self._dry_run):
                     if now - float(self._last_trade_at) < float(self._gui.cooldown_seconds):
                         continue
-                    if bool(self._gui.prevent_overlapping_trades) and now < float(self._trade_lock_until):
-                        continue
+                    locked = bool(self._gui.prevent_overlapping_trades) and now < float(self._trade_lock_until)
+                else:
+                    locked = False
 
                 api_symbol = str(t.api_symbol or t.iq_symbol)
                 px = last_price.get(api_symbol)
@@ -2024,7 +2350,12 @@ class IqOptionGuiBot:
                     self._format_api_price(float(t.target_price)),
                     self._format_api_price(float(px)),
                 )
-                if panel is not None:
+                if locked:
+                    fired.add(tid)
+                    last_fire_at[tid] = now
+                    logger.info("API sinal IGNORADO (operação em andamento): trigger_id=%s", tid)
+                    continue
+                if panel is not None and self._panel_send_verbose_events():
                     self._panel_emit(
                         "trigger_hit",
                         {
@@ -2095,16 +2426,25 @@ class IqOptionGuiBot:
                         )
                     else:
                         logger.info("API execução: abrindo ativo na IQ: %s", str(t.iq_symbol))
-                    if panel is not None:
+                    if panel is not None and self._panel_send_verbose_events():
                         self._panel_emit(
                             "trade_step",
                             {"trigger_id": tid, "step": "open_asset", "iq_symbol": str(t.iq_symbol), "api_symbol": api_symbol},
                         )
                     try:
                         step_delay = None
-                        if float(asset_step_delay_seconds) > 0.0:
-                            step_delay = float(asset_step_delay_seconds)
-                        self._open_asset(t.iq_symbol, step_delay_seconds=step_delay)
+                        base_sd = float(asset_step_delay_seconds)
+                        if base_sd <= 0.0:
+                            try:
+                                base_sd = float(getattr(self._gui, "click_delay_seconds", 0.0) or 0.0)
+                            except Exception:
+                                base_sd = 0.0
+                        if base_sd > 0.0:
+                            step_delay = float(base_sd)
+                        stage_delay = None
+                        if base_sd > 0.0:
+                            stage_delay = max(0.20, float(base_sd) * 2.50)
+                        self._open_asset(t.iq_symbol, step_delay_seconds=step_delay, stage_delay_seconds=stage_delay)
                     except Exception:
                         logger.exception("API execução: falha ao abrir/confirmar ativo na IQ: %s", str(t.iq_symbol))
                         last_fire_at[tid] = time.monotonic()
@@ -2119,18 +2459,18 @@ class IqOptionGuiBot:
                         "API execução: aguardando toque visual na linha (%s) antes do clique",
                         ("verde/compra" if str(t.direction).lower() == "call" else "roxa/venda"),
                     )
-                    if panel is not None:
+                    if panel is not None and self._panel_send_verbose_events():
                         self._panel_emit(
                             "trade_step",
                             {"trigger_id": tid, "step": "wait_visual_touch", "iq_symbol": str(t.iq_symbol), "api_symbol": api_symbol},
                         )
                     wait_timeout = float(touch_timeout_seconds) if float(touch_timeout_seconds) > 0.0 else 300.0
-                    if self._wait_for_visual_touch(str(t.direction), timeout_seconds=wait_timeout):
+                    if self._wait_for_visual_touch(str(t.direction), timeout_seconds=wait_timeout, require_entry_override=True):
                         logger.info(
                             "API execução: toque visual confirmado, clicando %s",
                             ("HIGHER" if str(t.direction).lower() == "call" else "LOWER"),
                         )
-                        if panel is not None:
+                        if panel is not None and self._panel_send_verbose_events():
                             self._panel_emit(
                                 "trade_step",
                                 {"trigger_id": tid, "step": "click_trade", "iq_symbol": str(t.iq_symbol), "api_symbol": api_symbol},
@@ -2181,15 +2521,13 @@ class IqOptionGuiBot:
         gui = self._gui
         if gui.asset_search_click is None:
             raise RuntimeError("gui.asset_search_click precisa estar configurado")
-        if getattr(gui, "asset_first_result_click", None) is None:
-            raise RuntimeError("gui.asset_first_result_click precisa estar configurado")
 
         sym_raw = str(iq_symbol or "").strip().upper().replace(" ", "")
         if len(sym_raw) < 3:
             raise ValueError(f"iq_symbol inválido (muito curto): {sym_raw!r}")
         logger.info("Abrindo ativo: %s", str(iq_symbol))
         panel = self._panel_cfg()
-        if panel is not None:
+        if panel is not None and self._panel_send_verbose_events():
             self._panel_emit("trade_step", {"step": "open_asset_start", "iq_symbol": str(iq_symbol)})
         self._ensure_window_relative_geometry()
         win = self._iq_window_rect()
@@ -2218,6 +2556,7 @@ class IqOptionGuiBot:
             stage_delay = None
         if stage_delay is None:
             stage_delay = 0.20
+        stage_delay = max(0.35, float(stage_delay))
 
         def _stage_sleep() -> None:
             time.sleep(float(stage_delay))
@@ -2231,21 +2570,21 @@ class IqOptionGuiBot:
                 time.sleep(float(step_delay))
 
         logger.info("Abrindo busca de ativo")
-        if panel is not None:
+        if panel is not None and self._panel_send_verbose_events():
             self._panel_emit("trade_step", {"step": "open_asset_search_click", "iq_symbol": sym_raw})
         if debug:
             logger.info("Debug clique search: x=%d y=%d", int(search_click.x), int(search_click.y))
             _stage_sleep()
         _do_click(search_click)
         time.sleep(max(0.25, float(stage_delay)))
-        watchlist_click = getattr(gui, "asset_watchlist_click", None)
+        watchlist_click = getattr(gui, "asset_watchlist_click", None) if bool(getattr(gui, "asset_use_watchlist", True)) else None
         if watchlist_click is not None and win is not None and self._rel_asset_watchlist_click is not None:
             dx, dy = self._rel_asset_watchlist_click
             watchlist_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
 
         if watchlist_click is not None:
             logger.info("Clicando na aba Watchlist")
-            if panel is not None:
+            if panel is not None and self._panel_send_verbose_events():
                 self._panel_emit("trade_step", {"step": "open_asset_watchlist_click", "iq_symbol": sym_raw})
             if debug:
                 logger.info("Debug clique watchlist: x=%d y=%d", int(watchlist_click.x), int(watchlist_click.y))
@@ -2264,7 +2603,7 @@ class IqOptionGuiBot:
         if debug:
             logger.info("Debug actions: ctrl+a then type=%s", str(sym_to_type))
             _stage_sleep()
-        if panel is not None:
+        if panel is not None and self._panel_send_verbose_events():
             self._panel_emit("trade_step", {"step": "open_asset_type_symbol", "iq_symbol": sym_raw, "typed": str(sym_to_type)})
         send_ctrl_a()
         time.sleep(max(0.10, float(stage_delay) * 0.5))
@@ -2272,17 +2611,47 @@ class IqOptionGuiBot:
         if step_delay is not None:
             time.sleep(float(step_delay))
         type_text(str(sym_to_type))
-        time.sleep(max(0.55, float(stage_delay) * 2.0))
+        time.sleep(max(0.90, float(stage_delay) * 3.0))
 
-        if first_click is not None:
-            logger.info("Clicando no primeiro resultado")
-            if panel is not None:
+        if bool(getattr(gui, "asset_select_by_keyboard", True)):
+            logger.info("Selecionando ativo por teclado (enter)")
+            if panel is not None and self._panel_send_verbose_events():
+                self._panel_emit("trade_step", {"step": "open_asset_select_keyboard", "iq_symbol": sym_raw})
+            if first_click is not None:
+                logger.info("Focando lista de resultados (clique) antes do enter")
+                if panel is not None and self._panel_send_verbose_events():
+                    self._panel_emit("trade_step", {"step": "open_asset_focus_list_click", "iq_symbol": sym_raw})
+                if debug:
+                    logger.info("Debug clique focus_list: x=%d y=%d", int(first_click.x), int(first_click.y))
+                    _stage_sleep()
+                _do_click(first_click)
+                time.sleep(max(0.20, float(stage_delay)))
+            if debug:
+                logger.info("Debug action: enter x2")
+                _stage_sleep()
+            try:
+                send_enter()
+                time.sleep(max(0.25, float(stage_delay)))
+                send_enter()
+            except Exception:
+                pass
+            time.sleep(max(0.80, float(stage_delay) * 2.8))
+        elif first_click is not None:
+            logger.info("Selecionando ativo por clique no primeiro resultado")
+            if panel is not None and self._panel_send_verbose_events():
                 self._panel_emit("trade_step", {"step": "open_asset_first_result_click", "iq_symbol": sym_raw})
             if debug:
                 logger.info("Debug clique first_result: x=%d y=%d", int(first_click.x), int(first_click.y))
                 _stage_sleep()
+            try:
+                send_enter()
+            except Exception:
+                pass
+            time.sleep(max(0.25, float(stage_delay)))
             _do_click(first_click)
-            time.sleep(max(0.70, float(stage_delay) * 2.0))
+            time.sleep(max(0.80, float(stage_delay) * 2.5))
+            _do_click(first_click)
+            time.sleep(max(0.40, float(stage_delay) * 1.5))
 
         if debug:
             logger.info("Debug action: escape")
@@ -2290,7 +2659,7 @@ class IqOptionGuiBot:
         send_escape()
         time.sleep(max(0.12, float(stage_delay) * 0.6))
         logger.info("Ativo selecionado (sem OCR): %s", sym_raw)
-        if panel is not None:
+        if panel is not None and self._panel_send_verbose_events():
             self._panel_emit("trade_step", {"step": "open_asset_done", "iq_symbol": sym_raw})
 
     def _fetch_price_from_api(self, symbol: str) -> float | None:
@@ -3124,7 +3493,7 @@ class IqOptionGuiBot:
             t = float(target)
             b = p - t
             if prev_price is None:
-                return abs(b) <= tol
+                return False
 
             a = float(prev_price) - t
 
@@ -3166,17 +3535,6 @@ class IqOptionGuiBot:
             self._prev_price_y = price_y
             return
 
-        if now - self._last_trade_at < float(self._gui.cooldown_seconds):
-            self._prev_price_y = price_y
-            return
-        if self._gui.prevent_overlapping_trades and now < self._trade_lock_until:
-            self._prev_price_y = price_y
-            return
-        if self._gui.alerts_enabled and self._gui.alerts_trade_only_when_alerted:
-            if now > float(self._alert_trade_until):
-                self._prev_price_y = price_y
-                return
-
         action = _decide_action(
             self._prev_price_y,
             price_y,
@@ -3190,6 +3548,47 @@ class IqOptionGuiBot:
             return
 
         direction, reason = action
+
+        if self._gui.alerts_enabled and self._gui.alerts_trade_only_when_alerted:
+            if now > float(self._alert_trade_until):
+                return
+
+        if self._gui.prevent_overlapping_trades and now < self._trade_lock_until:
+            if str(direction) == "call":
+                ly = self._last_support_y
+                if ly is None:
+                    return
+                level_lock_dist = max(2, int(getattr(self._gui, "line_update_min_distance_px", 12) or 12))
+                if self._fired_support_y is not None and abs(int(ly) - int(self._fired_support_y)) <= level_lock_dist:
+                    return
+                self._fired_support_y = int(ly)
+            else:
+                ly = self._last_resistance_y
+                if ly is None:
+                    return
+                level_lock_dist = max(2, int(getattr(self._gui, "line_update_min_distance_px", 12) or 12))
+                if self._fired_resistance_y is not None and abs(int(ly) - int(self._fired_resistance_y)) <= level_lock_dist:
+                    return
+                self._fired_resistance_y = int(ly)
+            logger.info("Sinal: %s (%s) IGNORADO (operação em andamento)", str(direction), str(reason))
+            return
+
+        if now - self._last_trade_at < float(self._gui.cooldown_seconds):
+            return
+
+        level_lock_dist = max(2, int(getattr(self._gui, "line_update_min_distance_px", 12) or 12))
+        if str(direction) == "call":
+            ly = self._last_support_y
+            if ly is not None and self._fired_support_y is not None and abs(int(ly) - int(self._fired_support_y)) <= level_lock_dist:
+                return
+            if ly is not None:
+                self._fired_support_y = int(ly)
+        else:
+            ly = self._last_resistance_y
+            if ly is not None and self._fired_resistance_y is not None and abs(int(ly) - int(self._fired_resistance_y)) <= level_lock_dist:
+                return
+            if ly is not None:
+                self._fired_resistance_y = int(ly)
         support_delta = None if self._last_support_y is None else int(price_y - self._last_support_y)
         resistance_delta = None if self._last_resistance_y is None else int(price_y - self._last_resistance_y)
         logger.info(
@@ -3229,7 +3628,7 @@ class IqOptionGuiBot:
             int(gui.expiry_seconds),
         )
         panel = self._panel_cfg()
-        if panel is not None:
+        if panel is not None and self._panel_send_verbose_events():
             self._panel_emit(
                 "trade_step",
                 {
@@ -3265,7 +3664,7 @@ class IqOptionGuiBot:
 
         if invest_click is not None:
             logger.info("Definindo valor: %s", _format_stake(gui.stake_value))
-            if panel is not None:
+            if panel is not None and self._panel_send_verbose_events():
                 self._panel_emit("trade_step", {"step": "set_stake", "stake": float(gui.stake_value)})
             _click(invest_click)
             time.sleep(0.05)
@@ -3280,31 +3679,29 @@ class IqOptionGuiBot:
         if expiry_click is not None:
             if gui.expiry_auto_select:
                 logger.info("Definindo expiração (auto): %ss", int(gui.expiry_seconds))
-                if panel is not None:
+                if panel is not None and self._panel_send_verbose_events():
                     self._panel_emit("trade_step", {"step": "set_expiry_auto", "expiry_seconds": float(gui.expiry_seconds)})
                 _click(expiry_click)
                 time.sleep(0.25)
-                pt = self._find_expiry_option_point(gui)
-                if pt is None:
-                    option = gui.expiry_options.get(int(gui.expiry_seconds))
-                    if win is not None and self._rel_expiry_options is not None and int(gui.expiry_seconds) in self._rel_expiry_options:
-                        odx, ody = self._rel_expiry_options[int(gui.expiry_seconds)]
-                        option = Point(x=int(win.left) + int(odx), y=int(win.top) + int(ody))
-                    if option is None:
-                        logger.warning(
-                            "Não foi possível localizar a expiração por OCR e não há expiry_options configurado; mantendo expiração atual"
-                        )
+                option = gui.expiry_options.get(int(gui.expiry_seconds))
+                if win is not None and self._rel_expiry_options is not None and int(gui.expiry_seconds) in self._rel_expiry_options:
+                    odx, ody = self._rel_expiry_options[int(gui.expiry_seconds)]
+                    option = Point(x=int(win.left) + int(odx), y=int(win.top) + int(ody))
+                if option is not None:
+                    logger.info("Selecionando expiração por expiry_options")
+                    _click(option)
+                else:
+                    pt = self._find_expiry_option_point(gui)
+                    if pt is None:
+                        logger.warning("Não há expiry_options configurado e OCR falhou; mantendo expiração atual")
                         _click(expiry_click)
                     else:
-                        logger.info("Selecionando expiração por expiry_options")
-                        _click(option)
-                else:
-                    logger.info("Selecionando expiração por OCR")
-                    _click(pt)
+                        logger.info("Selecionando expiração por OCR")
+                        _click(pt)
                 time.sleep(0.2)
             else:
                 logger.info("Definindo expiração: %ss", int(gui.expiry_seconds))
-                if panel is not None:
+                if panel is not None and self._panel_send_verbose_events():
                     self._panel_emit("trade_step", {"step": "set_expiry", "expiry_seconds": float(gui.expiry_seconds)})
                 option = gui.expiry_options.get(int(gui.expiry_seconds))
                 if win is not None and self._rel_expiry_options is not None and int(gui.expiry_seconds) in self._rel_expiry_options:
@@ -3318,19 +3715,35 @@ class IqOptionGuiBot:
         else:
             logger.warning("Expiração não definida: gui.expiry_click não configurado")
 
+        try:
+            send_escape()
+            time.sleep(0.10)
+        except Exception:
+            pass
+        if expiry_click is not None:
+            time.sleep(1.05)
+
         if direction_norm == "call":
             if call_click is None:
                 raise RuntimeError("gui.call_click não configurado")
             logger.info("Clicando HIGHER (CALL)")
-            if panel is not None:
+            if panel is not None and self._panel_send_verbose_events():
                 self._panel_emit("trade_step", {"step": "click_call"})
+            try:
+                logger.info("Debug clique CALL: x=%d y=%d", int(call_click.x), int(call_click.y))
+            except Exception:
+                pass
             _click(call_click)
         else:
             if put_click is None:
                 raise RuntimeError("gui.put_click não configurado")
             logger.info("Clicando LOWER (PUT)")
-            if panel is not None:
+            if panel is not None and self._panel_send_verbose_events():
                 self._panel_emit("trade_step", {"step": "click_put"})
+            try:
+                logger.info("Debug clique PUT: x=%d y=%d", int(put_click.x), int(put_click.y))
+            except Exception:
+                pass
             _click(put_click)
 
     def _try_open_alert_asset(self) -> bool:

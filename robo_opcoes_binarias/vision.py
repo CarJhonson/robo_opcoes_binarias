@@ -39,9 +39,9 @@ def analyze_frame(frame_bgr, cfg: GuiConfig) -> VisionResult:
         resistance_mask = cv2.bitwise_and(resistance_mask, keep)
         price_mask = cv2.bitwise_and(price_mask, keep)
 
-    support_mask = _prep_mask(support_mask, ignore_right_ratio=cfg.ignore_right_ratio)
-    resistance_mask = _prep_mask(resistance_mask, ignore_right_ratio=cfg.ignore_right_ratio)
-    price_mask = _prep_mask(price_mask, ignore_right_ratio=cfg.ignore_right_ratio)
+    support_mask = _prep_line_mask(support_mask, ignore_right_ratio=cfg.ignore_right_ratio)
+    resistance_mask = _prep_line_mask(resistance_mask, ignore_right_ratio=cfg.ignore_right_ratio)
+    price_mask = _prep_price_mask(price_mask, ignore_right_ratio=cfg.ignore_right_ratio)
 
     price_y = None
     if not cfg.price_force_from_resistance_mask:
@@ -75,7 +75,7 @@ def analyze_frame(frame_bgr, cfg: GuiConfig) -> VisionResult:
     return VisionResult(support_y=support_y, resistance_y=resistance_y, price_y=price_y)
 
 
-def _prep_mask(mask, ignore_right_ratio: float) -> object:
+def _zero_right(mask, ignore_right_ratio: float) -> object:
     try:
         import cv2  # type: ignore[import-not-found]
     except Exception:
@@ -93,6 +93,47 @@ def _prep_mask(mask, ignore_right_ratio: float) -> object:
         cut = max(0, min(width, cut))
         if cut < width:
             mask[:, cut:] = 0
+    return mask
+
+
+def _prep_line_mask(mask, ignore_right_ratio: float) -> object:
+    try:
+        import cv2  # type: ignore[import-not-found]
+    except Exception:
+        return mask
+
+    if mask is None:
+        return mask
+
+    height, width = mask.shape[:2]
+    if width <= 0 or height <= 0:
+        return mask
+
+    mask = _zero_right(mask, ignore_right_ratio=ignore_right_ratio)
+
+    k_close = max(9, width // 120)
+    k_open = max(35, width // 35)
+    kernel_close = cv2.getStructuringElement(cv2.MORPH_RECT, (int(k_close), 1))
+    kernel_open = cv2.getStructuringElement(cv2.MORPH_RECT, (int(k_open), 1))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_close, iterations=1)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open, iterations=1)
+    return mask
+
+
+def _prep_price_mask(mask, ignore_right_ratio: float) -> object:
+    try:
+        import cv2  # type: ignore[import-not-found]
+    except Exception:
+        return mask
+
+    if mask is None:
+        return mask
+
+    height, width = mask.shape[:2]
+    if width <= 0 or height <= 0:
+        return mask
+
+    mask = _zero_right(mask, ignore_right_ratio=ignore_right_ratio)
 
     k = max(9, width // 40)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, 1))
