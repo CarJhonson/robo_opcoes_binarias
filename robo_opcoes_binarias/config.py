@@ -75,8 +75,13 @@ class GuiConfig:
     call_click: Point | None = None
     put_click: Point | None = None
     asset_search_click: Point | None = None
+    asset_input_click: Point | None = None
     asset_watchlist_click: Point | None = None
     asset_first_result_click: Point | None = None
+    trading_history_click: Point | None = None # Ícone de histórico (relógio) à esquerda
+    asset_sidebar_roi: list[int] = field(default_factory=lambda: [0, 100, 300, 600]) # Área do menu lateral (Tendências, Digital, Watchlist)
+    asset_name_roi: list[int] = field(default_factory=lambda: [0, 0, 350, 60]) # Área do nome do ativo (topo esquerdo)
+    asset_avoid_otc: bool = True # Se True, tenta evitar ativos que contenham (OTC) se o sinal não pedir OTC
     asset_use_watchlist: bool = True
     asset_select_by_keyboard: bool = True
     alerts_enabled: bool = False
@@ -96,7 +101,9 @@ class GuiConfig:
     expiry_seconds: int = 300
     expiry_auto_select: bool = False
     expiry_label: str = "5 min"
-    tesseract_cmd: str = "tesseract"
+    tesseract_cmd: str = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    mt5_bridge_path: str = ""
+    ignore_pings: bool = False
     expiry_ocr_left_offset: int = 380
     expiry_ocr_top_offset: int = 20
     expiry_ocr_width: int = 460
@@ -105,6 +112,7 @@ class GuiConfig:
     touch_requires_entry: bool = False
     line_update_min_distance_px: int = 12
     prevent_overlapping_trades: bool = True
+    restart_after_trade: bool = False
     cooldown_seconds: float = 10.0
     click_delay_seconds: float = 0.0
     fps: float = 8.0
@@ -182,6 +190,7 @@ class ApiPanelConfig:
     config_path: str = "/api/robot/config"
     levels_path: str = "/api/robot/levels"
     events_path: str = "/api/robot/events"
+    license_path: str = "/api/robot/check-license"
     timeout_seconds: float = 1.5
     levels_poll_interval_seconds: float = 2.0
     fetch_remote_config: bool = False
@@ -198,6 +207,23 @@ class ApiConfig:
 
 
 @dataclass(frozen=True)
+class StrategyState:
+    enabled: bool = False
+    initial_stake: float = 2.0
+    current_stake: float = 2.0
+    consecutive_losses: int = 0
+    consecutive_wins: int = 0
+    recovery_mode: bool = False
+    recovery_step: int = 0
+    total_loss_sum: float = 0.0
+    session_profit: float = 0.0
+    stop_win_target: float | None = None
+    stop_loss_target: float | None = None
+    last_result: str | None = None
+    next_step_description: str = "Aguardando início"
+
+
+@dataclass(frozen=True)
 class BotConfig:
     symbol: str = "EURUSD"
     timeframe_seconds: int = 60
@@ -208,6 +234,7 @@ class BotConfig:
     strategy: StrategyConfig = StrategyConfig()
     gui: GuiConfig = GuiConfig()
     api: ApiConfig = ApiConfig()
+    strategy_state: StrategyState = StrategyState()
 
 
 def _coerce_float(value: object, default: float) -> float:
@@ -231,6 +258,17 @@ def _coerce_optional_int(value: object) -> int | None:
         return None
     try:
         return int(value)  # type: ignore[arg-type]
+    except Exception:
+        return None
+
+
+def _coerce_optional_float(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        return float(value)  # type: ignore[arg-type]
     except Exception:
         return None
 
@@ -261,10 +299,19 @@ def _coerce_str(value: object, default: str) -> str:
         return default
 
 
-def _coerce_tuple3_int(value: object, default: tuple[int, int, int]) -> tuple[int, int, int]:
-    if isinstance(value, (list, tuple)) and len(value) == 3:
+def _coerce_list_int(v: object, default: list[int]) -> list[int]:
+    if isinstance(v, list):
         try:
-            return (int(value[0]), int(value[1]), int(value[2]))
+            return [int(x) for x in v]  # type: ignore[arg-type]
+        except Exception:
+            return default
+    return default
+
+
+def _coerce_tuple3_int(v: object, default: tuple[int, int, int]) -> tuple[int, int, int]:
+    if isinstance(v, (list, tuple)) and len(v) == 3:
+        try:
+            return (int(v[0]), int(v[1]), int(v[2]))
         except Exception:
             return default
     return default
@@ -433,7 +480,18 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         put_click=_parse_point(gui.get("put_click")) if isinstance(gui, dict) else None,
         asset_search_click=_parse_point(gui.get("asset_search_click")) if isinstance(gui, dict) else None,
         asset_watchlist_click=_parse_point(gui.get("asset_watchlist_click")) if isinstance(gui, dict) else None,
-        asset_first_result_click=_parse_point(gui.get("asset_first_result_click")) if isinstance(gui, dict) else None,
+        asset_first_result_click=_parse_point(gui.get("asset_first_result_click"))
+        if isinstance(gui, dict)
+        else None,
+        asset_sidebar_roi=_coerce_list_int(gui.get("asset_sidebar_roi"), [0, 100, 300, 600])
+        if isinstance(gui, dict)
+        else [0, 100, 300, 600],
+        asset_name_roi=_coerce_list_int(gui.get("asset_name_roi"), [0, 0, 300, 50])
+        if isinstance(gui, dict)
+        else [0, 0, 300, 50],
+        asset_avoid_otc=_coerce_bool(gui.get("asset_avoid_otc"), True)
+        if isinstance(gui, dict)
+        else True,
         asset_use_watchlist=_coerce_bool(gui.get("asset_use_watchlist"), GuiConfig.asset_use_watchlist)
         if isinstance(gui, dict)
         else GuiConfig.asset_use_watchlist,
@@ -504,6 +562,12 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         tesseract_cmd=_coerce_str(gui.get("tesseract_cmd"), GuiConfig.tesseract_cmd)
         if isinstance(gui, dict)
         else GuiConfig.tesseract_cmd,
+        mt5_bridge_path=_coerce_str(gui.get("mt5_bridge_path"), GuiConfig.mt5_bridge_path)
+        if isinstance(gui, dict)
+        else GuiConfig.mt5_bridge_path,
+        ignore_pings=_coerce_bool(gui.get("ignore_pings"), GuiConfig.ignore_pings)
+        if isinstance(gui, dict)
+        else GuiConfig.ignore_pings,
         expiry_ocr_left_offset=_coerce_int(
             gui.get("expiry_ocr_left_offset"), GuiConfig.expiry_ocr_left_offset
         )
@@ -534,6 +598,11 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         )
         if isinstance(gui, dict)
         else GuiConfig.prevent_overlapping_trades,
+        restart_after_trade=_coerce_bool(
+            gui.get("restart_after_trade"), GuiConfig.restart_after_trade
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.restart_after_trade,
         cooldown_seconds=_coerce_float(gui.get("cooldown_seconds"), GuiConfig.cooldown_seconds)
         if isinstance(gui, dict)
         else GuiConfig.cooldown_seconds,
@@ -693,7 +762,12 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
                 (panel_raw.get("levels_path") if isinstance(panel_raw, dict) else None), ApiPanelConfig.levels_path
             ),
             events_path=_coerce_str(
-                (panel_raw.get("events_path") if isinstance(panel_raw, dict) else None), ApiPanelConfig.events_path
+                (panel_raw.get("events_path") if isinstance(panel_raw, dict) else None),
+                ApiPanelConfig.events_path,
+            ),
+            license_path=_coerce_str(
+                (panel_raw.get("license_path") if isinstance(panel_raw, dict) else None),
+                ApiPanelConfig.license_path,
             ),
             timeout_seconds=_coerce_float(
                 (panel_raw.get("timeout_seconds") if isinstance(panel_raw, dict) else None),
@@ -827,6 +901,24 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
 
         api_cfg = ApiConfig(panel=panel_cfg, price=price_cfg, triggers=[*triggers, *expanded_triggers], levels=levels)
 
+    # Carrega estado da estratégia se existir
+    strategy_state_raw = raw.get("strategy_state", {})
+    strategy_state = StrategyState(
+        enabled=_coerce_bool(strategy_state_raw.get("enabled"), False),
+        initial_stake=_coerce_float(strategy_state_raw.get("initial_stake"), 2.0),
+        current_stake=_coerce_float(strategy_state_raw.get("current_stake"), 2.0),
+        consecutive_losses=_coerce_int(strategy_state_raw.get("consecutive_losses"), 0),
+        consecutive_wins=_coerce_int(strategy_state_raw.get("consecutive_wins"), 0),
+        recovery_mode=_coerce_bool(strategy_state_raw.get("recovery_mode"), False),
+        recovery_step=_coerce_int(strategy_state_raw.get("recovery_step"), 0),
+        total_loss_sum=_coerce_float(strategy_state_raw.get("total_loss_sum"), 0.0),
+        session_profit=_coerce_float(strategy_state_raw.get("session_profit"), 0.0),
+        stop_win_target=_coerce_optional_float(strategy_state_raw.get("stop_win_target")),
+        stop_loss_target=_coerce_optional_float(strategy_state_raw.get("stop_loss_target")),
+        last_result=_coerce_str(strategy_state_raw.get("last_result"), None),
+        next_step_description=_coerce_str(strategy_state_raw.get("next_step_description"), "Aguardando início"),
+    )
+
     return BotConfig(
         symbol=str(bot.get("symbol", BotConfig.symbol)),
         timeframe_seconds=_coerce_int(bot.get("timeframe_seconds"), BotConfig.timeframe_seconds),
@@ -841,4 +933,5 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         strategy=strat_cfg,
         gui=gui_cfg,
         api=api_cfg,
+        strategy_state=strategy_state,
     )

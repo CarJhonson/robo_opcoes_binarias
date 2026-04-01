@@ -1,21 +1,25 @@
 from __future__ import annotations
 
-import logging
 import datetime
+import json
+import logging
 import os
 import threading
 import time
+import winsound
 
 from .config import ApiTriggerConfig, BotConfig, GuiConfig, GuiMultiAssetConfig, Point, Rect
 from .screen_capture import ScreenCapturer
 from .vision import analyze_frame
 from .win_input import (
+    activate_window,
     emergency_stop_pressed,
     find_window_rect,
     find_window_hwnds,
     left_click,
     move_mouse,
     mouse_wheel,
+    send_backspace,
     send_ctrl_a,
     send_down,
     send_enter,
@@ -250,8 +254,10 @@ class IqOptionGuiBot:
         self._rel_call_click: tuple[int, int] | None = None
         self._rel_put_click: tuple[int, int] | None = None
         self._rel_asset_search_click: tuple[int, int] | None = None
+        self._rel_asset_input_click: tuple[int, int] | None = None
         self._rel_asset_watchlist_click: tuple[int, int] | None = None
         self._rel_asset_first_result_click: tuple[int, int] | None = None
+        self._rel_window_size: tuple[int, int] | None = None
         self._prev_price_y: int | None = None
         self._last_support_y: int | None = None
         self._last_resistance_y: int | None = None
@@ -777,6 +783,15 @@ class IqOptionGuiBot:
                     )
         return out
 
+    def _update_strategy_after_result(self, result: str) -> None:
+        """Atualiza o estado da estratégia após um resultado (win/loss)."""
+        _update_strategy_after_result(result)
+
+    def is_market_open(self, symbol: str) -> bool:
+        """Verifica se o mercado para o ativo está aberto conforme a tabela interna."""
+        status = _market_status(symbol)
+        return bool(status.get("is_open", True))
+
     def _iq_window_rect(self) -> Rect | None:
         r = find_window_rect("iq option")
         if r is None:
@@ -789,13 +804,18 @@ class IqOptionGuiBot:
         return Rect(left=int(left), top=int(top), width=int(w), height=int(h))
 
     def _ensure_window_relative_geometry(self) -> None:
-        if self._window_rel_ready:
-            return
         win = self._iq_window_rect()
         if win is None:
             return
 
+        # Se o tamanho da janela mudou, precisamos recalcular as geometrias relativas
+        if self._window_rel_ready and self._rel_window_size is not None:
+            if win.width == self._rel_window_size[0] and win.height == self._rel_window_size[1]:
+                return
+            logger.info("Detectada mudança no tamanho da janela da IQ Option. Recalculando coordenadas relativas...")
+
         gui = self._gui
+        self._rel_window_size = (int(win.width), int(win.height))
 
         if gui.roi is not None:
             self._rel_roi = (
@@ -834,6 +854,10 @@ class IqOptionGuiBot:
                 int(gui.asset_search_click.x) - int(win.left),
                 int(gui.asset_search_click.y) - int(win.top),
             )
+        if getattr(gui, "asset_input_click", None) is not None:
+            pt = gui.asset_input_click
+            if pt is not None:
+                self._rel_asset_input_click = (int(pt.x) - int(win.left), int(pt.y) - int(win.top))
         if getattr(gui, "asset_watchlist_click", None) is not None:
             pt = gui.asset_watchlist_click
             if pt is not None:
@@ -1572,6 +1596,45 @@ class IqOptionGuiBot:
     def _norm_asset_text(self, s: str) -> str:
         return "".join(ch for ch in str(s or "").upper() if ch.isalnum())
 
+    def _check_license(self) -> bool:
+        """Verifica se a licença do robot_id está ativa no painel."""
+        if not self._cfg.api.panel.enabled or not self._cfg.api.panel.base_url:
+            return True # Se não tem painel, assume que não precisa de licença
+            
+        try:
+            import requests
+            url = f"{self._cfg.api.panel.base_url.rstrip('/')}{self._cfg.api.panel.license_path}"
+            payload = {"robot_id": self._cfg.api.panel.robot_id}
+            headers = {}
+            key_env = self._cfg.api.panel.api_key_env
+            if key_env:
+                api_key = os.environ.get(key_env, "").strip()
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+            
+            res = requests.post(url, json=payload, headers=headers, timeout=5.0)
+            if res.status_code == 200:
+                data = res.json()
+                if data.get("active") is True:
+                    return True
+                else:
+                    logger.error("Licença INVÁLIDA para o robot_id: %s. Motivo: %s", 
+                                 self._cfg.api.panel.robot_id, data.get("message", "Desativada"))
+            else:
+                logger.error("Erro ao verificar licença (HTTP %d): %s", res.status_code, res.text)
+        except Exception as e:
+            logger.error("Erro de conexão ao verificar licença: %s", e)
+            
+        # Se falhar a conexão ou licença for inválida, toca o bipe duplo
+        try:
+            winsound.Beep(1000, 200)
+            time.sleep(0.1)
+            winsound.Beep(1000, 200)
+        except Exception:
+            pass
+            
+        return False
+
     def _read_window_asset_text(self) -> tuple[str, str]:
         try:
             import cv2  # type: ignore[import-not-found]
@@ -1714,29 +1777,59 @@ class IqOptionGuiBot:
         bgr, _, _ = ui_capturer.grab_bgr_with_origin(grab_rect)
         return _ocr_best(bgr)
 
-    def _wait_asset_selected(self, iq_symbol: str, timeout_seconds: float = 3.0) -> bool:
-        want = self._norm_asset_text(iq_symbol)
+    def _wait_asset_selected(self, iq_symbol: str, timeout_seconds: float = 5.0) -> bool:
+        """Aguarda confirmação OCR do ativo e bloqueia se for OTC por engano."""
+        # Limpa o símbolo esperado (ex: EURJPY)
+        want = self._clean_ocr_asset_name(iq_symbol)
         if not want:
             return False
+            
+        is_expected_otc = "OTC" in iq_symbol.upper()
         deadline = time.monotonic() + float(timeout_seconds)
-        last_raw = ""
-        last_norm = ""
+        
         while time.monotonic() < deadline:
-            raw, norm = self._read_window_asset_text()
-            if raw:
-                last_raw = raw
-            if norm:
-                last_norm = norm
-            if norm and want in norm:
+            # Usa a nossa função de OCR melhorada (que já faz 3 passagens e limpa o texto)
+            current_name_raw = self._get_active_asset_name()
+            if not current_name_raw:
+                time.sleep(0.3)
+                continue
+                
+            # O nome já vem limpo de _get_active_asset_name, mas vamos garantir
+            current_name = self._clean_ocr_asset_name(current_name_raw)
+            is_current_otc = "OTC" in current_name_raw.upper()
+            
+            # Se o status de OTC não bate, aborta na hora (Proteção principal)
+            if is_expected_otc != is_current_otc:
+                logger.error("ERRO CRÍTICO: Conflito de OTC! Sinal pediu %s mas o robô abriu %s. ABORTANDO TRADE.", iq_symbol, current_name_raw)
+                return False
+            
+            # Se o status de OTC bate, vamos ser flexíveis com o nome (como solicitado pelo usuário)
+            # 1. Verifica se um está contido no outro
+            if want in current_name or current_name in want:
+                logger.info("OK: Ativo confirmado (Contido): %s (OTC: %s)", current_name, is_current_otc)
                 return True
-            time.sleep(0.15)
-        if last_raw or last_norm:
-            logger.warning(
-                "Confirmação OCR falhou: want=%s ocr_raw=%s ocr_norm=%s",
-                want,
-                str(last_raw).replace("\n", " ").strip(),
-                str(last_norm),
-            )
+            
+            # 2. Verifica se as moedas do par estão presentes (independente da ordem)
+            # Ex: NZDCAD vs CADNZD
+            common_letters = len(set(want) & set(current_name))
+            if common_letters >= 5: # Para um par de 6 letras, 5 letras em comum é muito provável ser o mesmo
+                logger.info("OK: Ativo confirmado (Similaridade Alta): %s (OTC: %s)", current_name, is_current_otc)
+                return True
+            
+            # 3. Caso especial: se o sinal tem 6 letras (par de moedas) e o lido tem as mesmas letras
+            if len(want) == 6 and len(current_name) >= 6:
+                set_want = set(want)
+                set_curr = set(current_name)
+                if set_want.issubset(set_curr) or set_curr.issubset(set_want):
+                    logger.info("OK: Ativo confirmado (Letras batem): %s (OTC: %s)", current_name, is_current_otc)
+                    return True
+            
+            # Se não bateu nem o básico, talvez ainda esteja carregando ou é outro par mesmo
+            logger.warning("Ativo na tela (%s) ainda não parece ser o solicitado (%s). Tentando novamente...", current_name, want)
+            
+            time.sleep(0.3)
+            
+        logger.warning("Timeout aguardando confirmação OCR para: %s (Visto: %s)", iq_symbol, current_name if 'current_name' in locals() else "nada")
         return False
 
     def _grab_frame_for_vision(self):
@@ -2511,6 +2604,140 @@ class IqOptionGuiBot:
             elapsed = time.perf_counter() - start
             time.sleep(max(0.0, dt - elapsed))
 
+    def _clean_ocr_asset_name(self, text: str) -> str:
+        """Limpa o texto do OCR removendo artefatos e corrigindo erros comuns."""
+        if not text:
+            return ""
+        
+        # Converte para maiúsculas e remove espaços e barras
+        s = text.upper().replace(" ", "").replace("/", "").replace("\\", "").replace("-", "")
+        
+        # Remove caracteres que não são letras ou números (limpa símbolos como :, @, ~, etc)
+        import re
+        s = re.sub(r'[^A-Z0-9]', '', s)
+        
+        # Correções de erros comuns de OCR em pares de moedas
+        replacements = {
+            "ORJPY": "EURJPY", "ORUSD": "EURUSD", "ORGBP": "EURGBP",
+            "7DJPY": "USDJPY", "7DUSD": "USDUSD", "VSD": "USD",
+            "7D": "USD", # Frequente quando a bandeira dos EUA interfere
+            "0UR": "EUR", "OUR": "EUR",
+            "IPY": "JPY", "JPV": "JPY",
+            "BTG": "BTC",
+        }
+        
+        for old, new in replacements.items():
+            if old in s:
+                s = s.replace(old, new)
+        
+        # Se a string limpa for USDJPYWV (como no seu caso), tenta extrair apenas o par principal
+        currencies = ["USD", "EUR", "JPY", "GBP", "CAD", "CHF", "AUD", "NZD", "BTC", "ETH", "LTC"]
+        found = []
+        for c in currencies:
+            if c in s:
+                found.append(c)
+        
+        # Se encontrou exatamente as duas moedas do par esperado em qualquer lugar da string, reconstrói
+        if len(found) >= 2:
+            # Mantém a ordem original do sinal se possível
+            return "".join(found)
+        
+        return s
+
+    def _get_active_asset_name(self) -> str:
+        """Lê o nome do ativo aberto no topo esquerdo via OCR."""
+        try:
+            # Importações internas para evitar dependência circular
+            import pytesseract
+            import cv2
+            import numpy as np
+            from .win_input import activate_window, get_cursor_pos, move_mouse, left_click, send_ctrl_a, send_backspace, type_text, send_down, send_enter, send_escape
+
+            win = self._iq_window_rect()
+            if win is None:
+                return ""
+
+            self._ensure_capturers()
+            if self._ui_capturer is None:
+                return ""
+
+            roi = self._gui.asset_name_roi
+            if not roi or len(roi) != 4:
+                # x=210: pula o logo 'iq option' e foca na primeira aba de ativo
+                # y=10: altura do topo da aba
+                roi = [210, 10, 250, 45] 
+
+            # Pega a imagem e a origem real (left, top) da captura
+            screen, screen_left, screen_top = self._ui_capturer.grab_bgr_with_origin(win)
+            
+            x, y, w, h = roi
+            # abs_x/y são coordenadas de tela. Para crop, precisamos de coordenadas relativas à 'screen'
+            crop_x = int((win.left + x) - screen_left)
+            crop_y = int((win.top + y) - screen_top)
+            
+            # Garante que o crop esteja dentro dos limites da imagem
+            crop_x = max(0, min(crop_x, screen.shape[1] - 1))
+            crop_y = max(0, min(crop_y, screen.shape[0] - 1))
+            crop_w = min(w, screen.shape[1] - crop_x)
+            crop_h = min(h, screen.shape[0] - crop_y)
+            
+            crop = screen[crop_y:crop_y+crop_h, crop_x:crop_x+crop_w]
+            
+            if crop.size == 0:
+                return ""
+
+            # Processamento avançado para OCR do nome do ativo
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            
+            # Tenta múltiplos processamentos para maior precisão
+            results = []
+            
+            # 1. Otsu thresholding (bom para fundo escuro)
+            _, th1 = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            results.append(255 - th1) # Inverte para preto no branco
+            
+            # 2. Fixed thresholding
+            _, th2 = cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY)
+            results.append(255 - th2)
+            
+            # 3. Escala de cinza simples invertida
+            results.append(255 - gray)
+            
+            text = ""
+            forbidden = {
+                "OPÇÕES", "MARGEM", "TENDÊNCIAS", "PORTFÓLIO", "HISTÓRICO", "SUPORTE", "BANCA", "TOTAL", "LUCRO", 
+                "IQ", "OPTION", "CORRETORA", "BLITZ", "BRASIL", "MUNDIALMENTE", "ESCOLHA", "TRADERS", "GANHADORES", "PERDEDORES"
+            }
+            
+            for process_img in results:
+                sf = 3.0
+                resized = cv2.resize(process_img, None, fx=sf, fy=sf, interpolation=cv2.INTER_CUBIC)
+                
+                if self._gui.tesseract_cmd:
+                    pytesseract.pytesseract.tesseract_cmd = self._gui.tesseract_cmd
+                
+                try:
+                    res = pytesseract.image_to_string(resized, config='--psm 7').strip()
+                    res_upper = res.upper()
+                    # Filtra se for muito curto, se for uma palavra de menu lateral ou se parecer resultado de busca (ex: tem %)
+                    if len(res) >= 3 and not any(f in res_upper for f in forbidden) and "%" not in res and "~" not in res:
+                        text = res
+                        break
+                except Exception:
+                    continue
+            
+            if not text:
+                # Fallback: tenta sem inversão se nada funcionou
+                text = pytesseract.image_to_string(cv2.resize(gray, None, fx=3.0, fy=3.0), config='--psm 7').strip()
+
+            if text:
+                text = self._clean_ocr_asset_name(text)
+                logger.info("OCR Ativo Confirmado (Limpo): %s", text)
+            return text
+        except Exception as e:
+            logger.error("Erro ao ler nome do ativo via OCR: %s", e)
+            return ""
+
     def _open_asset(
         self,
         iq_symbol: str,
@@ -2529,6 +2756,11 @@ class IqOptionGuiBot:
         panel = self._panel_cfg()
         if panel is not None and self._panel_send_verbose_events():
             self._panel_emit("trade_step", {"step": "open_asset_start", "iq_symbol": str(iq_symbol)})
+        
+        # Ativa a janela da IQ Option antes de começar a clicar
+        activate_window("iq option")
+        time.sleep(0.5) # Aumentado para garantir foco total
+
         self._ensure_window_relative_geometry()
         win = self._iq_window_rect()
 
@@ -2556,18 +2788,17 @@ class IqOptionGuiBot:
             stage_delay = None
         if stage_delay is None:
             stage_delay = 0.20
-        stage_delay = max(0.35, float(stage_delay))
+        stage_delay = max(0.45, float(stage_delay)) # Aumentado para VPS
 
         def _stage_sleep() -> None:
             time.sleep(float(stage_delay))
 
         def _do_click(pt: Point) -> None:
-            if step_delay is not None:
-                move_mouse(int(pt.x), int(pt.y))
-                time.sleep(float(step_delay))
+            # Move primeiro e espera um pouco para a UI reconhecer o hover
+            move_mouse(int(pt.x), int(pt.y))
+            time.sleep(0.15)
             _click(pt)
-            if step_delay is not None:
-                time.sleep(float(step_delay))
+            time.sleep(0.1)
 
         logger.info("Abrindo busca de ativo")
         if panel is not None and self._panel_send_verbose_events():
@@ -2576,11 +2807,34 @@ class IqOptionGuiBot:
             logger.info("Debug clique search: x=%d y=%d", int(search_click.x), int(search_click.y))
             _stage_sleep()
         _do_click(search_click)
-        time.sleep(max(0.25, float(stage_delay)))
-        watchlist_click = getattr(gui, "asset_watchlist_click", None) if bool(getattr(gui, "asset_use_watchlist", True)) else None
-        if watchlist_click is not None and win is not None and self._rel_asset_watchlist_click is not None:
-            dx, dy = self._rel_asset_watchlist_click
-            watchlist_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+        time.sleep(max(1.5, float(stage_delay) * 3.0)) # Delay maior para a janela de busca abrir na VPS
+
+        # NOVO: Clique de foco no campo de input se configurado
+        input_click = getattr(gui, "asset_input_click", None)
+        if input_click is not None and win is not None and self._rel_asset_input_click is not None:
+            dx, dy = self._rel_asset_input_click
+            input_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+        
+        if input_click is not None:
+            logger.info("Focando campo de busca (clique)")
+            if debug:
+                logger.info("Debug clique input_focus: x=%d y=%d", int(input_click.x), int(input_click.y))
+                _stage_sleep()
+            _do_click(input_click)
+            time.sleep(max(0.2, float(stage_delay) * 0.5))
+
+        # Clique na watchlist se habilitado
+        watchlist_click = None
+        if bool(getattr(gui, "asset_use_watchlist", True)):
+            logger.info("Buscando aba Watchlist via OCR...")
+            watchlist_click = self._find_watchlist_menu_point(gui)
+            
+            if watchlist_click is None:
+                logger.warning("Watchlist não encontrada via OCR. Tentando coordenada fixa...")
+                watchlist_click = getattr(gui, "asset_watchlist_click", None)
+                if watchlist_click is not None and win is not None and self._rel_asset_watchlist_click is not None:
+                    dx, dy = self._rel_asset_watchlist_click
+                    watchlist_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
 
         if watchlist_click is not None:
             logger.info("Clicando na aba Watchlist")
@@ -2589,12 +2843,16 @@ class IqOptionGuiBot:
             if debug:
                 logger.info("Debug clique watchlist: x=%d y=%d", int(watchlist_click.x), int(watchlist_click.y))
                 _stage_sleep()
+            
+            # Clique deliberado na watchlist
             _do_click(watchlist_click)
-            time.sleep(max(0.15, float(stage_delay)))
+            time.sleep(max(0.4, float(stage_delay) * 1.2))
+        else:
+            logger.info("Watchlist não utilizada (OCR falhou e sem coordenada fixa)")
+
         sym_to_type = sym_raw
         if len(sym_raw) == 6 and sym_raw.isalpha():
             sym_to_type = f"{sym_raw[:3]}/{sym_raw[3:]}"
-
 
         first_click = getattr(gui, "asset_first_result_click", None)
         if first_click is not None and win is not None and self._rel_asset_first_result_click is not None:
@@ -2605,13 +2863,18 @@ class IqOptionGuiBot:
             _stage_sleep()
         if panel is not None and self._panel_send_verbose_events():
             self._panel_emit("trade_step", {"step": "open_asset_type_symbol", "iq_symbol": sym_raw, "typed": str(sym_to_type)})
+        
+        # Limpeza e digitação com foco garantido
         send_ctrl_a()
-        time.sleep(max(0.10, float(stage_delay) * 0.5))
+        time.sleep(0.1)
+        send_backspace() # Garante campo limpo se ctrl+a falhar
+        time.sleep(0.1)
+        
         logger.info("Digitando símbolo: %s", str(sym_to_type))
         if step_delay is not None:
             time.sleep(float(step_delay))
         type_text(str(sym_to_type))
-        time.sleep(max(0.90, float(stage_delay) * 3.0))
+        time.sleep(max(2.0, float(stage_delay) * 6.0)) # Delay MUITO maior para a lista carregar na VPS
 
         if bool(getattr(gui, "asset_select_by_keyboard", True)):
             logger.info("Selecionando ativo por teclado (enter)")
@@ -2625,17 +2888,18 @@ class IqOptionGuiBot:
                     logger.info("Debug clique focus_list: x=%d y=%d", int(first_click.x), int(first_click.y))
                     _stage_sleep()
                 _do_click(first_click)
-                time.sleep(max(0.20, float(stage_delay)))
+                time.sleep(max(0.30, float(stage_delay)))
+            
             if debug:
                 logger.info("Debug action: enter x2")
                 _stage_sleep()
             try:
                 send_enter()
-                time.sleep(max(0.25, float(stage_delay)))
+                time.sleep(max(0.45, float(stage_delay) * 1.5))
                 send_enter()
             except Exception:
                 pass
-            time.sleep(max(0.80, float(stage_delay) * 2.8))
+            time.sleep(max(1.0, float(stage_delay) * 3.0))
         elif first_click is not None:
             logger.info("Selecionando ativo por clique no primeiro resultado")
             if panel is not None and self._panel_send_verbose_events():
@@ -2647,18 +2911,51 @@ class IqOptionGuiBot:
                 send_enter()
             except Exception:
                 pass
-            time.sleep(max(0.25, float(stage_delay)))
+            time.sleep(max(0.40, float(stage_delay) * 1.2))
             _do_click(first_click)
-            time.sleep(max(0.80, float(stage_delay) * 2.5))
+            time.sleep(max(1.0, float(stage_delay) * 3.0))
             _do_click(first_click)
-            time.sleep(max(0.40, float(stage_delay) * 1.5))
+            time.sleep(max(0.50, float(stage_delay) * 2.0))
 
         if debug:
-            logger.info("Debug action: escape")
+            logger.info("Debug action: escape x2")
             _stage_sleep()
         send_escape()
-        time.sleep(max(0.12, float(stage_delay) * 0.6))
+        time.sleep(0.1)
+        send_escape()
+        time.sleep(max(0.5, float(stage_delay) * 1.5)) # Delay maior para a janela de busca fechar totalmente
         logger.info("Ativo selecionado (sem OCR): %s", sym_raw)
+        
+        # --- NOVO: Verificação de OTC ---
+        if bool(getattr(gui, "asset_avoid_otc", True)) and "(OTC)" not in sym_raw:
+            logger.info("Verificando se o ativo aberto é OTC indesejado...")
+            # Pequena pausa para garantir que a UI atualizou o nome no topo
+            time.sleep(max(1.0, float(stage_delay) * 3.0))
+            active_name = self._get_active_asset_name()
+            
+            if "(OTC)" in active_name.upper():
+                logger.warning("Ativo OTC detectado (%s), mas o sinal pediu mercado real. Tentando corrigir...", active_name)
+                # Tenta abrir novamente, mas forçando a busca a descer uma posição se possível
+                # ou apenas logando o erro por enquanto para não entrar em loop infinito
+                # Uma estratégia simples: Reabre a busca, aperta Down e Enter
+                try:
+                    _do_click(search_click)
+                    time.sleep(max(0.5, float(stage_delay)))
+                    send_ctrl_a()
+                    time.sleep(0.1)
+                    type_text(str(sym_to_type))
+                    time.sleep(max(1.5, float(stage_delay) * 4.0)) # Espera mais na correção
+                    send_down()
+                    time.sleep(0.2)
+                    send_enter()
+                    time.sleep(0.5)
+                    send_enter()
+                    time.sleep(0.5)
+                    send_escape()
+                    logger.info("Tentativa de correção de OTC finalizada.")
+                except Exception as e:
+                    logger.error("Falha ao tentar corrigir seleção de OTC: %s", e)
+
         if panel is not None and self._panel_send_verbose_events():
             self._panel_emit("trade_step", {"step": "open_asset_done", "iq_symbol": sym_raw})
 
@@ -3621,10 +3918,27 @@ class IqOptionGuiBot:
     def _execute_trade(self, direction: str) -> None:
         gui = self._gui
         direction_norm = str(direction or "").strip().lower()
+        
+        # 1. Verifica se a estratégia está ligada e calcula o valor da entrada
+        stake_value = float(gui.stake_value)
+        strat_enabled = False
+        strat_desc = ""
+        try:
+            from .config import load_config
+            current_cfg = load_config()
+            strat_state = current_cfg.strategy_state
+            if strat_state.enabled:
+                strat_enabled = True
+                stake_value = float(strat_state.current_stake)
+                strat_desc = strat_state.next_step_description
+                logger.info("ESTRATÉGIA ATIVA: Valor=$ %.2f (%s)", stake_value, strat_desc)
+        except Exception as e:
+            logger.error("Erro ao ler estado da estratégia para trade: %s", e)
+
         logger.info(
-            "Executando trade: direction=%s valor=%s expiração=%ss",
+            "Executando trade: direction=%s valor=$ %.2f expiração=%ss",
             direction_norm,
-            _format_stake(gui.stake_value),
+            stake_value,
             int(gui.expiry_seconds),
         )
         panel = self._panel_cfg()
@@ -3634,8 +3948,10 @@ class IqOptionGuiBot:
                 {
                     "step": "execute_trade",
                     "direction": direction_norm,
-                    "stake": float(gui.stake_value),
+                    "stake": float(stake_value),
                     "expiry_seconds": float(gui.expiry_seconds),
+                    "strat_enabled": strat_enabled,
+                    "strat_desc": strat_desc
                 },
             )
 
@@ -3663,16 +3979,25 @@ class IqOptionGuiBot:
             put_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
 
         if invest_click is not None:
-            logger.info("Definindo valor: %s", _format_stake(gui.stake_value))
+            logger.info("Definindo valor: $ %.2f", stake_value)
             if panel is not None and self._panel_send_verbose_events():
-                self._panel_emit("trade_step", {"step": "set_stake", "stake": float(gui.stake_value)})
+                self._panel_emit("trade_step", {"step": "set_stake", "stake": float(stake_value)})
+            
             _click(invest_click)
-            time.sleep(0.05)
+            time.sleep(0.15) # Delay maior para foco no VPS
+            
             send_ctrl_a()
-            time.sleep(0.03)
-            stake_text = _format_stake(gui.stake_value)
-            type_text(stake_text)
             time.sleep(0.05)
+            send_backspace() # Garante limpeza total
+            time.sleep(0.05)
+            
+            stake_text = f"{stake_value:.2f}"
+            type_text(stake_text)
+            time.sleep(0.15)
+            
+            # Pressiona Enter para confirmar o valor no campo
+            send_enter()
+            time.sleep(0.1)
         else:
             logger.warning("Valor não definido: gui.invest_click não configurado")
 
@@ -3682,23 +4007,33 @@ class IqOptionGuiBot:
                 if panel is not None and self._panel_send_verbose_events():
                     self._panel_emit("trade_step", {"step": "set_expiry_auto", "expiry_seconds": float(gui.expiry_seconds)})
                 _click(expiry_click)
-                time.sleep(0.25)
-                option = gui.expiry_options.get(int(gui.expiry_seconds))
-                if win is not None and self._rel_expiry_options is not None and int(gui.expiry_seconds) in self._rel_expiry_options:
-                    odx, ody = self._rel_expiry_options[int(gui.expiry_seconds)]
-                    option = Point(x=int(win.left) + int(odx), y=int(win.top) + int(ody))
+                # Aumentado para 0.85 para garantir que o menu de expiração (especialmente Digital) carregue totalmente
+                time.sleep(0.85)
+                # Prioriza OCR para Digital onde a ordem muda, mas mantém expiry_options como fallback rápido
+                pt_ocr = self._find_expiry_option_point(gui)
+                option = None
+                
+                if pt_ocr is not None:
+                    logger.info("Selecionando expiração por OCR: %s", gui.expiry_label)
+                    option = pt_ocr
+                else:
+                    # Fallback para coordenadas fixas se o OCR falhar
+                    option = gui.expiry_options.get(int(gui.expiry_seconds))
+                    if win is not None and self._rel_expiry_options is not None and int(gui.expiry_seconds) in self._rel_expiry_options:
+                        odx, ody = self._rel_expiry_options[int(gui.expiry_seconds)]
+                        option = Point(x=int(win.left) + int(odx), y=int(win.top) + int(ody))
+                    
+                    if option is not None:
+                        logger.info("OCR falhou, selecionando expiração por expiry_options (coordenada fixa)")
+                
                 if option is not None:
-                    logger.info("Selecionando expiração por expiry_options")
                     _click(option)
                 else:
-                    pt = self._find_expiry_option_point(gui)
-                    if pt is None:
-                        logger.warning("Não há expiry_options configurado e OCR falhou; mantendo expiração atual")
-                        _click(expiry_click)
-                    else:
-                        logger.info("Selecionando expiração por OCR")
-                        _click(pt)
-                time.sleep(0.2)
+                    logger.warning("Não há expiry_options configurado e OCR falhou em encontrar '%s'; mantendo expiração atual", gui.expiry_label)
+                    _click(expiry_click) # Clica fora para fechar o menu
+                
+                # Aumentado de 0.2 para 0.5 após a seleção do tempo
+                time.sleep(0.5)
             else:
                 logger.info("Definindo expiração: %ss", int(gui.expiry_seconds))
                 if panel is not None and self._panel_send_verbose_events():
@@ -3721,7 +4056,8 @@ class IqOptionGuiBot:
         except Exception:
             pass
         if expiry_click is not None:
-            time.sleep(1.05)
+            # Aumentado de 2.05 para 2.55 para garantir que o botão COMPRA/VENDA esteja liberado em VPS
+            time.sleep(2.55)
 
         if direction_norm == "call":
             if call_click is None:
@@ -3729,10 +4065,11 @@ class IqOptionGuiBot:
             logger.info("Clicando HIGHER (CALL)")
             if panel is not None and self._panel_send_verbose_events():
                 self._panel_emit("trade_step", {"step": "click_call"})
-            try:
-                logger.info("Debug clique CALL: x=%d y=%d", int(call_click.x), int(call_click.y))
-            except Exception:
-                pass
+            
+            # Garante que a janela está ativa e visível antes do clique final
+            activate_window("iq option")
+            time.sleep(0.1)
+            
             _click(call_click)
         else:
             if put_click is None:
@@ -3740,11 +4077,21 @@ class IqOptionGuiBot:
             logger.info("Clicando LOWER (PUT)")
             if panel is not None and self._panel_send_verbose_events():
                 self._panel_emit("trade_step", {"step": "click_put"})
-            try:
-                logger.info("Debug clique PUT: x=%d y=%d", int(put_click.x), int(put_click.y))
-            except Exception:
-                pass
+            
+            # Garante que a janela está ativa e visível antes do clique final
+            activate_window("iq option")
+            time.sleep(0.1)
+                
             _click(put_click)
+
+        # --- NOVO: Reiniciar IQ Option após o trade se configurado ---
+        if bool(getattr(gui, "restart_after_trade", False)):
+            logger.info("Estratégia: Reiniciando IQ Option após execução do trade...")
+            time.sleep(1.0) # Pequena pausa para o clique ser processado pela plataforma
+            self.restart_iq_option()
+            logger.info("Aguardando 10 segundos para estabilização pós-reinicio...")
+            time.sleep(10.0)
+            logger.info("Monitoramento retomado.")
 
     def _try_open_alert_asset(self) -> bool:
         now = time.monotonic()
@@ -5233,6 +5580,470 @@ class IqOptionGuiBot:
             return anchor
         return None
 
+    def _find_watchlist_menu_point(self, gui: GuiConfig) -> Point | None:
+        """Localiza o botão 'Watchlist' via OCR na janela de busca, com retentativas."""
+        for attempt in range(2):
+            res = self._do_find_watchlist_menu_point(gui)
+            if res:
+                return res
+            if attempt == 0:
+                logger.info("Watchlist não encontrada (Tentativa 1), aguardando mais 1.2s para menu carregar...")
+                time.sleep(1.2)
+        return None
+
+    def _do_find_watchlist_menu_point(self, gui: GuiConfig) -> Point | None:
+        """Lógica interna de busca do Watchlist via OCR."""
+        try:
+            import cv2  # type: ignore[import-not-found]
+            import numpy as np  # type: ignore[import-not-found]
+            import pytesseract  # type: ignore[import-not-found]
+        except Exception:
+            return None
+
+        try:
+            pytesseract.pytesseract.tesseract_cmd = str(gui.tesseract_cmd)
+        except Exception:
+            pass
+
+        _, ui_capturer = self._ensure_capturers()
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+        if win is not None:
+            bgr, left, top = ui_capturer.grab_bgr_with_origin(win)
+        else:
+            bgr, left, top = ui_capturer.grab_bgr_with_origin()
+
+        # ROI estimada para o menu lateral da busca (lado esquerdo da tela)
+        # Se o usuário calibrou o asset_sidebar_roi, usamos ele.
+        # Caso contrário, usamos um fallback genérico (x=0-250, y=80-1000)
+        sidebar_roi = getattr(gui, "asset_sidebar_roi", [0, 100, 300, 600])
+        if sidebar_roi and len(sidebar_roi) == 4:
+            x0, y0, w, h = sidebar_roi
+            x1 = x0 + w
+            y1 = y0 + h
+        else:
+            x0 = 10 
+            y0 = 80
+            x1 = 250
+            y1 = 980
+        
+        if x1 >= bgr.shape[1]: x1 = bgr.shape[1] - 1
+        if y1 >= bgr.shape[0]: y1 = bgr.shape[0] - 1
+        
+        crop = bgr[y0:y1, x0:x1]
+        
+        # Processamento similar ao do tempo para detectar o texto
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        
+        results = []
+        # 1. Otsu thresholding (bom para o fundo escuro da IQ)
+        _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        results.append(255 - th) # Inverte para preto no branco
+        
+        # 2. Grayscale invertido (para o texto cinza do sidebar)
+        results.append(255 - gray)
+        
+        for process_img in results:
+            # Upscale para ajudar o Tesseract
+            sf = 2.5
+            resized = cv2.resize(process_img, None, fx=sf, fy=sf, interpolation=cv2.INTER_CUBIC)
+            
+            try:
+                data = pytesseract.image_to_data(resized, output_type=pytesseract.Output.DICT, config='--psm 6')
+            except Exception:
+                continue
+                
+            targets = ["watchlist", "watch", "list", "vatch", "atchlist", "waichlist", "watc", "list", "favoritos", "fav"]
+            n = len(data.get("text", []))
+            best_box = None
+            
+            for i in range(n):
+                txt = str(data["text"][i]).strip().lower()
+                if any(t in txt for t in targets):
+                    x = int(data["left"][i])
+                    y = int(data["top"][i])
+                    w = int(data["width"][i])
+                    h = int(data["height"][i])
+                    # Converte de volta para escala 1.0x e adiciona o offset do crop
+                    best_box = (
+                        (x / sf) + x0,
+                        (y / sf) + y0,
+                        ((x + w) / sf) + x0,
+                        ((y + h) / sf) + y0
+                    )
+                    break
+                    
+            if best_box:
+                bx0, by0, bx1, by1 = best_box
+                cx = int((bx0 + bx1) / 2)
+                cy = int((by0 + by1) / 2)
+                # Retorna o ponto absoluto na tela
+                logger.info("OCR Encontrou 'Watchlist' em: x=%d y=%d (Texto: %s)", cx, cy, txt)
+                return Point(x=int(left) + cx, y=int(top) + cy)
+            
+        # Tenta também procurar por "Digital" se o Watchlist falhar, pois às vezes o menu 
+        # está em uma aba diferente ou o OCR falha no texto 'Watchlist'
+        digital_targets = ["digital", "digi", "tal", "igital"]
+        for process_img in results:
+            sf = 2.5
+            resized = cv2.resize(process_img, None, fx=sf, fy=sf, interpolation=cv2.INTER_CUBIC)
+            try:
+                data = pytesseract.image_to_data(resized, output_type=pytesseract.Output.DICT, config='--psm 6')
+            except Exception:
+                continue
+            n = len(data.get("text", []))
+            for i in range(n):
+                txt = str(data["text"][i]).strip().lower()
+                if any(t in txt for t in digital_targets):
+                    x = int(data["left"][i])
+                    y = int(data["top"][i])
+                    w = int(data["width"][i])
+                    h = int(data["height"][i])
+                    bx0, by0, bx1, by1 = (
+                        (x / sf) + x0,
+                        (y / sf) + y0,
+                        ((x + w) / sf) + x0,
+                        ((y + h) / sf) + y0
+                    )
+                    cx = int((bx0 + bx1) / 2)
+                    cy = int((by0 + by1) / 2)
+                    logger.info("OCR Encontrou 'Digital' em: x=%d y=%d (Texto: %s)", cx, cy, txt)
+                    return Point(x=int(left) + cx, y=int(top) + cy)
+            
+        # Log informativo para ajudar no ajuste de ROI se falhar
+        try:
+            detected = [" ".join(str(data["text"][i]).strip() for i in range(len(data.get("text", []))) if str(data["text"][i]).strip())]
+            logger.warning("OCR não encontrou 'Watchlist' no menu lateral. Texto detectado: %s", detected)
+        except Exception:
+            pass
+            
+        return None
+
+    def _save_roi_debug_image(self, gui: GuiConfig, roi: list[int], filename: str = "debug_roi.png") -> str | None:
+        """Captura e salva uma imagem da área do ROI para validação visual."""
+        try:
+            import cv2
+            import numpy as np
+        except Exception:
+            return None
+
+        _, ui_capturer = self._ensure_capturers()
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+        
+        if win is not None:
+            bgr, _, _ = ui_capturer.grab_bgr_with_origin(win)
+        else:
+            bgr, _, _ = ui_capturer.grab_bgr_with_origin()
+
+        if len(roi) != 4:
+            return None
+
+        x0, y0, w, h = roi
+        x1 = x0 + w
+        y1 = y0 + h
+
+        if x1 >= bgr.shape[1]: x1 = bgr.shape[1] - 1
+        if y1 >= bgr.shape[0]: y1 = bgr.shape[0] - 1
+        
+        if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0:
+            return None
+
+        crop = bgr[y0:y1, x0:x1]
+        
+        # Cria diretório debug se não existir
+        debug_dir = os.path.join(os.getcwd(), "debug_images")
+        if not os.path.exists(debug_dir):
+            os.makedirs(debug_dir)
+            
+        path = os.path.join(debug_dir, filename)
+        cv2.imwrite(path, crop)
+        logger.info("Imagem de debug salva em: %s", path)
+        return path
+
+    def _find_expiry_finish_time(self, gui: GuiConfig) -> str | None:
+        """Lê o horário de término (expiração) da opção selecionada no menu de tempo."""
+        try:
+            import cv2
+            import numpy as np
+            import pytesseract
+        except Exception:
+            return None
+
+        # Captura a área do menu de expiração (lado direito da tela)
+        _, ui_capturer = self._ensure_capturers()
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+        if win is None:
+            return None
+            
+        bgr, left, top = ui_capturer.grab_bgr_with_origin(win)
+        h_full, w_full = bgr.shape[:2]
+        
+        # ROI para o menu de tempo (geralmente lado direito, dinâmico)
+        # x: 75% a 98%, y: 10% a 60%
+        x0 = int(w_full * 0.75)
+        x1 = int(w_full * 0.98)
+        y0 = int(h_full * 0.10)
+        y1 = int(h_full * 0.60)
+        
+        if x1 >= w_full: x1 = w_full - 1
+        if y1 >= h_full: y1 = h_full - 1
+        
+        crop = bgr[y0:y1, x0:x1]
+        
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        process_img = 255 - th
+        
+        sf = 2.5
+        resized = cv2.resize(process_img, None, fx=sf, fy=sf, interpolation=cv2.INTER_CUBIC)
+        
+        try:
+            data = pytesseract.image_to_data(resized, output_type=pytesseract.Output.DICT, config='--psm 6')
+        except Exception:
+            return None
+            
+        # Procura por horários no formato HH:MM
+        n = len(data.get("text", []))
+        import re
+        time_pattern = re.compile(r'^([01]?[0-9]|2[0-3]):[0-5][0-9]$')
+        
+        found_times = []
+        for i in range(n):
+            txt = str(data["text"][i]).strip()
+            if time_pattern.match(txt):
+                found_times.append(txt)
+        
+        if not found_times:
+            return None
+            
+        # Lógica para escolher o melhor horário:
+        # Se o usuário configurou 5 min (300s), procuramos o horário mais próximo de now + 5 min
+        now = datetime.datetime.now()
+        target_delta = float(self._cfg.order_duration_seconds or 300)
+        target_time = now + datetime.timedelta(seconds=target_delta)
+        
+        best_time = None
+        min_diff = float('inf')
+        
+        for ft in found_times:
+            try:
+                h, m = map(int, ft.split(':'))
+                # Assume que o horário é para hoje
+                f_dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+                # Se o horário já passou hoje (ex: leu 23:59 e agora é 00:01), pode ser para amanhã
+                if f_dt < now - datetime.timedelta(hours=12):
+                    f_dt += datetime.timedelta(days=1)
+                
+                diff = abs((f_dt - target_time).total_seconds())
+                if diff < min_diff:
+                    min_diff = diff
+                    best_time = ft
+            except Exception:
+                continue
+                
+        if best_time:
+            logger.info("Melhor horário de expiração encontrado via OCR: %s (Diferença do alvo: %.1fs)", best_time, min_diff)
+            return best_time
+            
+        return found_times[0] if found_times else None
+
+    def _detect_visual_result(self, gui: GuiConfig) -> str | None:
+        """Detecta visualmente WIN ou LOSS na tela procurando os balões de resultado FINAL."""
+        try:
+            import cv2
+            import numpy as np
+            import pytesseract
+        except Exception:
+            return None
+
+        _, ui_capturer = self._ensure_capturers()
+        win = self._iq_window_rect()
+        if win is None: return None
+        
+        # Captura apenas o CENTRO da tela (onde o balão de resultado final aparece)
+        full_screen, left, top = ui_capturer.grab_bgr_with_origin(win)
+        h_full, w_full = full_screen.shape[:2]
+        
+        # ROI Central: x=20% a 80%, y=25% a 75%
+        x0, y0 = int(w_full * 0.20), int(h_full * 0.25)
+        x1, y1 = int(w_full * 0.80), int(h_full * 0.75)
+        screen = full_screen[y0:y1, x0:x1]
+        
+        # Converte para HSV para detecção de cores (mais robusto que RGB)
+        hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV)
+        
+        # Definição de cores dos balões da IQ Option (aproximadas)
+        # Verde: H=40-85, S=50-255, V=50-255
+        lower_green = np.array([40, 50, 50])
+        upper_green = np.array([85, 255, 255])
+        # Vermelho: H=0-15 ou 160-180, S=50-255, V=50-255
+        lower_red1 = np.array([0, 50, 50])
+        upper_red1 = np.array([15, 255, 255])
+        lower_red2 = np.array([160, 50, 50])
+        upper_red2 = np.array([180, 255, 255])
+        
+        mask_green = cv2.inRange(hsv, lower_green, upper_green)
+        mask_red1 = cv2.inRange(hsv, lower_red1, upper_red1)
+        mask_red2 = cv2.inRange(hsv, lower_red2, upper_red2)
+        mask_red = cv2.bitwise_or(mask_red1, mask_red2)
+        
+        # OCR para confirmar se é o balão de RESULTADO
+        gray = cv2.cvtColor(screen, cv2.COLOR_BGR2GRAY)
+        _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        img_inv = 255 - th
+        
+        try:
+            # Usamos image_to_data para ter coordenadas e confirmar a cor no local do texto
+            data = pytesseract.image_to_data(img_inv, output_type=pytesseract.Output.DICT, config='--psm 11')
+            n = len(data.get("text", []))
+            
+            for i in range(n):
+                txt = str(data["text"][i]).strip().upper()
+                # Se encontrar uma palavra-chave do balão
+                if any(k in txt for k in ["RESULTADO", "RESUL", "LUCRO", "PERDA", "L/P", "PROFIT"]):
+                    # --- NOVO: Verificação Rigorosa para Ignorar 'Lucro Esperado' ---
+                    # O 'Lucro Esperado' ou 'Expected Profit' fica no topo. 
+                    # Se houver 'ESPERADO' ou 'EXPECTED' na linha, ignora.
+                    full_line = " ".join(str(data["text"][j]).strip().upper() for j in range(max(0, i-2), min(n, i+3)))
+                    if "ESPERADO" in full_line or "EXPECTED" in full_line or "LUCRO" not in txt and "RESULTADO" not in txt:
+                        continue
+                    
+                    # Pega a região da palavra encontrada
+                    tx, ty, tw, th_word = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
+                    
+                    # Verifica a cor predominante em volta da palavra encontrada
+                    pad = 15
+                    bx0 = max(0, tx - pad)
+                    by0 = max(0, ty - pad)
+                    bx1 = min(screen.shape[1], tx + tw + pad)
+                    by1 = min(screen.shape[0], ty + th_word + pad)
+                    
+                    roi_green = mask_green[by0:by1, bx0:bx1]
+                    roi_red = mask_red[by0:by1, bx0:bx1]
+                    
+                    green_pixels = cv2.countNonZero(roi_green)
+                    red_pixels = cv2.countNonZero(roi_red)
+                    
+                    total_area = (bx1 - bx0) * (by1 - by0)
+                    if total_area > 0:
+                        if green_pixels / total_area > 0.15:
+                            logger.info("VisualResult: WIN detectado por cor (Verde) próximo a '%s'", txt)
+                            return "win"
+                        if red_pixels / total_area > 0.15:
+                            logger.info("VisualResult: LOSS detectado por cor (Vermelho) próximo a '%s'", txt)
+                            return "loss"
+        except Exception as e:
+            logger.error("Erro no OCR do VisualResult: %s", e)
+
+        # Fallback: Se o OCR de coordenadas falhar, tenta o OCR de string simples
+        for p_img in [img_inv]:
+            try:
+                res = pytesseract.image_to_string(p_img, config='--psm 11').upper()
+                if any(k in res for k in ["RESULTADO", "RESUL", "LUCRO", "PERDA", "L/P"]):
+                    if "+" in res or "WIN" in res or "VITORIA" in res: return "win"
+                    if "-" in res or "LOSS" in res or "DERROTA" in res: return "loss"
+            except Exception:
+                continue
+        return None
+
+    def _detect_result_from_history(self, gui: GuiConfig, target_symbol: str) -> str | None:
+        """Abre o histórico de trading e verifica o resultado do último trade para o ativo alvo."""
+        try:
+            import cv2
+            import numpy as np
+            import pytesseract
+            from .win_input import left_click
+        except Exception:
+            return None
+
+        # 1. Abre o Histórico de Trading
+        if not gui.trading_history_click:
+            logger.warning("Histórico: trading_history_click não configurado.")
+            return None
+        
+        logger.info("Histórico: Abrindo menu para validar resultado...")
+        left_click(gui.trading_history_click.x, gui.trading_history_click.y)
+        time.sleep(2.0) # Tempo para o menu lateral abrir
+
+        # 2. Captura a área do menu lateral (histórico)
+        _, ui_capturer = self._ensure_capturers()
+        win = self._iq_window_rect()
+        if win is None: return None
+        
+        full_screen, _, _ = ui_capturer.grab_bgr_with_origin(win)
+        h_full, w_full = full_screen.shape[:2]
+        
+        # ROI do Histórico: x=0 a 350, y=100 a 800
+        x0, y0 = 0, 100
+        x1, y1 = 350, 800
+        if x1 >= w_full: x1 = w_full - 1
+        if y1 >= h_full: y1 = h_full - 1
+        
+        crop = full_screen[y0:y1, x0:x1]
+        
+        # Processamento OCR
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        img_inv = 255 - th
+        
+        result = None
+        try:
+            data = pytesseract.image_to_data(img_inv, output_type=pytesseract.Output.DICT, config='--psm 6')
+            n = len(data.get("text", []))
+            
+            lines: list[str] = []
+            curr_line = ""
+            last_line_id = -1
+            for i in range(n):
+                txt = str(data["text"][i]).strip().upper()
+                if not txt: continue
+                line_id = data["line_num"][i]
+                if line_id != last_line_id and curr_line:
+                    lines.append(curr_line)
+                    curr_line = txt
+                else:
+                    curr_line += " " + txt
+                last_line_id = line_id
+            if curr_line: lines.append(curr_line)
+
+            # Procura pelo ativo e resultado
+            target = target_symbol.upper().replace("/", "")
+            now = datetime.datetime.now()
+            
+            for line in lines:
+                clean_line = line.replace("/", "").replace(" ", "")
+                if target in clean_line:
+                    # Verifica se a linha contém um horário recente (HH:MM)
+                    import re
+                    time_match = re.search(r'(\d{2}:\d{2})', line)
+                    if time_match:
+                        # Opcional: validar se o horário é de no máximo 10 min atrás
+                        pass
+
+                    if "+" in line or "WIN" in line or (re.search(r'\d+\.\d+', line) and "+" in line):
+                        logger.info("Histórico: WIN confirmado via OCR no histórico para %s", target_symbol)
+                        result = "win"
+                        break
+                    if "-" in line or "LOSS" in line:
+                        logger.info("Histórico: LOSS confirmado via OCR no histórico para %s", target_symbol)
+                        result = "loss"
+                        break
+            
+            if not result:
+                logger.warning("Histórico: Ativo %s não encontrado no topo do histórico. Visto: %s", target_symbol, lines[:3])
+        except Exception as e:
+            logger.error("Erro no OCR do Histórico: %s", e)
+            
+        # 3. Fecha o menu de histórico clicando no mesmo lugar (ou no 'X' se disponível)
+        # Clicar no mesmo lugar do ícone geralmente fecha o menu lateral na IQ
+        logger.info("Histórico: Fechando menu...")
+        left_click(gui.trading_history_click.x, gui.trading_history_click.y)
+        time.sleep(0.5)
+        
+        return result
+
     def _find_expiry_option_point(self, gui: GuiConfig) -> Point | None:
         if gui.expiry_click is None:
             return None
@@ -5277,29 +6088,55 @@ class IqOptionGuiBot:
             return None
 
         crop = bgr[y0:y1, x0:x1]
-        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-        _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        inv = 255 - th
-        inv = cv2.resize(inv, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LINEAR)
-        inv = cv2.GaussianBlur(inv, (3, 3), 0)
+        
+        # Processamento de imagem otimizado para Tesseract
+        def _get_ocr_data(img):
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            # Tenta múltiplos processamentos para maior precisão
+            results = []
+            
+            # 1. Otsu thresholding (bom para alto contraste)
+            _, th1 = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            results.append(255 - th1) # Inverte para preto no branco
+            
+            # 2. Fixed thresholding (se o Otsu falhar em áreas pequenas)
+            _, th2 = cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY)
+            results.append(255 - th2)
+            
+            # 3. Escala de cinza simples
+            results.append(gray)
+            
+            for process_img in results:
+                # Upscale para ajudar o Tesseract em fontes pequenas
+                # Usamos fator 3.0 para maior clareza
+                sf = 3.0
+                resized = cv2.resize(process_img, None, fx=sf, fy=sf, interpolation=cv2.INTER_CUBIC)
+                try:
+                    data = pytesseract.image_to_data(resized, output_type=pytesseract.Output.DICT, config='--psm 6')
+                    if any(str(t).strip() for t in data.get("text", [])):
+                        return data, sf
+                except Exception:
+                    continue
+            return None, 1.0
 
-        try:
-            data = pytesseract.image_to_data(inv, output_type=pytesseract.Output.DICT)
-        except Exception:
+        data_dict, scale_factor = _get_ocr_data(crop)
+        if not data_dict:
             return None
-        tokens = [t for t in str(gui.expiry_label).lower().split() if t]
-        if not tokens:
-            return None
-
+        
+        target_label = str(gui.expiry_label).lower().strip()
+        import re
+        num_match = re.search(r"(\d+)", target_label)
+        target_num = num_match.group(1) if num_match else None
+        
         by_line: dict[tuple[int, int], list[int]] = {}
-        n = len(data.get("text", []))
+        n = len(data_dict.get("text", []))
         for i in range(n):
-            txt = str(data["text"][i]).strip().lower()
+            txt = str(data_dict["text"][i]).strip().lower()
             if not txt:
                 continue
             try:
-                block = int(data.get("block_num", [0])[i])
-                line = int(data.get("line_num", [0])[i])
+                block = int(data_dict.get("block_num", [0])[i])
+                line = int(data_dict.get("line_num", [0])[i])
             except Exception:
                 block = 0
                 line = 0
@@ -5307,41 +6144,53 @@ class IqOptionGuiBot:
 
         best_box = None
         for _, idxs in by_line.items():
-            line_text = " ".join(str(data["text"][i]).strip().lower() for i in idxs if str(data["text"][i]).strip())
-            if not all(tok in line_text for tok in tokens):
+            line_text = " ".join(str(data_dict["text"][i]).strip().lower() for i in idxs if str(data_dict["text"][i]).strip())
+            
+            match = False
+            if target_label in line_text:
+                match = True
+            elif target_num:
+                # Busca flexível por "5m", "5min", "5 m" ou até "sm" (erro comum de OCR para 5)
+                alt_num = "s" if target_num == "5" else target_num
+                pattern = r"\b({0}|{1})\s*(m|min)\b".format(target_num, alt_num)
+                if re.search(pattern, line_text):
+                    match = True
+            
+            if not match:
                 continue
+
             xs = []
             ys = []
             xe = []
             ye = []
             for i in idxs:
-                word = str(data["text"][i]).strip().lower()
-                if not word:
-                    continue
-                if not any(tok in word for tok in tokens):
-                    continue
-                x = int(data["left"][i])
-                y = int(data["top"][i])
-                w = int(data["width"][i])
-                h = int(data["height"][i])
+                x = int(data_dict["left"][i])
+                y = int(data_dict["top"][i])
+                w = int(data_dict["width"][i])
+                h = int(data_dict["height"][i])
                 xs.append(x)
                 ys.append(y)
                 xe.append(x + w)
                 ye.append(y + h)
+            
             if not xs:
                 continue
-            box = (min(xs), min(ys), max(xe), max(ye))
+            # Ajusta de volta para a escala original (1.0x)
+            box = (min(xs)/scale_factor, min(ys)/scale_factor, max(xe)/scale_factor, max(ye)/scale_factor)
             best_box = box
             break
 
         if best_box is None:
+            # Log informativo das linhas detectadas para ajudar o suporte
+            detected_lines = [" ".join(str(data_dict["text"][i]).strip() for i in idxs) for _, idxs in by_line.items()]
+            if detected_lines:
+                logger.info("OCR Expiracao: Nao encontrou '%s'. Visto na tela: %s", target_label, detected_lines)
             return None
 
+        # Ponto central do box (já convertido para 1.0x)
         bx0, by0, bx1, by1 = best_box
         cx = int((bx0 + bx1) / 2)
         cy = int((by0 + by1) / 2)
-        cx = int(cx / 2)
-        cy = int(cy / 2)
         return Point(x=int(left) + x0 + cx, y=int(top) + y0 + cy)
 
 
@@ -5349,7 +6198,11 @@ def _click(pt: Point) -> None:
     if _EMERGENCY_STOP.is_set() or emergency_stop_pressed():
         request_emergency_stop()
         raise KeyboardInterrupt()
+    
+    # Pequena pausa antes de cada clique
+    time.sleep(0.05)
     left_click(pt.x, pt.y)
+    
     delay = float(_CLICK_DELAY_SECONDS or 0.0)
     if delay > 0.0:
         time.sleep(delay)
@@ -5389,6 +6242,124 @@ def _decide_action(
     candidates.sort(key=lambda x: x[2])
     direction, reason, _ = candidates[0]
     return direction, reason
+
+
+def _update_strategy_after_result(result: str) -> None:
+    """Atualiza o estado da estratégia após um resultado (win/loss)."""
+    try:
+        from .config import load_config
+        from .ui import ConfigTomlEditor
+        
+        cfg = load_config()
+        state = cfg.strategy_state
+        if not state.enabled:
+            return
+
+        res = str(result).lower() # "win" ou "loss"
+        initial = float(state.initial_stake)
+        current = float(state.current_stake)
+        
+        new_stake = initial
+        new_losses = int(state.consecutive_losses)
+        new_wins = int(state.consecutive_wins)
+        new_recovery = bool(state.recovery_mode)
+        new_rec_step = int(state.recovery_step)
+        new_loss_sum = float(state.total_loss_sum)
+        new_session_profit = float(state.session_profit)
+        desc = "Voltando ao valor original"
+
+        # Calcula o resultado financeiro do trade atual
+        trade_profit = 0.0
+        payout_rate = float(cfg.payout or 0.85)
+        
+        if res == "win":
+            trade_profit = current * payout_rate
+            new_losses = 0
+            new_wins += 1
+            if new_recovery:
+                # Win na recuperação limpa tudo
+                new_recovery = False
+                new_rec_step = 0
+                new_loss_sum = 0.0
+                new_stake = initial
+                desc = "Recuperação bem sucedida! Resetando para valor original"
+            elif new_wins == 1:
+                # Primeiro win, faz Soros (Valor Definido + 80% do Valor Definido)
+                # Se o usuário definiu 100, Soros deve ser 180 (100 + 80)
+                new_stake = initial + (initial * 0.8)
+                desc = f"Soros (Entrada {initial:.0f} + 80% = {new_stake:.0f})"
+            else:
+                # Segundo win seguido (ou mais), volta ao inicial
+                new_wins = 0
+                new_stake = initial
+                desc = "Ciclo Soros finalizado. Voltando ao valor original"
+        else: # LOSS
+            trade_profit = -current
+            new_wins = 0
+            new_losses += 1
+            new_loss_sum += current
+            
+            if new_recovery:
+                new_rec_step += 1
+                if new_rec_step >= 2:
+                    # Segunda tentativa de recuperação falhou, volta ao inicial
+                    new_recovery = False
+                    new_rec_step = 0
+                    new_loss_sum = 0.0
+                    new_stake = initial
+                    desc = "Fim das tentativas de recuperação. Voltando ao valor original"
+                else:
+                    # Segunda tentativa de recuperação (mesmo valor)
+                    new_stake = current
+                    desc = "Segunda tentativa de recuperação (Soma dos 4 loss + 25%)"
+            elif new_losses >= 4:
+                # Inicia modo recuperação
+                new_recovery = True
+                new_rec_step = 1
+                new_stake = (new_loss_sum * 1.25)
+                desc = "Iniciando Recuperação (Soma dos 4 loss + 25%)"
+            else:
+                # Loss normal antes de 4 seguidos
+                new_stake = initial
+                desc = f"Loss ({new_losses}/4). Mantendo valor original"
+
+        # Atualiza lucro da sessão
+        new_session_profit += trade_profit
+        
+        # Verifica metas de stop win/loss
+        should_disable = False
+        if state.stop_win_target is not None and new_session_profit >= float(state.stop_win_target):
+            should_disable = True
+            desc = f"Meta de WIN Atingida ($ {new_session_profit:.2f})! Robô desligado."
+        elif state.stop_loss_target is not None and new_session_profit <= -float(state.stop_loss_target):
+            should_disable = True
+            desc = f"Meta de LOSS Atingida ($ {new_session_profit:.2f})! Robô desligado."
+
+        # Salva o novo estado
+        kv = {
+            "current_stake": float(new_stake),
+            "consecutive_losses": int(new_losses),
+            "consecutive_wins": int(new_wins),
+            "recovery_mode": bool(new_recovery),
+            "recovery_step": int(new_rec_step),
+            "total_loss_sum": float(new_loss_sum),
+            "session_profit": float(new_session_profit),
+            "last_result": res,
+            "next_step_description": desc,
+            "enabled": not should_disable
+        }
+        
+        # Usa o editor para salvar no TOML
+        editor = ConfigTomlEditor("config.toml")
+        editor.save_strategy_state_kv(kv)
+        
+        if should_disable:
+            logger.info("STOP ATINGIDO: %s", desc)
+        else:
+            logger.info("ESTRATÉGIA ATUALIZADA: Resultado=%s, Próxima entrada: $ %.2f (%s)", res.upper(), new_stake, desc)
+        
+    except Exception as e:
+        logger.error("Erro ao atualizar estratégia após resultado: %s", e)
 
 
 def _crossed(prev_delta: int, delta: int) -> bool:

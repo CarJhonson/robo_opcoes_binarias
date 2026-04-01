@@ -19,7 +19,7 @@ oversold = 30.0
 overbought = 70.0
 
 [gui]
-stake_value = 50
+stake_value = 100.0
 expiry_seconds = 300
 cooldown_seconds = 10
 click_delay_seconds = 0.12
@@ -55,7 +55,6 @@ expiry_auto_select = true
 expiry_label = "5 min"
 support_hsv_lower = [40, 80, 80]
 support_hsv_upper = [90, 255, 255]
-tesseract_cmd = "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
 cross_tolerance_px = 10
 touch_requires_entry = false
 alerts_enabled = true
@@ -83,12 +82,20 @@ invert_call_put_clicks = true
 roi = [82, 102, 1626, 742]
 invest_click = [1842, 135]
 expiry_click = [1841, 187]
-expiry_option_click = [1716, 277]
+expiry_option_click = [1716, 342]
 call_click = [1858, 409]
 put_click = [1854, 513]
-asset_search_click = [161, 129]
-asset_watchlist_click = [195, 518]
-asset_first_result_click = [450, 335]
+asset_search_click = [191, 128]
+asset_watchlist_click = [216, 517]
+asset_first_result_click = [450, 331]
+asset_input_click = [216, 517]
+
+mt5_bridge_path = ""
+tesseract_cmd = "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
+ignore_pings = false
+asset_avoid_otc = true
+asset_name_roi = [160, 112, 118, 25]
+restart_after_trade = false
 [gui.expiry_options]
 "300" = [1709, 284]
 
@@ -308,3 +315,17 @@ buy_condition = "touch"
 sell_condition = "touch"
 once = true
 cooldown_seconds = 5
+
+[strategy_state]
+stop_win_target = 1000.0
+initial_stake = 100.0
+current_stake = 180.0
+consecutive_losses = 0
+consecutive_wins = 1
+recovery_mode = false
+recovery_step = 0
+total_loss_sum = 0.0
+session_profit = 85.0
+last_result = "win"
+next_step_description = "Soros (Entrada 100 + 80% = 180)"
+enabled = true

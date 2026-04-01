@@ -25,22 +25,19 @@ set ICONARG=
 if exist "%ICON%" set ICONARG=--icon "%ICON%"
 
 echo [build] Running PyInstaller...
-".venv\Scripts\pyinstaller.exe" --noconfirm --clean --windowed --name "%NAME%" %ICONARG% ^
+".venv\Scripts\pyinstaller.exe" --noconfirm --clean --windowed --onefile --name "%NAME%" %ICONARG% ^
   --hidden-import websocket ^
   --hidden-import mss ^
   --hidden-import numpy ^
   --hidden-import cv2 ^
+  --hidden-import pytesseract ^
+  --hidden-import requests ^
+  --add-data "config.toml;." ^
   app_entry.py
 if errorlevel 1 goto :fail
 
-echo [build] Copying config.toml and helper scripts...
-if exist "dist\%NAME%" (
-  copy /y "config.toml" "dist\%NAME%\config.toml" >nul
-  copy /y "criar_atalho_ui.vbs" "dist\%NAME%\criar_atalho_ui.vbs" >nul
-)
-
-echo [build] Done. Output: dist\%NAME%\
-echo Abra o dist\%NAME%\%NAME%.exe
+echo [build] Done. Output: dist\%NAME%.exe
+echo Leve o arquivo dist\%NAME%.exe para o cliente.
 endlocal
 exit /b 0
 

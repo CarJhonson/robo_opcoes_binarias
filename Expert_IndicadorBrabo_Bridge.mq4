@@ -8,6 +8,7 @@
 
 //--- Parametros de Entrada
 input int      InpPingInterval = 10;                    // Ping a cada 10s
+input bool     InpEnablePing = true;                    // Ativar/Desativar Pings
 input string   InpIndicatorName = "IndicadorBraboPro";  // Nome exato do indicador
 input int      InpSignalBufferCall = 0;                 // Buffer de COMPRA
 input int      InpSignalBufferPut = 1;                  // Buffer de VENDA
@@ -28,7 +29,7 @@ void OnDeinit(const int reason) {}
 void OnTick()
 {
    // 1. Lógica de Ping
-   if(TimeCurrent() - lastPingTime >= InpPingInterval)
+   if(InpEnablePing && TimeCurrent() - lastPingTime >= InpPingInterval)
    {
       SendSignal("ping", "ping", true); 
       lastPingTime = TimeCurrent();

@@ -9,14 +9,19 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
-except Exception as e:
-    raise RuntimeError("PySide6 não está instalado. Rode: pip install PySide6") from e
+except ImportError:
+    # Apenas se o erro for de importação direta (falta da lib)
+    raise RuntimeError("PySide6 não está instalado. Rode: pip install PySide6")
+except Exception:
+    # Se for erro de DLL (comum em EXE), deixa o Python lançar o erro original detalhado
+    raise
 
 try:
     import winsound  # type: ignore[import-not-found]
@@ -30,6 +35,8 @@ except Exception as e:
 
 from .icon_gen import default_icon_path, ensure_app_icon
 from .win_input import get_cursor_pos
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_bool(v: object, default: bool = False) -> bool:
@@ -313,6 +320,51 @@ class ConfigTomlEditor:
             out += "\n"
         self._write_text(out)
 
+    def save_strategy_state_kv(self, kv: dict[str, Any]) -> None:
+        doc = self._read_text()
+        src = doc.splitlines()
+        hdr = "[strategy_state]"
+        start = None
+        for i, ln in enumerate(src):
+            if ln.strip() == hdr:
+                start = i
+                break
+        if start is None:
+            out_lines = src + ["", hdr]
+            for k, v in kv.items():
+                out_lines.append(_toml_kv(k, v))
+            out = "\n".join(out_lines)
+            if not out.endswith("\n"):
+                out += "\n"
+            self._write_text(out)
+            return
+
+        end = len(src)
+        for j in range(start + 1, len(src)):
+            if src[j].startswith("[") and src[j].endswith("]"):
+                end = j
+                break
+
+        section = src[start + 1 : end]
+        keep: list[str] = []
+        for ln in section:
+            s = ln.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                keep.append(ln)
+                continue
+            key = s.split("=", 1)[0].strip()
+            if key in kv:
+                continue
+            keep.append(ln)
+        for k, v in kv.items():
+            keep.append(_toml_kv(k, v))
+
+        out_lines = src[: start + 1] + keep + src[end:]
+        out = "\n".join(out_lines)
+        if not out.endswith("\n"):
+            out += "\n"
+        self._write_text(out)
+
 
 def _toml_kv(k: str, v: Any) -> str:
     key = str(k).strip()
@@ -323,11 +375,15 @@ def _toml_kv(k: str, v: Any) -> str:
     if isinstance(v, str):
         if v == "":
             return f"{key} = \"\""
-        return f"{key} = \"{v}\""
+        # Escapa barras invertidas para o TOML
+        escaped_v = v.replace("\\", "\\\\")
+        return f"{key} = \"{escaped_v}\""
     if isinstance(v, (list, tuple)):
         inner = ", ".join(str(int(x)) for x in v)
         return f"{key} = [{inner}]"
-    return f"{key} = \"{str(v)}\""
+    # Escapa o fallback também
+    escaped_str_v = str(v).replace("\\", "\\\\")
+    return f"{key} = \"{escaped_str_v}\""
 
 
 class _WinCtrlHook:
@@ -435,6 +491,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._build_tab_control()
         self._build_tab_levels()
         self._build_tab_mt5()
+        self._build_tab_strategies()
         self._build_tab_config()
         self._build_tab_tests()
         self._build_tab_logs()
@@ -443,10 +500,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._refresh_gui()
         self._refresh_env()
         self._refresh_api_price()
+        self._refresh_strategy_state()
+        self._refresh_sidebar_roi()
 
         self._cursor_timer = QtCore.QTimer(self)
         self._cursor_timer.timeout.connect(self._tick_cursor)
         self._cursor_timer.start(120)
+
+        # Timer para atualizar o estado da estratégia (lucro da sessão, etc) a cada 5s
+        self._strategy_timer = QtCore.QTimer(self)
+        self._strategy_timer.timeout.connect(self._refresh_strategy_state)
+        self._strategy_timer.start(5000)
 
         self._init_ctrl_hook()
 
@@ -537,28 +601,45 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         row3.addWidget(self._btn_restart_iq)
         row3.addWidget(self._btn_export_config)
         row3.addWidget(self._btn_import_config)
-        row3.addSpacing(16)
-        row3.addWidget(QtWidgets.QLabel("Credenciais:"))
-        self._env_provider = QtWidgets.QLineEdit()
-        self._env_provider.setPlaceholderText("ROBO_PRICE_PROVIDER (ex.: finnhub)")
-        self._env_panel_key = QtWidgets.QLineEdit()
-        self._env_panel_key.setPlaceholderText("ROBO_PANEL_API_KEY")
-        self._env_panel_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self._env_finnhub_key = QtWidgets.QLineEdit()
-        self._env_finnhub_key.setPlaceholderText("FINNHUB_API_KEY")
-        self._env_finnhub_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self._btn_env_save = QtWidgets.QPushButton("Salvar credenciais (.env)")
-        row3.addWidget(self._env_provider, 1)
-        row3.addWidget(self._env_panel_key, 1)
-        row3.addWidget(self._env_finnhub_key, 1)
-        row3.addWidget(self._btn_env_save)
-        row3.addSpacing(8)
-        self._btn_stop = QtWidgets.QPushButton("Parar")
-        row3.addWidget(self._btn_stop)
         row3.addStretch(1)
         lay.addLayout(row3)
 
+        # Nova linha exclusiva para Credenciais para evitar cortes nos campos
+        row_env = QtWidgets.QHBoxLayout()
+        row_env.addWidget(QtWidgets.QLabel("Credenciais:"))
+        
+        self._env_provider = QtWidgets.QLineEdit()
+        self._env_provider.setPlaceholderText("Provedor Preço (ex: finnhub)")
+        self._env_provider.setMinimumWidth(180)
+        
+        self._env_panel_key = QtWidgets.QLineEdit()
+        self._env_panel_key.setPlaceholderText("API Key Painel")
+        self._env_panel_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self._env_panel_key.setMinimumWidth(180)
+        
+        self._env_finnhub_key = QtWidgets.QLineEdit()
+        self._env_finnhub_key.setPlaceholderText("API Key Finnhub")
+        self._env_finnhub_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self._env_finnhub_key.setMinimumWidth(180)
+        
+        self._btn_env_save = QtWidgets.QPushButton("Salvar credenciais (.env)")
+        self._btn_env_save.setStyleSheet("background-color: #388E3C; color: white; font-weight: bold;")
+        
+        row_env.addWidget(self._env_provider, 1)
+        row_env.addWidget(self._env_panel_key, 1)
+        row_env.addWidget(self._env_finnhub_key, 1)
+        row_env.addWidget(self._btn_env_save)
+        
+        row_env.addSpacing(20)
+        self._btn_stop = QtWidgets.QPushButton("PARAR ROBÔ")
+        self._btn_stop.setStyleSheet("background-color: #D32F2F; color: white; font-weight: bold; padding: 5px 15px;")
+        row_env.addWidget(self._btn_stop)
+        
+        row_env.addStretch(1)
+        lay.addLayout(row_env)
+
         self._status = QtWidgets.QLabel("Status: parado")
+        self._status.setStyleSheet("font-size: 14px; font-weight: bold; color: #555; margin-top: 5px;")
         lay.addWidget(self._status)
 
         self._btn_start_api.clicked.connect(lambda: self._start_mode("api", dry_run=False))
@@ -625,6 +706,242 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
         self._tabs.addTab(w, "Níveis")
 
+    def _build_tab_strategies(self) -> None:
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        
+        header = QtWidgets.QLabel("Gestão de Banca e Estratégias")
+        header.setStyleSheet("font-size: 16px; font-weight: bold; color: #E91E63; margin-bottom: 10px;")
+        lay.addWidget(header)
+
+        form = QtWidgets.QFormLayout()
+        
+        self._strat_initial_stake = QtWidgets.QDoubleSpinBox()
+        self._strat_initial_stake.setRange(1.0, 10000.0)
+        self._strat_initial_stake.setValue(2.0)
+        self._strat_initial_stake.setPrefix("$ ")
+        form.addRow("Valor Inicial da Entrada:", self._strat_initial_stake)
+        
+        self._strat_status_label = QtWidgets.QLabel("Status: Estratégia Desativada")
+        self._strat_status_label.setStyleSheet("font-weight: bold; color: #666;")
+        form.addRow("Andamento:", self._strat_status_label)
+
+        self._strat_next_val_label = QtWidgets.QLabel("Próxima Entrada: -")
+        form.addRow("Próximo Passo:", self._strat_next_val_label)
+
+        self._strat_restart_after = QtWidgets.QCheckBox("Reiniciar IQ Option após cada trade (Limpeza)")
+        self._strat_restart_after.setToolTip("Encerra e abre o IQ Option automaticamente após o clique para limpar o cache da plataforma.")
+        form.addRow("", self._strat_restart_after)
+        
+        self._strat_stop_win = QtWidgets.QDoubleSpinBox()
+        self._strat_stop_win.setRange(0.0, 100000.0)
+        self._strat_stop_win.setValue(0.0)
+        self._strat_stop_win.setPrefix("$ ")
+        self._strat_stop_win.setSpecialValueText("Desativado")
+        form.addRow("Meta de Win (Sessão):", self._strat_stop_win)
+
+        self._strat_stop_loss = QtWidgets.QDoubleSpinBox()
+        self._strat_stop_loss.setRange(0.0, 100000.0)
+        self._strat_stop_loss.setValue(0.0)
+        self._strat_stop_loss.setPrefix("$ ")
+        self._strat_stop_loss.setSpecialValueText("Desativado")
+        form.addRow("Meta de Loss (Sessão):", self._strat_stop_loss)
+
+        self._strat_session_profit_label = QtWidgets.QLabel("Lucro Sessão: $ 0.00")
+        self._strat_session_profit_label.setStyleSheet("font-weight: bold;")
+        form.addRow("Resultado Atual:", self._strat_session_profit_label)
+
+        lay.addLayout(form)
+
+        row_btns = QtWidgets.QHBoxLayout()
+        self._btn_strat_toggle = QtWidgets.QPushButton("LIGAR ESTRATÉGIA")
+        self._btn_strat_reset = QtWidgets.QPushButton("Resetar Ciclo")
+        
+        self._btn_strat_toggle.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
+        self._btn_strat_reset.setStyleSheet("background-color: #FF9800; color: white; font-weight: bold; padding: 10px;")
+        
+        row_btns.addWidget(self._btn_strat_toggle)
+        row_btns.addWidget(self._btn_strat_reset)
+        lay.addLayout(row_btns)
+
+        info = QtWidgets.QLabel(
+            "Regras da Estratégia:\n"
+            "1. Primeira entrada: Valor definido.\n"
+            "2. Se WIN: Próxima entrada = Valor + 80% (Soros).\n"
+            "3. Após 2ª entrada (Win ou Loss): Volta ao valor original.\n"
+            "4. Se 4 LOSS seguidos: Próxima entrada = Soma dos 4 Loss + 25% (Recuperação).\n"
+            "5. Recuperação: Tenta até 2 vezes. Se Win ou 2º Loss: Volta ao valor original."
+        )
+        info.setStyleSheet("color: #555; background-color: #f5f5f5; padding: 10px; border-radius: 5px; margin-top: 10px;")
+        lay.addWidget(info)
+
+        lay.addStretch(1)
+        self._tabs.addTab(w, "Estratégias")
+        
+        self._btn_strat_toggle.clicked.connect(self._toggle_strategy)
+        self._btn_strat_reset.clicked.connect(self._reset_strategy_cycle)
+        self._strat_initial_stake.valueChanged.connect(self._save_strategy_initial_stake)
+        self._strat_restart_after.toggled.connect(self._save_strategy_restart_after)
+        self._strat_stop_win.valueChanged.connect(self._save_strategy_targets)
+        self._strat_stop_loss.valueChanged.connect(self._save_strategy_targets)
+
+    def _save_strategy_targets(self) -> None:
+        """Salva as metas de stop win/loss no config.toml."""
+        try:
+            win = float(self._strat_stop_win.value())
+            loss = float(self._strat_stop_loss.value())
+            
+            # Se for 0.0, salvamos como None (desativado)
+            kv = {
+                "stop_win_target": win if win > 0 else None,
+                "stop_loss_target": loss if loss > 0 else None
+            }
+            self._editor.save_strategy_state_kv(kv)
+            self._append_ui_log(f"[ui] metas atualizadas: win=$ {win:.2f}, loss=$ {loss:.2f}")
+        except Exception as e:
+            logger.error("Erro ao salvar metas via UI: %s", e)
+
+    def _save_strategy_restart_after(self) -> None:
+        """Salva a opção de reiniciar o IQ Option no config.toml sempre que for alterada."""
+        try:
+            val = bool(self._strat_restart_after.isChecked())
+            self._editor.save_gui_kv({"restart_after_trade": val})
+            self._append_ui_log(f"[ui] reiniciar IQ Option {'ativado' if val else 'desativado'}")
+        except Exception as e:
+            logger.error("Erro ao salvar restart_after_trade via UI: %s", e)
+
+    def _save_strategy_initial_stake(self) -> None:
+        """Salva o valor inicial da entrada no config.toml sempre que for alterado."""
+        try:
+            val = float(self._strat_initial_stake.value())
+            from .config import load_config
+            cfg = load_config(self._config_path)
+            state = cfg.strategy_state
+            
+            # Sincroniza tanto o valor da estratégia quanto o valor global do GUI
+            # Isso garante que se o usuário esquecer de ligar a estratégia, 
+            # o robô use o valor que ele está vendo na tela.
+            kv_strat = {"initial_stake": val}
+            
+            if float(state.current_stake) == float(state.initial_stake) or state.current_stake <= 0:
+                kv_strat["current_stake"] = val
+                kv_strat["next_step_description"] = "Primeira entrada (Valor atualizado)"
+                
+            self._editor.save_strategy_state_kv(kv_strat)
+            self._editor.save_gui_kv({"stake_value": val})
+            
+            # Atualiza a label do próximo passo se houver mudança no current_stake
+            if "current_stake" in kv_strat:
+                self._strat_next_val_label.setText(f"Próxima Entrada: $ {val:.2f} (Valor atualizado)")
+            
+            self._append_ui_log(f"[ui] valor de entrada atualizado para $ {val:.2f} (Sincronizado)")
+        except Exception as e:
+            logger.error("Erro ao salvar initial_stake via UI: %s", e)
+
+    def _refresh_strategy_state(self) -> None:
+        try:
+            from .config import load_config
+            cfg = load_config(self._config_path)
+            state = cfg.strategy_state
+            
+            # Bloqueia sinais para evitar loop ao carregar do arquivo
+            self._strat_initial_stake.blockSignals(True)
+            self._strat_initial_stake.setValue(float(state.initial_stake))
+            self._strat_initial_stake.blockSignals(False)
+
+            self._strat_stop_win.blockSignals(True)
+            self._strat_stop_win.setValue(float(state.stop_win_target or 0.0))
+            self._strat_stop_win.blockSignals(False)
+
+            self._strat_stop_loss.blockSignals(True)
+            self._strat_stop_loss.setValue(float(state.stop_loss_target or 0.0))
+            self._strat_stop_loss.blockSignals(False)
+
+            profit = float(state.session_profit)
+            self._strat_session_profit_label.setText(f"Resultado Atual: $ {profit:.2f}")
+            if profit > 0: self._strat_session_profit_label.setStyleSheet("font-weight: bold; color: #4CAF50;")
+            elif profit < 0: self._strat_session_profit_label.setStyleSheet("font-weight: bold; color: #f44336;")
+            else: self._strat_session_profit_label.setStyleSheet("font-weight: bold; color: #666;")
+            
+            if state.enabled:
+                self._btn_strat_toggle.setText("DESLIGAR ESTRATÉGIA")
+                self._btn_strat_toggle.setStyleSheet("background-color: #f44336; color: white; font-weight: bold; padding: 10px;")
+                self._strat_status_label.setText(f"Status: EM EXECUÇÃO")
+                self._strat_status_label.setStyleSheet("font-weight: bold; color: #4CAF50;")
+            else:
+                self._btn_strat_toggle.setText("LIGAR ESTRATÉGIA")
+                self._btn_strat_toggle.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
+                self._strat_status_label.setText("Status: Estratégia Desativada")
+                self._strat_status_label.setStyleSheet("font-weight: bold; color: #666;")
+            
+            self._strat_next_val_label.setText(f"Próxima Entrada: $ {state.current_stake:.2f} ({state.next_step_description})")
+            
+            # Carrega checkbox de restart (está no gui_cfg)
+            self._strat_restart_after.setChecked(bool(cfg.gui.restart_after_trade))
+        except Exception as e:
+            logger.error("Erro ao atualizar UI da estratégia: %s", e)
+
+    def _toggle_strategy(self) -> None:
+        try:
+            from .config import load_config
+            cfg = load_config(self._config_path)
+            current_enabled = cfg.strategy_state.enabled
+            new_enabled = not current_enabled
+            
+            initial_val = float(self._strat_initial_stake.value())
+            
+            kv = {
+                "enabled": new_enabled,
+                "initial_stake": initial_val
+            }
+            
+            # Se estiver ligando agora, inicia nova sessão e define o inicial se necessário
+            if new_enabled:
+                # --- VERIFICA LICENÇA ANTES DE LIGAR ---
+                from .gui_bot import IqOptionGuiBot
+                checker = IqOptionGuiBot(cfg)
+                if not checker._check_license():
+                    self._append_ui_log("[ui] erro: Licença inválida ou expirada. Robô não pode ser ligado.")
+                    return
+                
+                kv["session_profit"] = 0.0
+                if cfg.strategy_state.current_stake <= 0:
+                    kv["current_stake"] = initial_val
+                    kv["next_step_description"] = "Primeira entrada"
+                self._append_ui_log("[ui] monitoramento ligado: Iniciando nova sessão de lucro")
+            else:
+                self._append_ui_log("[ui] monitoramento desligado")
+            
+            self._editor.save_strategy_state_kv(kv)
+            
+            # Também salva a config de restart (que fica no gui)
+            self._editor.save_gui_kv({"restart_after_trade": self._strat_restart_after.isChecked()})
+            
+            self._refresh_strategy_state()
+            self._append_ui_log(f"[ui] estratégia {'ligada' if new_enabled else 'desligada'}")
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao alternar estratégia: {e}")
+
+    def _reset_strategy_cycle(self) -> None:
+        try:
+            initial_val = float(self._strat_initial_stake.value())
+            kv = {
+                "current_stake": initial_val,
+                "consecutive_losses": 0,
+                "consecutive_wins": 0,
+                "recovery_mode": False,
+                "recovery_step": 0,
+                "total_loss_sum": 0.0,
+                "last_result": "",
+                "next_step_description": "Ciclo resetado - Primeira entrada",
+                "session_profit": 0.0
+            }
+            self._editor.save_strategy_state_kv(kv)
+            self._refresh_strategy_state()
+            self._append_ui_log("[ui] ciclo e lucro da sessão resetados")
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao resetar estratégia: {e}")
+
     def _build_tab_config(self) -> None:
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
@@ -672,6 +989,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             "asset_search_click",
             "asset_watchlist_click",
             "asset_first_result_click",
+            "trading_history_click",
         ]:
             ed = QtWidgets.QLineEdit()
             row = QtWidgets.QHBoxLayout()
@@ -691,6 +1009,80 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         grid_roi_row.addWidget(self._grid_roi_edit)
         grid_roi_row.addWidget(self._btn_grid_roi_save)
         form.addRow("grid_roi (x,y,w,h)", grid_roi_row)
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Nome Ativo ---"))
+        self._asset_name_roi_edit = QtWidgets.QLineEdit()
+        self._asset_name_roi_edit.setPlaceholderText("x,y,w,h (ex: 50,45,200,30)")
+        form.addRow("ROI Nome Ativo:", self._asset_name_roi_edit)
+
+        roi_capture_row = QtWidgets.QHBoxLayout()
+        self._roi_asset_x1 = QtWidgets.QLineEdit()
+        self._roi_asset_x1.setPlaceholderText("X1")
+        self._roi_asset_y1 = QtWidgets.QLineEdit()
+        self._roi_asset_y1.setPlaceholderText("Y1")
+        self._roi_asset_x2 = QtWidgets.QLineEdit()
+        self._roi_asset_x2.setPlaceholderText("X2")
+        self._roi_asset_y2 = QtWidgets.QLineEdit()
+        self._roi_asset_y2.setPlaceholderText("Y2")
+        
+        self._btn_capture_asset_p1 = QtWidgets.QPushButton("Ponto 1")
+        self._btn_capture_asset_p2 = QtWidgets.QPushButton("Ponto 2")
+        self._btn_calc_asset_roi = QtWidgets.QPushButton("Calcular ROI")
+        self._btn_save_asset_roi = QtWidgets.QPushButton("Salvar ROI")
+        
+        roi_capture_row.addWidget(QtWidgets.QLabel("X1:"))
+        roi_capture_row.addWidget(self._roi_asset_x1)
+        roi_capture_row.addWidget(QtWidgets.QLabel("Y1:"))
+        roi_capture_row.addWidget(self._roi_asset_y1)
+        roi_capture_row.addWidget(self._btn_capture_asset_p1)
+        roi_capture_row.addSpacing(10)
+        roi_capture_row.addWidget(QtWidgets.QLabel("X2:"))
+        roi_capture_row.addWidget(self._roi_asset_x2)
+        roi_capture_row.addWidget(QtWidgets.QLabel("Y2:"))
+        roi_capture_row.addWidget(self._roi_asset_y2)
+        roi_capture_row.addWidget(self._btn_capture_asset_p2)
+        roi_capture_row.addSpacing(10)
+        roi_capture_row.addWidget(self._btn_calc_asset_roi)
+        roi_capture_row.addWidget(self._btn_save_asset_roi)
+        form.addRow("Captura ROI Ativo:", roi_capture_row)
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Menu Lateral (Watchlist/Digital) ---"))
+        self._asset_sidebar_roi_edit = QtWidgets.QLineEdit()
+        self._asset_sidebar_roi_edit.setPlaceholderText("x,y,w,h (ex: 0,100,300,600)")
+        form.addRow("ROI Menu Lateral:", self._asset_sidebar_roi_edit)
+
+        sidebar_capture_row = QtWidgets.QHBoxLayout()
+        self._roi_sidebar_x1 = QtWidgets.QLineEdit()
+        self._roi_sidebar_x1.setPlaceholderText("X1")
+        self._roi_sidebar_y1 = QtWidgets.QLineEdit()
+        self._roi_sidebar_y1.setPlaceholderText("Y1")
+        self._roi_sidebar_x2 = QtWidgets.QLineEdit()
+        self._roi_sidebar_x2.setPlaceholderText("X2")
+        self._roi_sidebar_y2 = QtWidgets.QLineEdit()
+        self._roi_sidebar_y2.setPlaceholderText("Y2")
+        
+        self._btn_capture_sidebar_p1 = QtWidgets.QPushButton("Ponto 1")
+        self._btn_capture_sidebar_p2 = QtWidgets.QPushButton("Ponto 2")
+        self._btn_calc_sidebar_roi = QtWidgets.QPushButton("Calcular ROI")
+        self._btn_save_sidebar_roi = QtWidgets.QPushButton("Salvar ROI")
+        
+        sidebar_capture_row.addWidget(QtWidgets.QLabel("X1:"))
+        sidebar_capture_row.addWidget(self._roi_sidebar_x1)
+        sidebar_capture_row.addWidget(QtWidgets.QLabel("Y1:"))
+        sidebar_capture_row.addWidget(self._roi_sidebar_y1)
+        sidebar_capture_row.addWidget(self._btn_capture_sidebar_p1)
+        sidebar_capture_row.addSpacing(10)
+        sidebar_capture_row.addWidget(QtWidgets.QLabel("X2:"))
+        sidebar_capture_row.addWidget(self._roi_sidebar_x2)
+        sidebar_capture_row.addWidget(QtWidgets.QLabel("Y2:"))
+        sidebar_capture_row.addWidget(self._roi_sidebar_y2)
+        sidebar_capture_row.addWidget(self._btn_capture_sidebar_p2)
+        sidebar_capture_row.addSpacing(10)
+        sidebar_capture_row.addWidget(self._btn_calc_sidebar_roi)
+        sidebar_capture_row.addWidget(self._btn_save_sidebar_roi)
+        self._btn_test_sidebar_ocr = QtWidgets.QPushButton("Testar OCR Sidebar")
+        sidebar_capture_row.addWidget(self._btn_test_sidebar_ocr)
+        form.addRow("Captura ROI Menu:", sidebar_capture_row)
 
         self._grid_seam_edit = QtWidgets.QLineEdit()
         self._grid_pad_edit = QtWidgets.QLineEdit()
@@ -743,6 +1135,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_grid_roi_save.clicked.connect(self._save_grid_roi)
         self._btn_grid_params_save.clicked.connect(self._save_grid_params)
         self._btn_roi_calc.clicked.connect(self._calc_and_apply_roi)
+        
+        self._btn_capture_asset_p1.clicked.connect(self._capture_asset_roi_p1)
+        self._btn_capture_asset_p2.clicked.connect(self._capture_asset_roi_p2)
+        self._btn_calc_asset_roi.clicked.connect(self._calc_asset_roi)
+        self._btn_save_asset_roi.clicked.connect(self._save_mt5_config)
+        
+        self._btn_capture_sidebar_p1.clicked.connect(self._capture_sidebar_roi_p1)
+        self._btn_capture_sidebar_p2.clicked.connect(self._capture_sidebar_roi_p2)
+        self._btn_calc_sidebar_roi.clicked.connect(self._calc_sidebar_roi)
+        self._btn_save_sidebar_roi.clicked.connect(self._save_sidebar_config)
+        self._btn_test_sidebar_ocr.clicked.connect(self._test_sidebar_ocr)
 
     def _build_tab_mt5(self) -> None:
         w = QtWidgets.QWidget()
@@ -766,6 +1169,21 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._mt5_bridge_path = QtWidgets.QLineEdit()
         self._mt5_bridge_path.setPlaceholderText("Cole aqui o caminho da 'Pasta de Dados' do MT4")
         form.addRow("Pasta do MetaTrader:", self._mt5_bridge_path)
+
+        self._tesseract_path = QtWidgets.QLineEdit()
+        self._tesseract_path.setPlaceholderText(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+        form.addRow("Caminho Tesseract:", self._tesseract_path)
+
+        self._mt5_ignore_pings = QtWidgets.QCheckBox("Ignorar Pings (Melhora Performance)")
+        form.addRow("", self._mt5_ignore_pings)
+
+        self._asset_avoid_otc = QtWidgets.QCheckBox("Evitar OTC (Detectar via OCR)")
+        self._asset_avoid_otc.setToolTip("Se o sinal não for OTC e o robô abrir um OTC por engano, ele tentará corrigir.")
+        form.addRow("", self._asset_avoid_otc)
+
+        self._asset_input_click_edit = QtWidgets.QLineEdit()
+        self._asset_input_click_edit.setPlaceholderText("x,y (ex: 216,517)")
+        form.addRow("Clique Foco Busca:", self._asset_input_click_edit)
         
         lay.addLayout(form)
 
@@ -773,14 +1191,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_mt5_start = QtWidgets.QPushButton("Ligar Monitoramento MT5")
         self._btn_mt5_start_dry = QtWidgets.QPushButton("Ligar MT5 (Dry-run)")
         self._btn_mt5_stop = QtWidgets.QPushButton("Parar")
+        self._btn_mt5_save = QtWidgets.QPushButton("Salvar Config MetaTrader/OCR")
         
         self._btn_mt5_start.setStyleSheet("background-color: #2196F3; color: white; font-weight: bold; padding: 8px;")
         self._btn_mt5_start_dry.setStyleSheet("background-color: #64B5F6; color: white; font-weight: bold; padding: 8px;")
         self._btn_mt5_stop.setStyleSheet("background-color: #f44336; color: white; font-weight: bold; padding: 8px;")
+        self._btn_mt5_save.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 8px;")
         
         row_btns.addWidget(self._btn_mt5_start)
         row_btns.addWidget(self._btn_mt5_start_dry)
         row_btns.addWidget(self._btn_mt5_stop)
+        row_btns.addWidget(self._btn_mt5_save)
         lay.addLayout(row_btns)
 
         self._mt5_status_label = QtWidgets.QLabel("Status: Desconectado")
@@ -789,9 +1210,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
         info = QtWidgets.QLabel(
             "Como funciona:\n"
-            "1. O robô abre um servidor local na porta configurada.\n"
-            "2. O Expert Advisor (EA) no MT5 envia os alertas para este servidor.\n"
-            "3. O robô troca para o ativo no IQ Option e executa a operação ou aguarda o toque visual."
+            "1. O robô monitora arquivos .signal na pasta do MetaTrader ou recebe via HTTP.\n"
+            "2. Ao receber um sinal, ele troca para o ativo no IQ Option.\n"
+            "3. O robô executa a operação direto ou aguarda o toque visual (Armar)."
         )
         info.setStyleSheet("color: #666; font-style: italic; margin-top: 10px;")
         lay.addWidget(info)
@@ -802,6 +1223,234 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_mt5_start.clicked.connect(lambda: self._start_mt5_monitor(dry_run=False))
         self._btn_mt5_start_dry.clicked.connect(lambda: self._start_mt5_monitor(dry_run=True))
         self._btn_mt5_stop.clicked.connect(self._stop_robot)
+        self._btn_mt5_save.clicked.connect(self._save_mt5_config)
+
+    def _capture_asset_roi_p1(self) -> None:
+        from .win_input import get_cursor_pos, find_window_rect
+        try:
+            x, y = get_cursor_pos()
+            rect = find_window_rect("iq option")
+            if rect:
+                # Converte para coordenadas relativas à janela
+                rx = x - rect.left
+                ry = y - rect.top
+                self._roi_asset_x1.setText(str(int(rx)))
+                self._roi_asset_y1.setText(str(int(ry)))
+                self._append_ui_log(f"[ui] Ponto 1 ROI Ativo: {int(rx)},{int(ry)}")
+            else:
+                self._roi_asset_x1.setText(str(int(x)))
+                self._roi_asset_y1.setText(str(int(y)))
+                self._append_ui_log(f"[ui] Ponto 1 ROI Ativo (Absoluto): {int(x)},{int(y)}")
+        except Exception as e:
+            logger.error("Erro ao capturar ponto 1: %s", e)
+
+    def _capture_asset_roi_p2(self) -> None:
+        from .win_input import get_cursor_pos, find_window_rect
+        try:
+            x, y = get_cursor_pos()
+            rect = find_window_rect("iq option")
+            if rect:
+                # Converte para coordenadas relativas à janela
+                rx = x - rect.left
+                ry = y - rect.top
+                self._roi_asset_x2.setText(str(int(rx)))
+                self._roi_asset_y2.setText(str(int(ry)))
+                self._append_ui_log(f"[ui] Ponto 2 ROI Ativo: {int(rx)},{int(ry)}")
+            else:
+                self._roi_asset_x2.setText(str(int(x)))
+                self._roi_asset_y2.setText(str(int(y)))
+                self._append_ui_log(f"[ui] Ponto 2 ROI Ativo (Absoluto): {int(x)},{int(y)}")
+        except Exception as e:
+            logger.error("Erro ao capturar ponto 2: %s", e)
+
+    def _calc_asset_roi(self) -> None:
+        try:
+            x1 = int(self._roi_asset_x1.text().strip())
+            y1 = int(self._roi_asset_y1.text().strip())
+            x2 = int(self._roi_asset_x2.text().strip())
+            y2 = int(self._roi_asset_y2.text().strip())
+            
+            w = abs(x2 - x1)
+            h = abs(y2 - y1)
+            rx = min(x1, x2)
+            ry = min(y1, y2)
+            
+            roi_str = f"{rx},{ry},{w},{h}"
+            self._asset_name_roi_edit.setText(roi_str)
+            self._append_ui_log(f"[ui] ROI Ativo calculado: {roi_str}")
+        except Exception:
+            self._append_ui_log("[ui] Erro ao calcular ROI: Verifique se X1,Y1,X2,Y2 são números válidos")
+
+    def _capture_sidebar_roi_p1(self) -> None:
+        from .win_input import get_cursor_pos, find_window_rect
+        try:
+            x, y = get_cursor_pos()
+            rect = find_window_rect("iq option")
+            if rect:
+                rx = x - rect.left
+                ry = y - rect.top
+                self._roi_sidebar_x1.setText(str(int(rx)))
+                self._roi_sidebar_y1.setText(str(int(ry)))
+                self._append_ui_log(f"[ui] Ponto 1 Sidebar ROI: {int(rx)},{int(ry)}")
+            else:
+                self._roi_sidebar_x1.setText(str(int(x)))
+                self._roi_sidebar_y1.setText(str(int(y)))
+                self._append_ui_log(f"[ui] Ponto 1 Sidebar ROI (Absoluto): {int(x)},{int(y)}")
+        except Exception as e:
+            logger.error("Erro ao capturar ponto 1 sidebar: %s", e)
+
+    def _capture_sidebar_roi_p2(self) -> None:
+        from .win_input import get_cursor_pos, find_window_rect
+        try:
+            x, y = get_cursor_pos()
+            rect = find_window_rect("iq option")
+            if rect:
+                rx = x - rect.left
+                ry = y - rect.top
+                self._roi_sidebar_x2.setText(str(int(rx)))
+                self._roi_sidebar_y2.setText(str(int(ry)))
+                self._append_ui_log(f"[ui] Ponto 2 Sidebar ROI: {int(rx)},{int(ry)}")
+            else:
+                self._roi_sidebar_x2.setText(str(int(x)))
+                self._roi_sidebar_y2.setText(str(int(y)))
+                self._append_ui_log(f"[ui] Ponto 2 Sidebar ROI (Absoluto): {int(x)},{int(y)}")
+        except Exception as e:
+            logger.error("Erro ao capturar ponto 2 sidebar: %s", e)
+
+    def _calc_sidebar_roi(self) -> None:
+        try:
+            x1 = int(self._roi_sidebar_x1.text().strip())
+            y1 = int(self._roi_sidebar_y1.text().strip())
+            x2 = int(self._roi_sidebar_x2.text().strip())
+            y2 = int(self._roi_sidebar_y2.text().strip())
+            
+            w = abs(x2 - x1)
+            h = abs(y2 - y1)
+            rx = min(x1, x2)
+            ry = min(y1, y2)
+            
+            roi_str = f"{rx},{ry},{w},{h}"
+            self._asset_sidebar_roi_edit.setText(roi_str)
+            self._append_ui_log(f"[ui] Sidebar ROI calculado: {roi_str}")
+        except Exception:
+            self._append_ui_log("[ui] Erro ao calcular Sidebar ROI")
+
+    def _save_sidebar_config(self) -> None:
+        try:
+            roi_str = self._asset_sidebar_roi_edit.text().strip()
+            if not roi_str:
+                return
+            
+            roi = [int(x.strip()) for x in roi_str.split(",")]
+            if len(roi) == 4:
+                self._editor.save_gui_kv({"asset_sidebar_roi": roi})
+                self._append_ui_log(f"[ui] Sidebar ROI salvo: {roi_str}")
+            else:
+                self._append_ui_log("[ui] Formato de ROI inválido (x,y,w,h)")
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao salvar Sidebar ROI: {e}")
+
+    def _refresh_sidebar_roi(self) -> None:
+        try:
+            from .config import load_config
+            cfg = load_config(self._config_path)
+            roi = cfg.gui.asset_sidebar_roi
+            if roi and len(roi) == 4:
+                self._asset_sidebar_roi_edit.setText(",".join(map(str, roi)))
+        except Exception as e:
+            logger.error("Erro ao atualizar sidebar ROI na UI: %s", e)
+
+    def _test_sidebar_ocr(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import IqOptionGuiBot
+            from .win_input import left_click, move_mouse
+            import time
+            import os
+            
+            cfg = load_config(self._config_path)
+            bot = IqOptionGuiBot(cfg)
+            
+            self._append_ui_log("[ui] Iniciando teste completo de navegação...")
+            
+            # 1. Clica no botão de busca (lupa)
+            search_pt = cfg.gui.asset_search_click
+            if search_pt:
+                self._append_ui_log(f"[ui] Abrindo lista de ativos (clique em {search_pt.x}, {search_pt.y})...")
+                left_click(search_pt.x, search_pt.y)
+                time.sleep(1.5) # Aguarda menu abrir
+            else:
+                self._append_ui_log("[ui] Erro: asset_search_click não configurado")
+                return
+
+            # 2. Tenta encontrar 'Watchlist' via OCR
+            self._append_ui_log("[ui] Procurando 'Watchlist' ou 'Digital' via OCR...")
+            pt = bot._find_watchlist_menu_point(cfg.gui)
+            
+            if pt:
+                self._append_ui_log(f"[ui] Menu encontrado em {pt.x}, {pt.y}. Clicando...")
+                left_click(pt.x, pt.y)
+                time.sleep(1.0) # Aguarda clique processar
+                
+                # 3. Tira print do ROI para validação
+                roi = cfg.gui.asset_sidebar_roi
+                if roi and len(roi) == 4:
+                    filename = f"test_sidebar_{int(time.time())}.png"
+                    img_path = bot._save_roi_debug_image(cfg.gui, roi, filename)
+                    if img_path:
+                        self._append_ui_log(f"[ui] SUCESSO: Imagem de validação salva em: {filename}")
+                        # Abre a imagem automaticamente para o usuário validar
+                        try:
+                            os.startfile(img_path)
+                        except Exception:
+                            pass
+                    else:
+                        self._append_ui_log("[ui] SUCESSO: Mas falhou ao salvar imagem de debug")
+                
+                self._append_ui_log(f"[ui] OCR SUCESSO: Menu localizado e clicado.")
+            else:
+                self._append_ui_log("[ui] OCR FALHA: Não encontrou o menu na área do ROI após abrir a busca.")
+                
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste de OCR: {e}")
+            logger.exception("Erro no _test_sidebar_ocr")
+
+    def _save_mt5_config(self) -> None:
+        try:
+            mt5_path = self._mt5_bridge_path.text().strip()
+            tess_path = self._tesseract_path.text().strip()
+            ignore_pings = self._mt5_ignore_pings.isChecked()
+            avoid_otc = self._asset_avoid_otc.isChecked()
+            roi_str = self._asset_name_roi_edit.text().strip()
+            input_pt_str = self._asset_input_click_edit.text().strip()
+            
+            kv = {
+                "mt5_bridge_path": mt5_path,
+                "tesseract_cmd": tess_path,
+                "ignore_pings": ignore_pings,
+                "asset_avoid_otc": avoid_otc
+            }
+            
+            if roi_str:
+                try:
+                    roi = [int(x.strip()) for x in roi_str.split(",")]
+                    if len(roi) == 4:
+                        kv["asset_name_roi"] = roi
+                except Exception:
+                    pass
+
+            if input_pt_str:
+                try:
+                    pt = [int(x.strip()) for x in input_pt_str.split(",")]
+                    if len(pt) == 2:
+                        kv["asset_input_click"] = pt
+                except Exception:
+                    pass
+
+            self._editor.save_gui_kv(kv)
+            self._append_ui_log("[ui] configurações de MetaTrader e Tesseract salvas")
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao salvar configurações: {e}")
 
     def _build_tab_logs(self) -> None:
         w = QtWidgets.QWidget()
@@ -2007,6 +2656,25 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             if isinstance(v, list) and len(v) == 2:
                 ed.setText(f"{int(v[0])},{int(v[1])}")
         self._update_grid_preview()
+
+        # Atualiza campos da aba MetaTrader/OCR
+        try:
+            from .config import load_config
+            cfg = load_config(self._config_path)
+            gui_cfg = cfg.gui
+            self._mt5_bridge_path.setText(str(gui_cfg.mt5_bridge_path or ""))
+            self._tesseract_path.setText(str(gui_cfg.tesseract_cmd or ""))
+            self._mt5_ignore_pings.setChecked(bool(gui_cfg.ignore_pings))
+            self._asset_avoid_otc.setChecked(bool(gui_cfg.asset_avoid_otc))
+            roi = gui_cfg.asset_name_roi
+            if isinstance(roi, list) and len(roi) == 4:
+                self._asset_name_roi_edit.setText(",".join(map(str, roi)))
+            
+            input_pt = gui_cfg.asset_input_click
+            if isinstance(input_pt, list) and len(input_pt) == 2:
+                self._asset_input_click_edit.setText(",".join(map(str, input_pt)))
+        except Exception as e:
+            logger.error("Erro ao carregar configurações MT5/OCR na UI: %s", e)
 
     def _refresh_api_price(self) -> None:
         price = self._editor.load_api_price()

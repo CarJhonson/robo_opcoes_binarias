@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import datetime
+import json
 import logging
 import os
+import threading
+import time
+import uuid
 from pathlib import Path
 
 from .broker import CsvCandleSource, PaperBroker
@@ -233,10 +238,12 @@ def main(argv: list[str] | None = None) -> int:
         server = Mt5SignalServer(port=int(args.port))
         
         # 2. Configura monitoramento por arquivo (Busca Automática ou Manual)
-        def find_mt4_dirs():
+        def find_mt_dirs():
             manual = getattr(args, "bridge_path", None)
             if manual:
                 p = Path(manual)
+                if (p / "MQL5" / "Files").exists():
+                    return [p / "MQL5" / "Files"]
                 if (p / "MQL4" / "Files").exists():
                     return [p / "MQL4" / "Files"]
                 return [p]
@@ -245,13 +252,15 @@ def main(argv: list[str] | None = None) -> int:
             if not base.exists():
                 return []
             
-            # Encontra todas as pastas MQL4/Files e ordena pela data de modificação
-            folders = sorted(base.glob("*/MQL4/Files"), key=lambda x: x.stat().st_mtime, reverse=True)
-            return folders
+            # Encontra todas as pastas MQL4/Files e MQL5/Files e ordena pela data de modificação
+            folders_mql4 = list(base.glob("*/MQL4/Files"))
+            folders_mql5 = list(base.glob("*/MQL5/Files"))
+            all_folders = sorted(folders_mql4 + folders_mql5, key=lambda x: x.stat().st_mtime, reverse=True)
+            return all_folders
 
-        all_dirs = find_mt4_dirs()
+        all_dirs = find_mt_dirs()
         if not all_dirs:
-            logger.warning("Nenhuma pasta MQL4/Files encontrada no MetaQuotes/Terminal. Usando pasta local mt4_bridge.")
+            logger.warning("Nenhuma pasta MQL4/Files ou MQL5/Files encontrada no MetaQuotes/Terminal. Usando pasta local mt4_bridge.")
             bridge_dir = Path.cwd() / "mt4_bridge"
             bridge_dir.mkdir(exist_ok=True)
             all_dirs = [bridge_dir]
@@ -266,33 +275,277 @@ def main(argv: list[str] | None = None) -> int:
         asset_step_delay = getattr(args, "asset_step_delay", None)
         asset_stage_delay = getattr(args, "asset_stage_delay", None)
 
+        # Lock para garantir que apenas um trade seja processado por vez
+        trade_lock = threading.Lock()
+
+        # Timer para verificação de licença a cada 5 minutos
+        last_license_check = 0.0
+
+        def _clear_pending_signals():
+            """Remove todos os arquivos de sinal pendentes para evitar trades atrasados."""
+            for d in all_dirs:
+                if not d.exists(): continue
+                for sig_file in d.iterdir():
+                    if sig_file.is_dir(): continue
+                    fname = sig_file.name.lower()
+                    if ".signal" in fname or "signal" in fname:
+                        try:
+                            sig_file.unlink()
+                            logger.info("Sinal descartado (Trade em andamento ou finalizado): %s", sig_file.name)
+                        except Exception:
+                            pass
+
         def process_signal(data: dict):
-            symbol = str(data.get("symbol", "")).strip()
-            direction = str(data.get("direction", "")).strip().lower()
-            action = str(data.get("action", "execute")).strip().lower()
+            nonlocal last_license_check
             
-            # Normalização de direção (call/put/buy/sell/up/down)
-            if direction in ("buy", "up"): direction = "call"
-            if direction in ("sell", "down"): direction = "put"
-            
-            if action == "ping":
-                logger.info("MT5 sinal: PING recebido (via %s) - %s", data.get("source", "rede"), symbol)
+            # Verificação de licença a cada 5 minutos (300 segundos)
+            now_ts = time.time()
+            if now_ts - last_license_check >= 300.0:
+                logger.info("MT5: Revalidando licença periódica (5 min)...")
+                if not bot._check_license():
+                    logger.error("MT5: Licença expirou ou é inválida durante a execução. Desligando robô.")
+                    # Atualiza o estado da estratégia para desligado
+                    from .ui import ConfigTomlEditor
+                    editor = ConfigTomlEditor("config.toml")
+                    editor.save_strategy_state_kv({"enabled": False})
+                    # O robô vai parar de processar novos sinais até ser religado
+                    return
+                last_license_check = now_ts
+
+            # Se já houver um trade em andamento, ignora este sinal e limpa os arquivos
+            if not trade_lock.acquire(blocking=False):
+                logger.warning("MT5 sinal IGNORADO: O robô já está processando um trade.")
+                _clear_pending_signals()
                 return
 
-            if not symbol or direction not in ("call", "put"):
-                logger.warning("MT5 sinal: Dados inválidos ou direção não suportada: %s", data)
-                return
-            
-            logger.info("MT5 sinal: %s %s %s", symbol, direction, action)
             try:
+                symbol = str(data.get("symbol", "")).strip()
+                direction = str(data.get("direction", "")).strip().lower()
+                action = str(data.get("action", "execute")).strip().lower()
+                
+                # Normalização de direção (call/put/buy/sell/up/down)
+                if direction in ("buy", "up"): direction = "call"
+                if direction in ("sell", "down"): direction = "put"
+                
+                if action == "ping":
+                    # Verifica se o robô deve ignorar pings
+                    if getattr(config.gui, "ignore_pings", False):
+                        return
+                    logger.info("MT5 sinal: PING recebido (via %s) - %s", data.get("source", "rede"), symbol)
+                    return
+
+                if not symbol or direction not in ("call", "put"):
+                    logger.warning("MT5 sinal: Dados inválidos ou direção não suportada: %s", data)
+                    return
+                
+                # --- NOVO: Verificação de Mercado Aberto (Tabela) ---
+                if not bot.is_market_open(symbol):
+                    logger.warning("MT5 sinal IGNORADO: Mercado para %s está FECHADO conforme a tabela de horários.", symbol)
+                    return
+
+                logger.info("MT5 sinal: %s %s %s", symbol, direction, action)
+                
+                # Gera um ID único para este ciclo de trade (Inicial + Gales)
+                trade_id = f"trd_{uuid.uuid4().hex[:8]}"
+                
+                # --- REPORTA ABERTURA AO PAINEL ---
+                bot._panel_emit("trade_opened", {
+                    "trade_id": trade_id,
+                    "iq_symbol": symbol,
+                    "direction": direction,
+                    "status": "aberto",
+                    "is_gale": False
+                })
+
+                # Limpa sinais que possam ter acumulado antes de começar
+                _clear_pending_signals()
+
+                # Abre o ativo confiando no clique (Watchlist OCR já garante o foco)
                 bot._open_asset(symbol, step_delay_seconds=asset_step_delay, stage_delay_seconds=asset_stage_delay)
+                
+                # Apenas log informativo, sem travar o trade
+                time.sleep(1.0)
+                active_asset = bot._get_active_asset_name()
+                if active_asset:
+                    logger.info("Ativo detectado na tela (Informativo): %s", active_asset)
+
                 if action != "arm":
+                    def _wait_for_finish_time_logic(ft, default_wait_sec):
+                        if ft:
+                            logger.info("MT5: Trade executado. Expiração prevista para: %s. Aguardando horário...", ft)
+                            try:
+                                h, m = map(int, ft.split(':'))
+                                while True:
+                                    now = datetime.datetime.now()
+                                    if now.hour > h or (now.hour == h and now.minute > m) or (now.hour == h and now.minute == m and now.second > 10):
+                                        break
+                                    time.sleep(5)
+                            except Exception:
+                                time.sleep(default_wait_sec + 15)
+                        else:
+                            logger.info("MT5: Não foi possível ler o horário de término. Aguardando %ds padrão...", int(default_wait_sec))
+                            time.sleep(default_wait_sec + 15)
+
+                    # 1. Tenta ler o horário de término no menu de expiração
+                    finish_time = bot._find_expiry_finish_time(config.gui)
+                    
+                    # Executa o Trade
                     bot._execute_trade(direction)
+                    
+                    # Aguarda o término do trade inicial
+                    _wait_for_finish_time_logic(finish_time, float(config.order_duration_seconds or 300))
+
+                    # 2. Leitura Visual do Resultado (WIN/LOSS)
+                    logger.info("MT5: Analisando tela para detectar resultado visual...")
+                    
+                    result = None
+                    # Se não leu o horário de término, tenta por até 5 minutos (60 tentativas * 5s)
+                    # Se leu, tenta por até 45 segundos (9 tentativas * 5s) para dar tempo do balão aparecer
+                    max_attempts = 60 if not finish_time else 9
+                    
+                    for attempt in range(max_attempts): 
+                        result = bot._detect_visual_result(config.gui)
+                        if result: break
+                        if (attempt + 1) % 5 == 0 or finish_time: # Loga a cada 25s se estiver no modo longo, ou sempre se for curto
+                            logger.info("MT5: Tentativa %d/%d: Resultado ainda não detectado. Aguardando...", attempt + 1, max_attempts)
+                        time.sleep(5)
+                    
+                    if result:
+                        logger.info("MT5: Resultado visual detectado: %s", result.upper())
+                    else:
+                        logger.warning("MT5: Não foi possível detectar o resultado visualmente. Tentando Histórico...")
+                        result = bot._detect_result_from_history(config.gui, symbol)
+                    
+                    if result:
+                        bot._update_strategy_after_result(result)
+                        
+                        # --- REPORTA AO PAINEL (TRADE INICIAL) ---
+                        # Recarrega config para pegar o lucro atualizado após _update_strategy_after_result
+                        from .config import load_config
+                        updated_cfg = load_config()
+                        st = updated_cfg.strategy_state
+                        
+                        bot._panel_emit("trade_result", {
+                            "trade_id": trade_id,
+                            "iq_symbol": symbol,
+                            "direction": direction,
+                            "result": result,
+                            "is_gale": False,
+                            "status": "fechado / " + result.lower(),
+                            "lucro": 0.0,
+                            "session_profit": st.session_profit,
+                            "stop_win": st.stop_win_target,
+                            "stop_loss": st.stop_loss_target
+                        })
+                        
+                        # Lógica de Re-entrada (Gale 1) se for LOSS
+                        if result == "loss":
+                            logger.info("MT5: LOSS detectado visualmente. Executando Re-entrada (Gale 1)...")
+                            
+                            # Tenta ler o horário de término para o Gale 1
+                            finish_time_gale = bot._find_expiry_finish_time(config.gui)
+                            
+                            # --- REPORTA ABERTURA DO GALE AO PAINEL ---
+                            bot._panel_emit("trade_opened", {
+                                "trade_id": trade_id,
+                                "iq_symbol": symbol,
+                                "direction": direction,
+                                "status": "gale 1",
+                                "is_gale": True,
+                                "gale_step": 1
+                            })
+
+                            # Executa o Gale 1
+                            bot._execute_trade(direction)
+                            
+                            # Aguarda o término do Gale 1
+                            _wait_for_finish_time_logic(finish_time_gale, float(config.order_duration_seconds or 300))
+                            
+                            # Após o Gale, tentamos ler o resultado final
+                            final_res = None
+                            # Mesma lógica: se não leu horário do gale, tenta por 5 min
+                            max_attempts_gale = 60 if not finish_time_gale else 9
+                            for attempt in range(max_attempts_gale):
+                                final_res = bot._detect_visual_result(config.gui)
+                                if final_res: break
+                                if (attempt + 1) % 5 == 0 or finish_time_gale:
+                                    logger.info("MT5 (Gale): Tentativa %d/%d: Resultado ainda não detectado...", attempt + 1, max_attempts_gale)
+                                time.sleep(5)
+                                
+                            if final_res:
+                                bot._update_strategy_after_result(final_res)
+                                
+                                # --- REPORTA AO PAINEL (GALE 1) ---
+                                from .config import load_config
+                                updated_cfg = load_config()
+                                st = updated_cfg.strategy_state
+                                
+                                bot._panel_emit("trade_result", {
+                                    "trade_id": trade_id,
+                                    "iq_symbol": symbol,
+                                    "direction": direction,
+                                    "result": final_res,
+                                    "is_gale": True,
+                                    "gale_step": 1,
+                                    "status": "fechado / " + final_res.lower(),
+                                    "lucro": 0.0,
+                                    "session_profit": st.session_profit,
+                                    "stop_win": st.stop_win_target,
+                                    "stop_loss": st.stop_loss_target
+                                })
+                            else:
+                                logger.warning("MT5 (Gale): Não detectado visualmente. Tentando Histórico...")
+                                final_res = bot._detect_result_from_history(config.gui, symbol)
+                                if final_res:
+                                    bot._update_strategy_after_result(final_res)
+                                    # Reporta ao painel após histórico
+                                    from .config import load_config
+                                    updated_cfg = load_config()
+                                    st = updated_cfg.strategy_state
+                                    bot._panel_emit("trade_result", {
+                                        "trade_id": trade_id,
+                                        "iq_symbol": symbol,
+                                        "direction": direction,
+                                        "result": final_res,
+                                        "is_gale": True,
+                                        "gale_step": 1,
+                                        "status": "fechado / " + final_res.lower(),
+                                        "lucro": 0.0,
+                                        "session_profit": st.session_profit,
+                                        "stop_win": st.stop_win_target,
+                                        "stop_loss": st.stop_loss_target
+                                    })
+                    else:
+                        logger.warning("MT5: Não foi possível detectar o resultado visualmente na tela.")
+                
+                # FIM DO CICLO: Limpa qualquer sinal que tenha chegado durante a operação
+                _clear_pending_signals()
+                
             except Exception as e:
                 logger.error("Erro ao processar sinal: %s", e)
+                # Em caso de erro, também limpa para não entrar em loop de erro com o mesmo sinal
+                _clear_pending_signals()
+            finally:
+                # O release só acontece aqui, garantindo que o robô ignore sinais 
+                # durante todo o processo (incluindo leitura do histórico)
+                trade_lock.release()
 
         server.start(process_signal)
         
+        # Limpeza inicial: apaga arquivos de sinal residuais para evitar trades fantasmas
+        logger.info("Limpando arquivos de sinal antigos antes de iniciar...")
+        for d in all_dirs:
+            if not d.exists(): continue
+            for sig_file in d.iterdir():
+                if sig_file.is_dir(): continue
+                fname = sig_file.name.lower()
+                if ".signal" in fname or "signal" in fname:
+                    try:
+                        sig_file.unlink()
+                        logger.info("Arquivo antigo removido: %s", sig_file.name)
+                    except Exception:
+                        pass
+
         try:
             logger.info("Aguardando sinais do MT4... (Rede ou Arquivo)")
             while True:
@@ -496,12 +749,35 @@ def main(argv: list[str] | None = None) -> int:
 
             for lap in range(1, loops + 1):
                 for idx, sym in enumerate(symbols, start=1):
-                    logger.info("Troca de ativo (teste): %s (%d/%d) loop=%d/%d", sym, idx, len(symbols), lap, loops)
+                    logger.info("Teste de Ciclo Completo: %s (%d/%d) loop=%d/%d", sym, idx, len(symbols), lap, loops)
+                    
+                    # 1. Verifica se o mercado está aberto (Tabela)
+                    if not bot.is_market_open(sym):
+                        logger.warning("Ativo %s IGNORADO: Mercado fechado conforme tabela.", sym)
+                        continue
+
                     if not bool(args.dry_run):
                         step_delay = float(getattr(args, "step_delay", 0.0) or 0.0)
                         stage_delay = float(getattr(args, "stage_delay", 0.0) or 0.0)
                         debug = bool(getattr(args, "debug", False))
+                        
+                        # 2. Abre o ativo
                         bot._open_asset(sym, step_delay_seconds=step_delay, stage_delay_seconds=stage_delay, debug=debug)
+                        
+                        # NOVO: Apenas informativo no modo de teste
+                        logger.info("Verificando ativo aberto (Informativo)...")
+                        time.sleep(1.0)
+                        active_asset = bot._get_active_asset_name()
+                        if active_asset:
+                            logger.info("Ativo na tela: %s", active_asset)
+                        
+                        # 3. Executa ciclo de trade completo (sem travas de OCR)
+                        logger.info("Executando ciclo de trade completo (TESTE)...")
+                        try:
+                            bot._execute_trade(direction="call")
+                        except Exception as e:
+                            logger.error("Erro ao executar trade no ciclo de teste: %s", e)
+                    
                     time.sleep(interval)
         except KeyboardInterrupt:
             return 0
@@ -652,6 +928,19 @@ def main(argv: list[str] | None = None) -> int:
                 if touched:
                     logger.info("TOQUE DETECTADO: direction=%s line_y=%s price_y=%s", direction_norm, line_y, price_y)
                     bot._execute_trade(direction_norm)
+                    
+                    # 2. Após o trade, aguarda o resultado (Win/Loss) para atualizar a estratégia
+                    # Nota: O tempo de expiração real pode variar, aqui usamos um valor base do config
+                    expiry_wait = int(config.order_duration_seconds or 60) + 5
+                    logger.info("Aguardando %ds para processar resultado da estratégia...", expiry_wait)
+                    time.sleep(expiry_wait)
+                    
+                    # Busca resultado (Simulado ou Real se implementado)
+                    # Para este MVP, vamos assumir que o usuário/bot detectará o resultado via OCR ou API
+                    # Por enquanto, como o bot já tem lógica de Win/Loss via API em outros pontos,
+                    # vamos disparar a atualização (o bot precisaria de uma forma real de ler o win/loss aqui)
+                    # bot._update_strategy_after_result("win") # Exemplo
+                    
                     return 0
 
                 time.sleep(dt)
@@ -1548,7 +1837,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "finnhub-ws-test":
         import json
-        import threading
         import time
 
         bot = IqOptionGuiBot(config=config, dry_run=True)

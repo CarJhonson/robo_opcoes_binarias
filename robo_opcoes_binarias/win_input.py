@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import time
 from ctypes import wintypes
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -172,19 +173,30 @@ def move_mouse(x: int, y: int) -> None:
 
 def left_click(x: int, y: int) -> None:
     move_mouse(x, y)
+    time.sleep(0.08) # Pequena pausa após mover
+    
+    # Jitter leve para garantir que a UI reconheça o mouse
+    move_mouse(x + 1, y + 1)
+    time.sleep(0.02)
+    move_mouse(x, y)
+    time.sleep(0.05)
+    
     down = INPUT(
         type=INPUT_MOUSE,
         union=INPUT_UNION(
             mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTDOWN, time=0, dwExtraInfo=0)
         ),
     )
+    _send_input(down)
+    time.sleep(0.12) # Aumentado para garantir que a IQ Option registre a pressão
     up = INPUT(
         type=INPUT_MOUSE,
         union=INPUT_UNION(
             mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTUP, time=0, dwExtraInfo=0)
         ),
     )
-    _send_input(down, up)
+    _send_input(up)
+    time.sleep(0.05)
 
 
 def mouse_wheel(delta: int) -> None:
@@ -211,6 +223,12 @@ def key_up(vk: int) -> None:
         union=INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)),
     )
     _send_input(inp)
+
+
+def send_backspace() -> None:
+    # VK_BACK = 0x08
+    key_down(0x08)
+    key_up(0x08)
 
 
 def send_ctrl_a() -> None:
@@ -290,6 +308,10 @@ def find_window_rect(title_substring: str) -> tuple[int, int, int, int] | None:
         user32.IsWindowVisible.restype = wintypes.BOOL
         user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
         user32.GetWindowRect.restype = wintypes.BOOL
+        user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+        user32.GetClientRect.restype = wintypes.BOOL
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        user32.ClientToScreen.restype = wintypes.BOOL
     except Exception:
         pass
 
@@ -354,6 +376,51 @@ def find_window_rect(title_substring: str) -> tuple[int, int, int, int] | None:
     return rect
 
 
+def find_window_client_rect(title_substring: str) -> tuple[int, int, int, int] | None:
+    """Retorna o retângulo da área útil da janela (sem barras de título/bordas)."""
+    needle = (title_substring or "").strip().lower()
+    if not needle:
+        return None
+
+    hwnds = find_window_hwnds(needle)
+    if not hwnds:
+        return None
+
+    # Pega o HWND com maior área
+    best_hwnd = None
+    max_area = 0
+    for hwnd in hwnds:
+        try:
+            r = RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            area = (r.right - r.left) * (r.bottom - r.top)
+            if area > max_area:
+                max_area = area
+                best_hwnd = hwnd
+        except Exception:
+            continue
+
+    if not best_hwnd:
+        return None
+
+    try:
+        r = RECT()
+        user32.GetClientRect(best_hwnd, ctypes.byref(r))
+        
+        # Converte o ponto (0,0) do cliente para coordenadas de tela
+        pt = wintypes.POINT(0, 0)
+        user32.ClientToScreen(best_hwnd, ctypes.byref(pt))
+        
+        left = int(pt.x)
+        top = int(pt.y)
+        width = int(r.right) - int(r.left)
+        height = int(r.bottom) - int(r.top)
+        
+        return (left, top, left + width, top + height)
+    except Exception:
+        return None
+
+
 def find_window_hwnds(title_substring: str) -> list[int]:
     needle = (title_substring or "").strip().lower()
     if not needle:
@@ -380,3 +447,23 @@ def find_window_hwnds(title_substring: str) -> list[int]:
     cb = WNDENUMPROC(_enum_proc)
     user32.EnumWindows(cb, 0)
     return hwnds
+
+
+def activate_window(title_substring: str) -> bool:
+    hwnds = find_window_hwnds(title_substring)
+    if not hwnds:
+        return False
+    
+    # Pega o HWND que parece ser o principal (geralmente o maior)
+    # Por simplicidade, tentamos o primeiro que conseguirmos ativar
+    for hwnd in hwnds:
+        try:
+            # SW_SHOW = 5 (Mostra a janela no tamanho e posição atuais)
+            # Ao contrário do SW_RESTORE (9), não muda o tamanho se estiver maximizada
+            user32.ShowWindow(hwnd, 5)
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.05)
+            return True
+        except Exception:
+            pass
+    return False
