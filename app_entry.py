@@ -21,8 +21,20 @@ def _base_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def _bundle_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        p = getattr(sys, "_MEIPASS", None)
+        if p:
+            try:
+                return Path(p).resolve()
+            except Exception:
+                return Path(p)
+    return _base_dir()
+
+
 def main() -> int:
     base = _base_dir()
+    bundle = _bundle_dir()
     os.chdir(str(base))
 
     if len(sys.argv) >= 2 and sys.argv[1] == "__cli__":
@@ -32,7 +44,14 @@ def main() -> int:
 
     cfg = base / "config.toml"
     if not cfg.exists():
-        raise RuntimeError(f"config.toml não encontrado em: {cfg}")
+        bundled_cfg = bundle / "config.toml"
+        if bundled_cfg.exists():
+            try:
+                cfg.write_text(bundled_cfg.read_text(encoding="utf-8"), encoding="utf-8")
+            except Exception:
+                cfg = bundled_cfg
+        else:
+            raise RuntimeError(f"config.toml não encontrado em: {cfg}")
 
     from robo_opcoes_binarias.ui import run_ui
 
@@ -54,4 +73,3 @@ if __name__ == "__main__":
             pass
         _show_error(f"Falha ao iniciar.\n\nDetalhes em:\n{log_path}\n\n{tb.splitlines()[-1] if tb else ''}")
         raise
-

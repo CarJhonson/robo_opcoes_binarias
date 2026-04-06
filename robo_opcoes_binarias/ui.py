@@ -320,6 +320,96 @@ class ConfigTomlEditor:
             out += "\n"
         self._write_text(out)
 
+    def save_pusher_kv(self, kv: dict[str, Any]) -> None:
+        doc = self._read_text()
+        src = doc.splitlines()
+        hdr = "[api.pusher]"
+        start = None
+        for i, ln in enumerate(src):
+            if ln.strip() == hdr:
+                start = i
+                break
+        if start is None:
+            out_lines = src + ["", hdr]
+            for k, v in kv.items():
+                out_lines.append(_toml_kv(k, v))
+            out = "\n".join(out_lines)
+            if not out.endswith("\n"):
+                out += "\n"
+            self._write_text(out)
+            return
+
+        end = len(src)
+        for j in range(start + 1, len(src)):
+            if src[j].startswith("[") and src[j].endswith("]"):
+                end = j
+                break
+
+        section = src[start + 1 : end]
+        keep: list[str] = []
+        for ln in section:
+            s = ln.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                keep.append(ln)
+                continue
+            key = s.split("=", 1)[0].strip()
+            if key in kv:
+                continue
+            keep.append(ln)
+        for k, v in kv.items():
+            keep.append(_toml_kv(k, v))
+
+        out_lines = src[: start + 1] + keep + src[end:]
+        out = "\n".join(out_lines)
+        if not out.endswith("\n"):
+            out += "\n"
+        self._write_text(out)
+
+    def save_api_panel_kv(self, kv: dict[str, Any]) -> None:
+        doc = self._read_text()
+        src = doc.splitlines()
+        hdr = "[api.panel]"
+        start = None
+        for i, ln in enumerate(src):
+            if ln.strip() == hdr:
+                start = i
+                break
+        if start is None:
+            out_lines = src + ["", hdr]
+            for k, v in kv.items():
+                out_lines.append(_toml_kv(k, v))
+            out = "\n".join(out_lines)
+            if not out.endswith("\n"):
+                out += "\n"
+            self._write_text(out)
+            return
+
+        end = len(src)
+        for j in range(start + 1, len(src)):
+            if src[j].startswith("[") and src[j].endswith("]"):
+                end = j
+                break
+
+        section = src[start + 1 : end]
+        keep: list[str] = []
+        for ln in section:
+            s = ln.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                keep.append(ln)
+                continue
+            key = s.split("=", 1)[0].strip()
+            if key in kv:
+                continue
+            keep.append(ln)
+        for k, v in kv.items():
+            keep.append(_toml_kv(k, v))
+
+        out_lines = src[: start + 1] + keep + src[end:]
+        out = "\n".join(out_lines)
+        if not out.endswith("\n"):
+            out += "\n"
+        self._write_text(out)
+
     def save_strategy_state_kv(self, kv: dict[str, Any]) -> None:
         doc = self._read_text()
         src = doc.splitlines()
@@ -387,8 +477,9 @@ def _toml_kv(k: str, v: Any) -> str:
 
 
 class _WinCtrlHook:
-    def __init__(self, on_ctrl: callable):
+    def __init__(self, on_ctrl: callable, on_f8: callable | None = None):
         self._on_ctrl = on_ctrl
+        self._on_f8 = on_f8
         self._hook = None
         self._cb = None
 
@@ -404,6 +495,7 @@ class _WinCtrlHook:
         VK_CONTROL = 0x11
         VK_LCONTROL = 0xA2
         VK_RCONTROL = 0xA3
+        VK_F8 = 0x77
 
         class KBDLLHOOKSTRUCT(ctypes.Structure):
             _fields_ = [
@@ -427,6 +519,8 @@ class _WinCtrlHook:
                     vk = int(kb.vkCode)
                     if vk in (VK_CONTROL, VK_LCONTROL, VK_RCONTROL):
                         self._on_ctrl()
+                    if (vk == VK_F8) and (self._on_f8 is not None):
+                        self._on_f8()
             except Exception:
                 pass
             try:
@@ -478,9 +572,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._capture_target_kind: str | None = None
         self._capture_target_key: str | None = None
         self._last_ctrl_capture_at = 0.0
+        self._last_balloon_test_at = 0.0
         self._roi_stage = 0
         self._grid_roi_stage = 0
+        self._timer_roi_stage = 0
         self._ctrl_hook: _WinCtrlHook | None = None
+        self._f8_hotkey_id = 1008
+        self._f8_hotkey_registered = False
 
         self.setWindowTitle("Robô Opções Binárias - Manager")
         self.resize(1100, 720)
@@ -502,6 +600,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._refresh_api_price()
         self._refresh_strategy_state()
         self._refresh_sidebar_roi()
+        self._refresh_mt5_config()
+        self._refresh_timer_roi()
+        self._refresh_expiry_menu_roi()
 
         self._cursor_timer = QtCore.QTimer(self)
         self._cursor_timer.timeout.connect(self._tick_cursor)
@@ -513,11 +614,25 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strategy_timer.start(5000)
 
         self._init_ctrl_hook()
+        self._register_hotkey_f8()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self._stop_robot()
         self._teardown_ctrl_hook()
+        self._unregister_hotkey_f8()
         super().closeEvent(event)
+
+    def nativeEvent(self, eventType: bytes, message: int) -> tuple[bool, int]:
+        try:
+            if os.name == "nt" and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if int(msg.message) == 0x0312:
+                    if int(msg.wParam) == int(self._f8_hotkey_id):
+                        self._on_balloon_hotkey_request()
+                        return (True, 0)
+        except Exception:
+            pass
+        return super().nativeEvent(eventType, message)
 
     def _build_tab_control(self) -> None:
         w = QtWidgets.QWidget()
@@ -585,8 +700,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         row3.addSpacing(16)
         self._chk_sound = QtWidgets.QCheckBox("Som ao tocar")
         self._chk_sound.setChecked(True)
+        self._chk_minimize_on_start = QtWidgets.QCheckBox("Minimizar manager ao iniciar")
+        self._chk_minimize_on_start.setChecked(True)
         self._btn_sound_test = QtWidgets.QPushButton("Testar som")
         row3.addWidget(self._chk_sound)
+        row3.addWidget(self._chk_minimize_on_start)
         row3.addWidget(self._btn_sound_test)
         row3.addSpacing(16)
         self._btn_reset_levels = QtWidgets.QPushButton("Reset níveis")
@@ -608,26 +726,15 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         row_env = QtWidgets.QHBoxLayout()
         row_env.addWidget(QtWidgets.QLabel("Credenciais:"))
         
-        self._env_provider = QtWidgets.QLineEdit()
-        self._env_provider.setPlaceholderText("Provedor Preço (ex: finnhub)")
-        self._env_provider.setMinimumWidth(180)
-        
         self._env_panel_key = QtWidgets.QLineEdit()
         self._env_panel_key.setPlaceholderText("API Key Painel")
         self._env_panel_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self._env_panel_key.setMinimumWidth(180)
+        self._env_panel_key.setMinimumWidth(300)
         
-        self._env_finnhub_key = QtWidgets.QLineEdit()
-        self._env_finnhub_key.setPlaceholderText("API Key Finnhub")
-        self._env_finnhub_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self._env_finnhub_key.setMinimumWidth(180)
-        
-        self._btn_env_save = QtWidgets.QPushButton("Salvar credenciais (.env)")
+        self._btn_env_save = QtWidgets.QPushButton("Salvar API Key Painel (.env)")
         self._btn_env_save.setStyleSheet("background-color: #388E3C; color: white; font-weight: bold;")
         
-        row_env.addWidget(self._env_provider, 1)
         row_env.addWidget(self._env_panel_key, 1)
-        row_env.addWidget(self._env_finnhub_key, 1)
         row_env.addWidget(self._btn_env_save)
         
         row_env.addSpacing(20)
@@ -637,6 +744,18 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         
         row_env.addStretch(1)
         lay.addLayout(row_env)
+
+        row_env2 = QtWidgets.QHBoxLayout()
+        row_env2.addWidget(QtWidgets.QLabel("Robot ID:"))
+        self._panel_robot_id = QtWidgets.QLineEdit()
+        self._panel_robot_id.setPlaceholderText("robot_id (licença)")
+        self._panel_robot_id.setMinimumWidth(240)
+        self._btn_panel_robot_id_save = QtWidgets.QPushButton("Salvar Robot ID")
+        self._btn_panel_robot_id_save.setStyleSheet("background-color: #1976D2; color: white; font-weight: bold;")
+        row_env2.addWidget(self._panel_robot_id, 1)
+        row_env2.addWidget(self._btn_panel_robot_id_save)
+        row_env2.addStretch(1)
+        lay.addLayout(row_env2)
 
         self._status = QtWidgets.QLabel("Status: parado")
         self._status.setStyleSheet("font-size: 14px; font-weight: bold; color: #555; margin-top: 5px;")
@@ -659,6 +778,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_restart_iq.clicked.connect(self._restart_iq_option)
         self._btn_export_config.clicked.connect(self._export_config_pack)
         self._btn_import_config.clicked.connect(self._import_config_pack)
+        self._btn_panel_robot_id_save.clicked.connect(self._save_panel_robot_id)
         self._btn_env_save.clicked.connect(self._save_env)
         self._btn_save_api_delays.clicked.connect(self._save_api_delays)
 
@@ -732,6 +852,10 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_restart_after = QtWidgets.QCheckBox("Reiniciar IQ Option após cada trade (Limpeza)")
         self._strat_restart_after.setToolTip("Encerra e abre o IQ Option automaticamente após o clique para limpar o cache da plataforma.")
         form.addRow("", self._strat_restart_after)
+
+        self._strat_gale1_enabled = QtWidgets.QCheckBox("Ativar Reentrada (Gale 1) no Copy Trader")
+        self._strat_gale1_enabled.setToolTip("Se desativado, após LOSS o robô não faz Re-entrada (Gale 1) automaticamente.")
+        form.addRow("", self._strat_gale1_enabled)
         
         self._strat_stop_win = QtWidgets.QDoubleSpinBox()
         self._strat_stop_win.setRange(0.0, 100000.0)
@@ -782,8 +906,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_strat_reset.clicked.connect(self._reset_strategy_cycle)
         self._strat_initial_stake.valueChanged.connect(self._save_strategy_initial_stake)
         self._strat_restart_after.toggled.connect(self._save_strategy_restart_after)
+        self._strat_gale1_enabled.toggled.connect(self._save_strategy_gale1_enabled)
         self._strat_stop_win.valueChanged.connect(self._save_strategy_targets)
         self._strat_stop_loss.valueChanged.connect(self._save_strategy_targets)
+
+    def _save_strategy_gale1_enabled(self) -> None:
+        try:
+            val = bool(self._strat_gale1_enabled.isChecked())
+            self._editor.save_strategy_state_kv({"gale1_enabled": val})
+            self._append_ui_log(f"[ui] gale 1 {'ativado' if val else 'desativado'}")
+        except Exception as e:
+            logger.error("Erro ao salvar gale1_enabled via UI: %s", e)
 
     def _save_strategy_targets(self) -> None:
         """Salva as metas de stop win/loss no config.toml."""
@@ -878,6 +1011,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             
             # Carrega checkbox de restart (está no gui_cfg)
             self._strat_restart_after.setChecked(bool(cfg.gui.restart_after_trade))
+
+            try:
+                self._strat_gale1_enabled.blockSignals(True)
+                self._strat_gale1_enabled.setChecked(bool(getattr(state, "gale1_enabled", True)))
+                self._strat_gale1_enabled.blockSignals(False)
+            except Exception:
+                pass
         except Exception as e:
             logger.error("Erro ao atualizar UI da estratégia: %s", e)
 
@@ -945,6 +1085,12 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
     def _build_tab_config(self) -> None:
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QtWidgets.QWidget()
+        scroll.setWidget(content)
+        lay.addWidget(scroll)
+        content_lay = QtWidgets.QVBoxLayout(content)
         form = QtWidgets.QFormLayout()
 
         self._lbl_cursor = QtWidgets.QLabel("Cursor: x=0 y=0")
@@ -1009,6 +1155,92 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         grid_roi_row.addWidget(self._grid_roi_edit)
         grid_roi_row.addWidget(self._btn_grid_roi_save)
         form.addRow("grid_roi (x,y,w,h)", grid_roi_row)
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Cronômetro ---"))
+        self._timer_roi_edit = QtWidgets.QLineEdit()
+        self._timer_roi_edit.setPlaceholderText("x,y,w,h (ex: 1200,50,100,40)")
+        form.addRow("ROI Cronômetro:", self._timer_roi_edit)
+
+        timer_capture_row = QtWidgets.QHBoxLayout()
+        self._roi_timer_x1 = QtWidgets.QLineEdit()
+        self._roi_timer_x1.setPlaceholderText("X1")
+        self._roi_timer_y1 = QtWidgets.QLineEdit()
+        self._roi_timer_y1.setPlaceholderText("Y1")
+        self._roi_timer_x2 = QtWidgets.QLineEdit()
+        self._roi_timer_x2.setPlaceholderText("X2")
+        self._roi_timer_y2 = QtWidgets.QLineEdit()
+        self._roi_timer_y2.setPlaceholderText("Y2")
+        
+        self._btn_capture_timer_p1 = QtWidgets.QPushButton("Ponto 1")
+        self._btn_capture_timer_p2 = QtWidgets.QPushButton("Ponto 2")
+        self._btn_calc_timer_roi = QtWidgets.QPushButton("Calcular ROI")
+        self._btn_save_timer_roi = QtWidgets.QPushButton("Salvar ROI")
+        self._btn_test_timer_roi = QtWidgets.QPushButton("Testar ROI")
+        
+        timer_capture_row.addWidget(QtWidgets.QLabel("X1:"))
+        timer_capture_row.addWidget(self._roi_timer_x1)
+        timer_capture_row.addWidget(QtWidgets.QLabel("Y1:"))
+        timer_capture_row.addWidget(self._roi_timer_y1)
+        timer_capture_row.addWidget(self._btn_capture_timer_p1)
+        timer_capture_row.addSpacing(10)
+        timer_capture_row.addWidget(QtWidgets.QLabel("X2:"))
+        timer_capture_row.addWidget(self._roi_timer_x2)
+        timer_capture_row.addWidget(QtWidgets.QLabel("Y2:"))
+        timer_capture_row.addWidget(self._roi_timer_y2)
+        timer_capture_row.addWidget(self._btn_capture_timer_p2)
+        timer_capture_row.addSpacing(10)
+        timer_capture_row.addWidget(self._btn_calc_timer_roi)
+        timer_capture_row.addWidget(self._btn_save_timer_roi)
+        timer_capture_row.addWidget(self._btn_test_timer_roi)
+        form.addRow("Captura ROI Timer:", timer_capture_row)
+
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Menu Expiração (Opções de tempo) ---"))
+        self._expiry_menu_roi_edit = QtWidgets.QLineEdit()
+        self._expiry_menu_roi_edit.setPlaceholderText("x,y,w,h (área da lista de tempos, ex: 1350,120,520,620)")
+        form.addRow("ROI Menu Expiração:", self._expiry_menu_roi_edit)
+
+        expiry_menu_capture_row = QtWidgets.QHBoxLayout()
+        self._roi_expiry_menu_x1 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_x1.setPlaceholderText("X1")
+        self._roi_expiry_menu_y1 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_y1.setPlaceholderText("Y1")
+        self._roi_expiry_menu_x2 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_x2.setPlaceholderText("X2")
+        self._roi_expiry_menu_y2 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_y2.setPlaceholderText("Y2")
+        self._btn_capture_expiry_menu_p1 = QtWidgets.QPushButton("Ponto 1")
+        self._btn_capture_expiry_menu_p2 = QtWidgets.QPushButton("Ponto 2")
+        self._btn_calc_expiry_menu_roi = QtWidgets.QPushButton("Calcular ROI")
+        self._btn_save_expiry_menu_roi = QtWidgets.QPushButton("Salvar ROI")
+        self._btn_test_expiry_menu_roi = QtWidgets.QPushButton("Testar OCR+Clique")
+
+        expiry_menu_capture_row.addWidget(QtWidgets.QLabel("X1:"))
+        expiry_menu_capture_row.addWidget(self._roi_expiry_menu_x1)
+        expiry_menu_capture_row.addWidget(QtWidgets.QLabel("Y1:"))
+        expiry_menu_capture_row.addWidget(self._roi_expiry_menu_y1)
+        expiry_menu_capture_row.addWidget(self._btn_capture_expiry_menu_p1)
+        expiry_menu_capture_row.addSpacing(10)
+        expiry_menu_capture_row.addWidget(QtWidgets.QLabel("X2:"))
+        expiry_menu_capture_row.addWidget(self._roi_expiry_menu_x2)
+        expiry_menu_capture_row.addWidget(QtWidgets.QLabel("Y2:"))
+        expiry_menu_capture_row.addWidget(self._roi_expiry_menu_y2)
+        expiry_menu_capture_row.addWidget(self._btn_capture_expiry_menu_p2)
+        expiry_menu_capture_row.addSpacing(10)
+        expiry_menu_capture_row.addWidget(self._btn_calc_expiry_menu_roi)
+        expiry_menu_capture_row.addWidget(self._btn_save_expiry_menu_roi)
+        expiry_menu_capture_row.addWidget(self._btn_test_expiry_menu_roi)
+        form.addRow("Captura ROI Expiração:", expiry_menu_capture_row)
+
+        form.addRow("", QtWidgets.QLabel("--- Teste Balão RESULTADO (L/P) ---"))
+        balloon_row = QtWidgets.QHBoxLayout()
+        self._btn_test_result_balloon_cv = QtWidgets.QPushButton("Testar Balão (Visão)")
+        self._btn_test_result_balloon_ocr = QtWidgets.QPushButton("Testar Balão (OCR)")
+        balloon_row.addWidget(self._btn_test_result_balloon_cv)
+        balloon_row.addWidget(self._btn_test_result_balloon_ocr)
+        balloon_row.addWidget(QtWidgets.QLabel("Atalho global: F8"))
+        balloon_row.addStretch(1)
+        form.addRow("Balão:", balloon_row)
 
         form.addRow("", QtWidgets.QLabel("--- Captura ROI Nome Ativo ---"))
         self._asset_name_roi_edit = QtWidgets.QLineEdit()
@@ -1091,7 +1323,35 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._grid_midy_edit = QtWidgets.QLineEdit()
         self._btn_grid_params_save = QtWidgets.QPushButton("Salvar parâmetros grid")
 
-        for ed in (self._roi_edit, self._grid_roi_edit, self._grid_midx_edit, self._grid_midy_edit):
+        for ed in (
+            self._roi_edit,
+            self._grid_roi_edit,
+            self._timer_roi_edit,
+            self._grid_midx_edit,
+            self._grid_midy_edit,
+            self._roi_x1,
+            self._roi_y1,
+            self._roi_x2,
+            self._roi_y2,
+            self._roi_timer_x1,
+            self._roi_timer_y1,
+            self._roi_timer_x2,
+            self._roi_timer_y2,
+            self._roi_asset_x1,
+            self._roi_asset_y1,
+            self._roi_asset_x2,
+            self._roi_asset_y2,
+            self._roi_sidebar_x1,
+            self._roi_sidebar_y1,
+            self._roi_sidebar_x2,
+            self._roi_sidebar_y2,
+            self._roi_expiry_menu_x1,
+            self._roi_expiry_menu_y1,
+            self._roi_expiry_menu_x2,
+            self._roi_expiry_menu_y2,
+        ):
+            ed.installEventFilter(self)
+        for ed in (self._expiry_menu_roi_edit,):
             ed.installEventFilter(self)
 
         row_params = QtWidgets.QHBoxLayout()
@@ -1126,8 +1386,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._grid_cells_preview.setMinimumHeight(110)
         form.addRow("ROIs das 4 telas", self._grid_cells_preview)
 
-        lay.addLayout(form)
-        lay.addStretch(1)
+        content_lay.addLayout(form)
+        content_lay.addStretch(1)
         self._tabs.addTab(w, "Config IQ")
 
         self._btn_roi_save.clicked.connect(self._save_roi)
@@ -1136,6 +1396,19 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_grid_params_save.clicked.connect(self._save_grid_params)
         self._btn_roi_calc.clicked.connect(self._calc_and_apply_roi)
         
+        self._btn_capture_timer_p1.clicked.connect(self._capture_timer_roi_p1)
+        self._btn_capture_timer_p2.clicked.connect(self._capture_timer_roi_p2)
+        self._btn_calc_timer_roi.clicked.connect(self._calc_timer_roi)
+        self._btn_save_timer_roi.clicked.connect(self._save_timer_roi)
+        self._btn_test_timer_roi.clicked.connect(self._test_timer_roi)
+        self._btn_capture_expiry_menu_p1.clicked.connect(self._capture_expiry_menu_roi_p1)
+        self._btn_capture_expiry_menu_p2.clicked.connect(self._capture_expiry_menu_roi_p2)
+        self._btn_calc_expiry_menu_roi.clicked.connect(self._calc_expiry_menu_roi)
+        self._btn_save_expiry_menu_roi.clicked.connect(self._save_expiry_menu_roi)
+        self._btn_test_expiry_menu_roi.clicked.connect(self._test_expiry_menu_roi)
+        self._btn_test_result_balloon_cv.clicked.connect(self._test_result_balloon_cv)
+        self._btn_test_result_balloon_ocr.clicked.connect(self._test_result_balloon_ocr)
+
         self._btn_capture_asset_p1.clicked.connect(self._capture_asset_roi_p1)
         self._btn_capture_asset_p2.clicked.connect(self._capture_asset_roi_p2)
         self._btn_calc_asset_roi.clicked.connect(self._calc_asset_roi)
@@ -1166,6 +1439,10 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._mt5_action.addItems(["Executar Direto", "Apenas Armar (Aguardar Toque)"])
         form.addRow("Ação ao receber sinal:", self._mt5_action)
 
+        self._signal_source = QtWidgets.QComboBox()
+        self._signal_source.addItems(["MetaTrader (Arquivos Locais)", "WebSockets (Painel/Nuvem)"])
+        form.addRow("Origem dos Sinais:", self._signal_source)
+
         self._mt5_bridge_path = QtWidgets.QLineEdit()
         self._mt5_bridge_path.setPlaceholderText("Cole aqui o caminho da 'Pasta de Dados' do MT4")
         form.addRow("Pasta do MetaTrader:", self._mt5_bridge_path)
@@ -1188,10 +1465,10 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         lay.addLayout(form)
 
         row_btns = QtWidgets.QHBoxLayout()
-        self._btn_mt5_start = QtWidgets.QPushButton("Ligar Monitoramento MT5")
-        self._btn_mt5_start_dry = QtWidgets.QPushButton("Ligar MT5 (Dry-run)")
+        self._btn_mt5_start = QtWidgets.QPushButton("Ligar Monitoramento Sinais")
+        self._btn_mt5_start_dry = QtWidgets.QPushButton("Ligar Sinais (Dry-run)")
         self._btn_mt5_stop = QtWidgets.QPushButton("Parar")
-        self._btn_mt5_save = QtWidgets.QPushButton("Salvar Config MetaTrader/OCR")
+        self._btn_mt5_save = QtWidgets.QPushButton("Salvar Config Sinais/OCR")
         
         self._btn_mt5_start.setStyleSheet("background-color: #2196F3; color: white; font-weight: bold; padding: 8px;")
         self._btn_mt5_start_dry.setStyleSheet("background-color: #64B5F6; color: white; font-weight: bold; padding: 8px;")
@@ -1208,22 +1485,426 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._mt5_status_label.setStyleSheet("font-weight: bold; color: #f44336; margin-top: 5px;")
         lay.addWidget(self._mt5_status_label)
 
-        info = QtWidgets.QLabel(
-            "Como funciona:\n"
-            "1. O robô monitora arquivos .signal na pasta do MetaTrader ou recebe via HTTP.\n"
-            "2. Ao receber um sinal, ele troca para o ativo no IQ Option.\n"
-            "3. O robô executa a operação direto ou aguarda o toque visual (Armar)."
-        )
-        info.setStyleSheet("color: #666; font-style: italic; margin-top: 10px;")
-        lay.addWidget(info)
+        self._mt5_info_label = QtWidgets.QLabel("")
+        self._mt5_info_label.setStyleSheet("color: #666; font-style: italic; margin-top: 10px;")
+        self._mt5_info_label.setWordWrap(True)
+        lay.addWidget(self._mt5_info_label)
+        
+        # Inicializa o texto informativo baseado na seleção atual
+        self._update_how_it_works_text()
 
         lay.addStretch(1)
-        self._tabs.addTab(w, "MetaTrader 5")
+        self._tabs.addTab(w, "Copy Trader Sinais")
         
         self._btn_mt5_start.clicked.connect(lambda: self._start_mt5_monitor(dry_run=False))
         self._btn_mt5_start_dry.clicked.connect(lambda: self._start_mt5_monitor(dry_run=True))
         self._btn_mt5_stop.clicked.connect(self._stop_robot)
         self._btn_mt5_save.clicked.connect(self._save_mt5_config)
+        self._signal_source.currentIndexChanged.connect(self._on_signal_source_changed)
+
+    def _update_how_it_works_text(self) -> None:
+        """Atualiza o texto explicativo baseado no modo selecionado (Local vs WebSocket)."""
+        is_pusher = (self._signal_source.currentIndex() == 1)
+        if is_pusher:
+            text = (
+                "Como funciona (Modo Nuvem/WebSocket):\n"
+                "1. O robô conecta-se ao servidor de sinais via WebSockets (Pusher).\n"
+                "2. Ao receber um sinal da nuvem, ele valida sua licença e executa no IQ Option.\n"
+                "3. Este modo ignora arquivos locais e garante execução em tempo real."
+            )
+        else:
+            text = (
+                "Como funciona (Modo Local/MetaTrader):\n"
+                "1. O robô monitora arquivos .signal na pasta do MetaTrader configurada acima.\n"
+                "2. Ao detectar um novo arquivo, ele lê os dados e troca o ativo no IQ Option.\n"
+                "3. O robô executa a operação direto ou aguarda o toque visual (Armar)."
+            )
+        self._mt5_info_label.setText(text)
+
+    def _on_signal_source_changed(self, index: int) -> None:
+        """Mostra/esconde campos baseados na origem do sinal."""
+        is_pusher = (index == 1)
+        self._mt5_bridge_path.setEnabled(not is_pusher)
+        self._mt5_port.setEnabled(not is_pusher)
+        self._update_how_it_works_text()
+
+    def _capture_timer_roi_p1(self) -> None:
+        from .win_input import get_cursor_pos, find_window_rect
+        try:
+            x, y = get_cursor_pos()
+            rect = find_window_rect("iq option")
+            if rect:
+                rx = x - int(rect[0])
+                ry = y - int(rect[1])
+                self._roi_timer_x1.setText(str(int(rx)))
+                self._roi_timer_y1.setText(str(int(ry)))
+                self._append_ui_log(f"[ui] Ponto 1 ROI Cronômetro: {int(rx)},{int(ry)}")
+            else:
+                self._roi_timer_x1.setText(str(int(x)))
+                self._roi_timer_y1.setText(str(int(y)))
+                self._append_ui_log(f"[ui] Ponto 1 ROI Cronômetro (Absoluto): {int(x)},{int(y)}")
+        except Exception as e:
+            logger.error("Erro ao capturar ponto 1 timer: %s", e)
+
+    def _capture_timer_roi_p2(self) -> None:
+        from .win_input import get_cursor_pos, find_window_rect
+        try:
+            x, y = get_cursor_pos()
+            rect = find_window_rect("iq option")
+            if rect:
+                rx = x - int(rect[0])
+                ry = y - int(rect[1])
+                self._roi_timer_x2.setText(str(int(rx)))
+                self._roi_timer_y2.setText(str(int(ry)))
+                self._append_ui_log(f"[ui] Ponto 2 ROI Cronômetro: {int(rx)},{int(ry)}")
+            else:
+                self._roi_timer_x2.setText(str(int(x)))
+                self._roi_timer_y2.setText(str(int(y)))
+                self._append_ui_log(f"[ui] Ponto 2 ROI Cronômetro (Absoluto): {int(x)},{int(y)}")
+        except Exception as e:
+            logger.error("Erro ao capturar ponto 2 timer: %s", e)
+
+    def _calc_timer_roi(self) -> None:
+        try:
+            x1 = int(self._roi_timer_x1.text().strip())
+            y1 = int(self._roi_timer_y1.text().strip())
+            x2 = int(self._roi_timer_x2.text().strip())
+            y2 = int(self._roi_timer_y2.text().strip())
+            
+            w = abs(x2 - x1)
+            h = abs(y2 - y1)
+            rx = min(x1, x2)
+            ry = min(y1, y2)
+            
+            roi_str = f"{rx},{ry},{w},{h}"
+            self._timer_roi_edit.setText(roi_str)
+            self._append_ui_log(f"[ui] ROI Cronômetro calculado: {roi_str}")
+        except Exception:
+            self._append_ui_log("[ui] Erro ao calcular ROI Cronômetro")
+
+    def _save_timer_roi(self) -> None:
+        try:
+            roi_str = self._timer_roi_edit.text().strip()
+            if not roi_str:
+                return
+            
+            roi = [int(x.strip()) for x in roi_str.split(",")]
+            if len(roi) == 4:
+                self._editor.save_gui_kv({"timer_roi": roi})
+                self._append_ui_log(f"[ui] ROI Cronômetro salvo: {roi_str}")
+            else:
+                self._append_ui_log("[ui] Formato de ROI inválido (x,y,w,h)")
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao salvar ROI Cronômetro: {e}")
+
+    def _refresh_timer_roi(self) -> None:
+        try:
+            from .config import load_config
+            cfg = load_config(self._config_path)
+            roi = cfg.gui.timer_roi
+            if roi:
+                # O timer_roi pode vir como um objeto Rect ou lista
+                if hasattr(roi, 'left'):
+                    self._timer_roi_edit.setText(f"{roi.left},{roi.top},{roi.width},{roi.height}")
+                elif isinstance(roi, list) and len(roi) == 4:
+                    self._timer_roi_edit.setText(",".join(map(str, roi)))
+        except Exception as e:
+            logger.error("Erro ao atualizar Timer ROI na UI: %s", e)
+
+    def _capture_expiry_menu_roi_p1(self) -> None:
+        from .win_input import get_cursor_pos, find_window_rect
+        try:
+            x, y = get_cursor_pos()
+            rect = find_window_rect("iq option")
+            if rect:
+                rx = x - int(rect[0])
+                ry = y - int(rect[1])
+                self._roi_expiry_menu_x1.setText(str(int(rx)))
+                self._roi_expiry_menu_y1.setText(str(int(ry)))
+                self._append_ui_log(f"[ui] Ponto 1 ROI Menu Expiração: {int(rx)},{int(ry)}")
+            else:
+                self._roi_expiry_menu_x1.setText(str(int(x)))
+                self._roi_expiry_menu_y1.setText(str(int(y)))
+                self._append_ui_log(f"[ui] Ponto 1 ROI Menu Expiração (Absoluto): {int(x)},{int(y)}")
+        except Exception as e:
+            logger.error("Erro ao capturar ponto 1 expiração: %s", e)
+
+    def _capture_expiry_menu_roi_p2(self) -> None:
+        from .win_input import get_cursor_pos, find_window_rect
+        try:
+            x, y = get_cursor_pos()
+            rect = find_window_rect("iq option")
+            if rect:
+                rx = x - int(rect[0])
+                ry = y - int(rect[1])
+                self._roi_expiry_menu_x2.setText(str(int(rx)))
+                self._roi_expiry_menu_y2.setText(str(int(ry)))
+                self._append_ui_log(f"[ui] Ponto 2 ROI Menu Expiração: {int(rx)},{int(ry)}")
+            else:
+                self._roi_expiry_menu_x2.setText(str(int(x)))
+                self._roi_expiry_menu_y2.setText(str(int(y)))
+                self._append_ui_log(f"[ui] Ponto 2 ROI Menu Expiração (Absoluto): {int(x)},{int(y)}")
+        except Exception as e:
+            logger.error("Erro ao capturar ponto 2 expiração: %s", e)
+
+    def _calc_expiry_menu_roi(self) -> None:
+        try:
+            x1 = int(self._roi_expiry_menu_x1.text().strip())
+            y1 = int(self._roi_expiry_menu_y1.text().strip())
+            x2 = int(self._roi_expiry_menu_x2.text().strip())
+            y2 = int(self._roi_expiry_menu_y2.text().strip())
+
+            w = abs(x2 - x1)
+            h = abs(y2 - y1)
+            rx = min(x1, x2)
+            ry = min(y1, y2)
+
+            roi_str = f"{rx},{ry},{w},{h}"
+            self._expiry_menu_roi_edit.setText(roi_str)
+            self._append_ui_log(f"[ui] ROI Menu Expiração calculado: {roi_str}")
+        except Exception:
+            self._append_ui_log("[ui] Erro ao calcular ROI Menu Expiração")
+
+    def _save_expiry_menu_roi(self) -> None:
+        try:
+            roi_str = self._expiry_menu_roi_edit.text().strip()
+            if not roi_str:
+                return
+            roi = [int(x.strip()) for x in roi_str.split(",")]
+            if len(roi) == 4:
+                self._editor.save_gui_kv({"expiry_menu_roi": roi})
+                self._append_ui_log(f"[ui] ROI Menu Expiração salvo: {roi_str}")
+            else:
+                self._append_ui_log("[ui] Formato de ROI inválido (x,y,w,h)")
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao salvar ROI Menu Expiração: {e}")
+
+    def _refresh_expiry_menu_roi(self) -> None:
+        try:
+            from .config import load_config
+            cfg = load_config(self._config_path)
+            roi = getattr(cfg.gui, "expiry_menu_roi", None)
+            if roi:
+                if hasattr(roi, "left"):
+                    self._expiry_menu_roi_edit.setText(f"{roi.left},{roi.top},{roi.width},{roi.height}")
+                elif isinstance(roi, list) and len(roi) == 4:
+                    self._expiry_menu_roi_edit.setText(",".join(map(str, roi)))
+        except Exception as e:
+            logger.error("Erro ao atualizar Expiry Menu ROI na UI: %s", e)
+
+    def _test_expiry_menu_roi(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import IqOptionGuiBot
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar dependências: {e}")
+            return
+        try:
+            import os
+            import time
+            from .win_input import activate_window, left_click, send_escape
+
+            self._save_expiry_menu_roi()
+            cfg = load_config(self._config_path)
+            bot = IqOptionGuiBot(cfg)
+
+            roi_str = self._expiry_menu_roi_edit.text().strip()
+            if not roi_str:
+                self._append_ui_log("[ui] Erro: ROI do menu de expiração vazio")
+                return
+            roi = [int(x.strip()) for x in roi_str.split(",")]
+            if len(roi) != 4:
+                self._append_ui_log("[ui] Erro: ROI do menu de expiração inválido")
+                return
+
+            if cfg.gui.expiry_click is None:
+                self._append_ui_log("[ui] Erro: expiry_click não configurado")
+                return
+
+            self._append_ui_log(f"[ui] Teste: abrindo menu de expiração e buscando '{cfg.gui.expiry_label}' por OCR...")
+            activate_window("iq option")
+            time.sleep(0.2)
+            left_click(int(cfg.gui.expiry_click.x), int(cfg.gui.expiry_click.y))
+            time.sleep(0.85)
+
+            filename = f"test_expiry_menu_{int(time.time())}.png"
+            img_path = bot._save_roi_debug_image(cfg.gui, roi, filename)
+            if img_path:
+                self._append_ui_log(f"[ui] Debug ROI expiração salvo: {filename}")
+                try:
+                    os.startfile(img_path)
+                except Exception:
+                    pass
+
+            pt = bot._find_expiry_option_point(cfg.gui)
+            if pt is None:
+                self._append_ui_log("[ui] OCR Expiração: não encontrou a opção alvo no ROI.")
+                try:
+                    send_escape()
+                except Exception:
+                    pass
+                return
+
+            self._append_ui_log(f"[ui] OCR Expiração: encontrado em x={pt.x} y={pt.y}. Clicando...")
+            left_click(int(pt.x), int(pt.y))
+            time.sleep(0.2)
+            try:
+                send_escape()
+            except Exception:
+                pass
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste do menu de expiração: {e}")
+
+    def _test_timer_roi(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import IqOptionGuiBot
+            import os
+            import time
+            
+            self._save_timer_roi() # Garante que salvou antes de testar
+            cfg = load_config(self._config_path)
+            bot = IqOptionGuiBot(cfg)
+            
+            roi_str = self._timer_roi_edit.text().strip()
+            if not roi_str:
+                self._append_ui_log("[ui] Erro: ROI do cronômetro vazio")
+                return
+                
+            roi = [int(x.strip()) for x in roi_str.split(",")]
+            if len(roi) != 4:
+                self._append_ui_log("[ui] Erro: ROI do cronômetro inválido")
+                return
+            
+            self._append_ui_log(f"[ui] Capturando área do cronômetro ({roi_str})...")
+            filename = f"test_timer_{int(time.time())}.png"
+            img_path = bot._save_roi_debug_image(cfg.gui, roi, filename)
+            
+            if img_path:
+                self._append_ui_log(f"[ui] SUCESSO: Imagem salva em {filename}. Abrindo...")
+                try:
+                    os.startfile(img_path)
+                except Exception:
+                    pass
+                
+                # Tenta ler o texto também para dar um feedback imediato
+                txt = bot._read_timer_text()
+                if txt:
+                    self._append_ui_log(f"[ui] OCR: O robô conseguiu ler: '{txt}'")
+                else:
+                    self._append_ui_log("[ui] OCR: O robô NÃO conseguiu ler texto nesta área.")
+            else:
+                self._append_ui_log("[ui] FALHA: Não foi possível capturar a imagem.")
+                
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste de timer: {e}")
+
+    def _beep_result_outcome(self, result: str) -> None:
+        try:
+            if not bool(self._sound_enabled):
+                return
+        except Exception:
+            return
+        r = str(result or "").strip().lower()
+        if r not in ("win", "loss"):
+            return
+        n = 2 if r == "win" else 3
+        freq = 1300 if r == "win" else 900
+        if winsound is not None:
+            try:
+                for _ in range(int(n)):
+                    winsound.Beep(int(freq), 220)  # type: ignore[attr-defined]
+                    time.sleep(0.12)
+                return
+            except Exception:
+                pass
+        try:
+            for _ in range(int(n)):
+                QtWidgets.QApplication.beep()
+                time.sleep(0.12)
+        except Exception:
+            pass
+
+    def _test_result_balloon_ocr(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import IqOptionGuiBot
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar dependências: {e}")
+            return
+        try:
+            import os
+            import time
+            cfg = load_config(self._config_path)
+            bot = IqOptionGuiBot(cfg)
+            tag = str(int(time.time()))
+            res = bot._detect_result_balloon_ocr_only(cfg.gui, debug_tag=tag)
+            try:
+                dbg_dir = os.path.join(os.getcwd(), "debug_images")
+                for fn in (
+                    f"balloon_roi_{tag}.png",
+                    f"balloon_candidate_{tag}.png",
+                    f"balloon_candidate_thr_{tag}.png",
+                ):
+                    p = os.path.join(dbg_dir, fn)
+                    if os.path.exists(p):
+                        self._append_ui_log(f"[ui] Debug balão: {fn}")
+                        try:
+                            os.startfile(p)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            if res:
+                self._append_ui_log(f"[ui] Balão RESULTADO (OCR): {res.upper()}")
+                self._beep_result_outcome(res)
+            else:
+                self._append_ui_log("[ui] Balão RESULTADO (OCR): não detectado")
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste do balão: {e}")
+
+    def _test_result_balloon_cv(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import IqOptionGuiBot
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar dependências: {e}")
+            return
+        try:
+            import os
+            import time
+            cfg = load_config(self._config_path)
+            bot = IqOptionGuiBot(cfg)
+            tag = str(int(time.time()))
+            res = bot._detect_result_balloon_cv_only(cfg.gui, debug_tag=tag)
+            try:
+                dbg_dir = os.path.join(os.getcwd(), "debug_images")
+                for fn in (
+                    f"balloon_roi_{tag}.png",
+                    f"balloon_mask_{tag}.png",
+                    f"balloon_mask_g_{tag}.png",
+                    f"balloon_mask_r_{tag}.png",
+                    f"balloon_roi_box_{tag}.png",
+                    f"balloon_candidate_{tag}.png",
+                    f"balloon_candidate_mask_g_{tag}.png",
+                    f"balloon_candidate_mask_r_{tag}.png",
+                ):
+                    p = os.path.join(dbg_dir, fn)
+                    if os.path.exists(p):
+                        self._append_ui_log(f"[ui] Debug balão: {fn}")
+                        try:
+                            os.startfile(p)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            if res:
+                self._append_ui_log(f"[ui] Balão RESULTADO (Visão): {res.upper()}")
+                self._beep_result_outcome(res)
+            else:
+                self._append_ui_log("[ui] Balão RESULTADO (Visão): não detectado")
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste do balão: {e}")
 
     def _capture_asset_roi_p1(self) -> None:
         from .win_input import get_cursor_pos, find_window_rect
@@ -1232,8 +1913,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             rect = find_window_rect("iq option")
             if rect:
                 # Converte para coordenadas relativas à janela
-                rx = x - rect.left
-                ry = y - rect.top
+                rx = x - int(rect[0])
+                ry = y - int(rect[1])
                 self._roi_asset_x1.setText(str(int(rx)))
                 self._roi_asset_y1.setText(str(int(ry)))
                 self._append_ui_log(f"[ui] Ponto 1 ROI Ativo: {int(rx)},{int(ry)}")
@@ -1251,8 +1932,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             rect = find_window_rect("iq option")
             if rect:
                 # Converte para coordenadas relativas à janela
-                rx = x - rect.left
-                ry = y - rect.top
+                rx = x - int(rect[0])
+                ry = y - int(rect[1])
                 self._roi_asset_x2.setText(str(int(rx)))
                 self._roi_asset_y2.setText(str(int(ry)))
                 self._append_ui_log(f"[ui] Ponto 2 ROI Ativo: {int(rx)},{int(ry)}")
@@ -1287,8 +1968,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             x, y = get_cursor_pos()
             rect = find_window_rect("iq option")
             if rect:
-                rx = x - rect.left
-                ry = y - rect.top
+                rx = x - int(rect[0])
+                ry = y - int(rect[1])
                 self._roi_sidebar_x1.setText(str(int(rx)))
                 self._roi_sidebar_y1.setText(str(int(ry)))
                 self._append_ui_log(f"[ui] Ponto 1 Sidebar ROI: {int(rx)},{int(ry)}")
@@ -1305,8 +1986,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             x, y = get_cursor_pos()
             rect = find_window_rect("iq option")
             if rect:
-                rx = x - rect.left
-                ry = y - rect.top
+                rx = x - int(rect[0])
+                ry = y - int(rect[1])
                 self._roi_sidebar_x2.setText(str(int(rx)))
                 self._roi_sidebar_y2.setText(str(int(ry)))
                 self._append_ui_log(f"[ui] Ponto 2 Sidebar ROI: {int(rx)},{int(ry)}")
@@ -1424,18 +2105,25 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             roi_str = self._asset_name_roi_edit.text().strip()
             input_pt_str = self._asset_input_click_edit.text().strip()
             
-            kv = {
+            # Pusher Config
+            pusher_enabled = (self._signal_source.currentIndex() == 1)
+
+            gui_kv = {
                 "mt5_bridge_path": mt5_path,
                 "tesseract_cmd": tess_path,
                 "ignore_pings": ignore_pings,
                 "asset_avoid_otc": avoid_otc
             }
             
+            pusher_kv = {
+                "enabled": pusher_enabled
+            }
+
             if roi_str:
                 try:
                     roi = [int(x.strip()) for x in roi_str.split(",")]
                     if len(roi) == 4:
-                        kv["asset_name_roi"] = roi
+                        gui_kv["asset_name_roi"] = roi
                 except Exception:
                     pass
 
@@ -1443,14 +2131,37 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 try:
                     pt = [int(x.strip()) for x in input_pt_str.split(",")]
                     if len(pt) == 2:
-                        kv["asset_input_click"] = pt
+                        gui_kv["asset_input_click"] = pt
                 except Exception:
                     pass
 
-            self._editor.save_gui_kv(kv)
-            self._append_ui_log("[ui] configurações de MetaTrader e Tesseract salvas")
+            self._editor.save_gui_kv(gui_kv)
+            self._editor.save_pusher_kv(pusher_kv)
+            self._append_ui_log("[ui] configurações de MetaTrader, Tesseract e Pusher salvas")
         except Exception as e:
             self._append_ui_log(f"[ui] erro ao salvar configurações: {e}")
+
+    def _refresh_mt5_config(self) -> None:
+        try:
+            from .config import load_config
+            cfg = load_config(self._config_path)
+            self._mt5_bridge_path.setText(cfg.gui.mt5_bridge_path or "")
+            self._tesseract_path.setText(cfg.gui.tesseract_cmd or "")
+            self._mt5_ignore_pings.setChecked(cfg.gui.ignore_pings)
+            self._asset_avoid_otc.setChecked(cfg.gui.asset_avoid_otc)
+            
+            if cfg.gui.asset_name_roi:
+                self._asset_name_roi_edit.setText(",".join(map(str, cfg.gui.asset_name_roi)))
+            
+            if cfg.gui.asset_input_click:
+                self._asset_input_click_edit.setText(f"{cfg.gui.asset_input_click.x},{cfg.gui.asset_input_click.y}")
+            
+            # Pusher
+            self._signal_source.setCurrentIndex(1) # Força WebSockets por padrão na UI
+            self._on_signal_source_changed(1)
+
+        except Exception as e:
+            logger.error("Erro ao atualizar MT5 config na UI: %s", e)
 
     def _build_tab_logs(self) -> None:
         w = QtWidgets.QWidget()
@@ -1803,48 +2514,119 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
     def _refresh_env(self) -> None:
         env = self._read_env_file()
-        provider = env.get("ROBO_PRICE_PROVIDER") or os.environ.get("ROBO_PRICE_PROVIDER", "")
         panel_key = env.get("ROBO_PANEL_API_KEY") or os.environ.get("ROBO_PANEL_API_KEY", "")
-        finnhub_key = env.get("FINNHUB_API_KEY") or os.environ.get("FINNHUB_API_KEY", "")
         try:
-            self._env_provider.setText(str(provider))
             self._env_panel_key.setText(str(panel_key))
-            self._env_finnhub_key.setText(str(finnhub_key))
+        except Exception:
+            pass
+        try:
+            raw = tomllib.loads(Path(self._config_path).read_text(encoding="utf-8"))
+            api = raw.get("api") if isinstance(raw, dict) else None
+            panel = (api.get("panel") if isinstance(api, dict) else None) if api is not None else None
+            rid = str(panel.get("robot_id") if isinstance(panel, dict) else "") if panel is not None else ""
+            self._panel_robot_id.setText(str(rid or ""))
         except Exception:
             pass
 
     def _inject_env_from_ui(self) -> None:
-        pv = self._env_provider.text().strip()
-        if pv:
-            os.environ["ROBO_PRICE_PROVIDER"] = pv
         pk = self._env_panel_key.text().strip()
         if pk:
             os.environ["ROBO_PANEL_API_KEY"] = pk
-        fk = self._env_finnhub_key.text().strip()
-        if fk:
-            os.environ["FINNHUB_API_KEY"] = fk
 
     def _save_env(self) -> None:
         self._inject_env_from_ui()
         kv: dict[str, str] = {}
-        if self._env_provider.text().strip():
-            kv["ROBO_PRICE_PROVIDER"] = self._env_provider.text().strip()
         if self._env_panel_key.text().strip():
             kv["ROBO_PANEL_API_KEY"] = self._env_panel_key.text().strip()
-        if self._env_finnhub_key.text().strip():
-            kv["FINNHUB_API_KEY"] = self._env_finnhub_key.text().strip()
         try:
             if kv:
-                self._write_env_file(kv)
-            self._append_ui_log("[ui] credenciais salvas (.env)")
+                # Remove chaves antigas do .env se existirem
+                existing = self._read_env_file()
+                existing.pop("ROBO_PRICE_PROVIDER", None)
+                existing.pop("FINNHUB_API_KEY", None)
+                existing.pop("ROBO_PRICE_API_KEY", None)
+                
+                p = self._env_path()
+                existing.update(kv)
+                lines = [f"{k}={existing[k]}" for k in existing]
+                txt = "\n".join(lines) + "\n"
+                p.write_text(txt, encoding="utf-8")
+                
+            self._append_ui_log("[ui] API Key do Painel salva (.env)")
         except Exception as e:
             self._append_ui_log(f"[ui] falha ao salvar .env: {e}")
+
+    def _save_panel_robot_id(self) -> None:
+        try:
+            rid = self._panel_robot_id.text().strip()
+            if not rid:
+                self._append_ui_log("[ui] Robot ID vazio. Informe o robot_id da licença.")
+                return
+            self._editor.save_api_panel_kv({"robot_id": rid})
+            self._append_ui_log(f"[ui] Robot ID salvo no config.toml: {rid}")
+        except Exception as e:
+            self._append_ui_log(f"[ui] falha ao salvar Robot ID: {e}")
 
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
         try:
             if event.type() == QtCore.QEvent.Type.Resize:
                 if hasattr(self, "_vision_img") and obj is getattr(self, "_vision_img", None):
                     self._update_vision_pixmap()
+            if event.type() == QtCore.QEvent.Type.KeyPress:
+                try:
+                    key = int(getattr(event, "key")())
+                except Exception:
+                    key = None
+                if key == int(QtCore.Qt.Key.Key_Control):
+                    try:
+                        if obj in (getattr(self, "_roi_x1", None), getattr(self, "_roi_y1", None)):
+                            self._arm_capture_target("roi_p1", None)
+                        elif obj in (getattr(self, "_roi_x2", None), getattr(self, "_roi_y2", None)):
+                            self._arm_capture_target("roi_p2", None)
+                        elif obj in (getattr(self, "_roi_timer_x1", None), getattr(self, "_roi_timer_y1", None)):
+                            self._arm_capture_target("timer_p1", None)
+                        elif obj in (getattr(self, "_roi_timer_x2", None), getattr(self, "_roi_timer_y2", None)):
+                            self._arm_capture_target("timer_p2", None)
+                        elif obj in (getattr(self, "_roi_asset_x1", None), getattr(self, "_roi_asset_y1", None)):
+                            self._arm_capture_target("asset_p1", None)
+                        elif obj in (getattr(self, "_roi_asset_x2", None), getattr(self, "_roi_asset_y2", None)):
+                            self._arm_capture_target("asset_p2", None)
+                        elif obj in (getattr(self, "_roi_sidebar_x1", None), getattr(self, "_roi_sidebar_y1", None)):
+                            self._arm_capture_target("sidebar_p1", None)
+                        elif obj in (getattr(self, "_roi_sidebar_x2", None), getattr(self, "_roi_sidebar_y2", None)):
+                            self._arm_capture_target("sidebar_p2", None)
+                        elif obj in (getattr(self, "_roi_expiry_menu_x1", None), getattr(self, "_roi_expiry_menu_y1", None)):
+                            self._arm_capture_target("expiry_menu_p1", None)
+                        elif obj in (getattr(self, "_roi_expiry_menu_x2", None), getattr(self, "_roi_expiry_menu_y2", None)):
+                            self._arm_capture_target("expiry_menu_p2", None)
+                        elif obj is self._roi_edit:
+                            self._arm_capture_target("roi", None)
+                        elif obj is self._grid_roi_edit:
+                            self._arm_capture_target("grid_roi", None)
+                        elif obj is self._timer_roi_edit:
+                            self._arm_capture_target("timer_roi", None)
+                        elif hasattr(self, "_expiry_menu_roi_edit") and obj is self._expiry_menu_roi_edit:
+                            self._arm_capture_target("expiry_menu_roi", None)
+                        elif obj is self._grid_midx_edit:
+                            self._arm_capture_target("grid_midx", None)
+                        elif obj is self._grid_midy_edit:
+                            self._arm_capture_target("grid_midy", None)
+                        else:
+                            for k, ed in self._pt_fields.items():
+                                if obj is ed:
+                                    self._arm_capture_target("pt", k)
+                                    break
+                            for k, ed in self._grid_base_fields.items():
+                                if obj is ed:
+                                    self._arm_capture_target("grid_base", k)
+                                    break
+                    except Exception:
+                        pass
+                    try:
+                        self._on_ctrl_capture()
+                    except Exception:
+                        pass
+                    return True
             if event.type() in (QtCore.QEvent.Type.FocusIn, QtCore.QEvent.Type.MouseButtonPress):
                 if obj is self._roi_edit:
                     self._arm_capture_target("roi", None)
@@ -1852,6 +2634,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 elif obj is self._grid_roi_edit:
                     self._arm_capture_target("grid_roi", None)
                     self._grid_roi_stage = 0
+                elif obj is self._timer_roi_edit:
+                    self._arm_capture_target("timer_roi", None)
+                    self._timer_roi_stage = 0
+                elif hasattr(self, "_expiry_menu_roi_edit") and obj is self._expiry_menu_roi_edit:
+                    self._arm_capture_target("expiry_menu_roi", None)
                 elif obj is self._grid_midx_edit:
                     self._arm_capture_target("grid_midx", None)
                 elif obj is self._grid_midy_edit:
@@ -1884,8 +2671,49 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
     def _init_ctrl_hook(self) -> None:
         if os.name != "nt":
             return
-        self._ctrl_hook = _WinCtrlHook(self._on_ctrl_capture_request)
-        self._ctrl_hook.install()
+        self._ctrl_hook = _WinCtrlHook(self._on_ctrl_capture_request, self._on_balloon_hotkey_request)
+        ok = self._ctrl_hook.install()
+        if not ok:
+            try:
+                self._append_ui_log("[ui] Aviso: hook global do Ctrl não foi instalado. Use Ctrl com foco no campo.")
+            except Exception:
+                pass
+
+    def _register_hotkey_f8(self) -> None:
+        if os.name != "nt":
+            return
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = int(self.winId())
+            MOD_NOREPEAT = 0x4000
+            VK_F8 = 0x77
+            ok = bool(user32.RegisterHotKey(hwnd, int(self._f8_hotkey_id), int(MOD_NOREPEAT), int(VK_F8)))
+            self._f8_hotkey_registered = ok
+            if ok:
+                try:
+                    self._append_ui_log("[ui] Atalho global: F8 habilitado (teste do balão)")
+                except Exception:
+                    pass
+            else:
+                try:
+                    self._append_ui_log("[ui] Falha ao registrar atalho global F8")
+                except Exception:
+                    pass
+        except Exception:
+            self._f8_hotkey_registered = False
+
+    def _unregister_hotkey_f8(self) -> None:
+        if os.name != "nt":
+            return
+        if not bool(self._f8_hotkey_registered):
+            return
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = int(self.winId())
+            user32.UnregisterHotKey(hwnd, int(self._f8_hotkey_id))
+        except Exception:
+            pass
+        self._f8_hotkey_registered = False
 
     def _try_load_dotenv(self, dotenv_path: str = ".env") -> None:
         if self._dotenv_loaded:
@@ -1946,6 +2774,26 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
 
+    def _on_balloon_hotkey_request(self) -> None:
+        try:
+            QtCore.QMetaObject.invokeMethod(self, "_on_balloon_hotkey", QtCore.Qt.ConnectionType.QueuedConnection)
+        except Exception:
+            try:
+                self._on_balloon_hotkey()
+            except Exception:
+                pass
+
+    @QtCore.Slot()
+    def _on_balloon_hotkey(self) -> None:
+        now = time.monotonic()
+        if now - float(self._last_balloon_test_at) < 0.6:
+            return
+        self._last_balloon_test_at = now
+        try:
+            self._test_result_balloon_cv()
+        except Exception:
+            pass
+
     @QtCore.Slot()
     def _on_ctrl_capture(self) -> None:
         now = time.monotonic()
@@ -1954,8 +2802,92 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._last_ctrl_capture_at = now
 
         x, y = get_cursor_pos()
+        try:
+            from .win_input import find_window_rect
+            rect = find_window_rect("iq option")
+        except Exception:
+            rect = None
+        if rect:
+            try:
+                left = int(rect[0])
+                top = int(rect[1])
+                x = int(x) - left
+                y = int(y) - top
+            except Exception:
+                pass
         kind = str(self._capture_target_kind or "")
         key = self._capture_target_key
+
+        if kind == "roi_p1":
+            try:
+                self._roi_x1.setText(str(int(x)))
+                self._roi_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "roi_p2":
+            try:
+                self._roi_x2.setText(str(int(x)))
+                self._roi_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "timer_p1":
+            try:
+                self._roi_timer_x1.setText(str(int(x)))
+                self._roi_timer_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "timer_p2":
+            try:
+                self._roi_timer_x2.setText(str(int(x)))
+                self._roi_timer_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "asset_p1":
+            try:
+                self._roi_asset_x1.setText(str(int(x)))
+                self._roi_asset_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "asset_p2":
+            try:
+                self._roi_asset_x2.setText(str(int(x)))
+                self._roi_asset_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "sidebar_p1":
+            try:
+                self._roi_sidebar_x1.setText(str(int(x)))
+                self._roi_sidebar_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "sidebar_p2":
+            try:
+                self._roi_sidebar_x2.setText(str(int(x)))
+                self._roi_sidebar_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "expiry_menu_p1":
+            try:
+                self._roi_expiry_menu_x1.setText(str(int(x)))
+                self._roi_expiry_menu_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "expiry_menu_p2":
+            try:
+                self._roi_expiry_menu_x2.setText(str(int(x)))
+                self._roi_expiry_menu_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
 
         if kind == "pt" and key in self._pt_fields:
             self._pt_fields[str(key)].setText(f"{int(x)},{int(y)}")
@@ -1990,6 +2922,42 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._append_ui_log(f"[ui] grid ROI inf dir = {self._grid_roi_br}")
             self._update_grid_roi_text_from_points()
             self._grid_roi_stage = 0
+            return
+        if kind == "timer_roi":
+            if int(self._timer_roi_stage) == 0:
+                self._timer_roi_tl = (int(x), int(y))
+                self._append_ui_log(f"[ui] timer ROI sup esq = {self._timer_roi_tl}")
+                self._timer_roi_stage = 1
+                return
+            self._timer_roi_br = (int(x), int(y))
+            self._append_ui_log(f"[ui] timer ROI inf dir = {self._timer_roi_br}")
+            self._update_timer_roi_text_from_points()
+            self._timer_roi_stage = 0
+            return
+        if kind == "expiry_menu_roi":
+            try:
+                if not hasattr(self, "_expiry_menu_roi_edit"):
+                    return
+                if int(getattr(self, "_expiry_menu_roi_stage", 0) or 0) == 0:
+                    self._expiry_menu_roi_tl = (int(x), int(y))
+                    self._append_ui_log(f"[ui] expiry menu ROI sup esq = {self._expiry_menu_roi_tl}")
+                    self._expiry_menu_roi_stage = 1
+                    return
+                self._expiry_menu_roi_br = (int(x), int(y))
+                self._append_ui_log(f"[ui] expiry menu ROI inf dir = {self._expiry_menu_roi_br}")
+                try:
+                    x1, y1 = self._expiry_menu_roi_tl
+                    x2, y2 = self._expiry_menu_roi_br
+                    rx = min(int(x1), int(x2))
+                    ry = min(int(y1), int(y2))
+                    w = abs(int(x2) - int(x1))
+                    h = abs(int(y2) - int(y1))
+                    self._expiry_menu_roi_edit.setText(f"{rx},{ry},{w},{h}")
+                except Exception:
+                    pass
+                self._expiry_menu_roi_stage = 0
+            except Exception:
+                pass
             return
 
     def _tick_cursor(self) -> None:
@@ -2199,6 +3167,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def _start_mt5_monitor(self, dry_run: bool = False) -> None:
+        # Primeiro salva a configuração atual (importante para o modo Nuvem/Local)
+        self._save_mt5_config()
+        
         port = int(self._mt5_port.value())
         action_idx = int(self._mt5_action.currentIndex())
         action = "execute" if action_idx == 0 else "arm"
@@ -2259,9 +3230,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             if self._LOG_PRICE_RE.search(line_str):
                 method = "_append_price_log"
             
-            # Atualiza status do MT5 se for um sinal/ping
-            if "MT5 sinal" in line_str:
+            # Atualiza status do MT5 se for um sinal/ping ou conexão WebSocket
+            if "MT5 sinal" in line_str or "CONEXÃO ESTABELECIDA" in line_str:
                 QtCore.QMetaObject.invokeMethod(self, "_update_mt5_status_online", QtCore.Qt.ConnectionType.QueuedConnection)
+            elif "Erro na conexão WebSocket" in line_str:
+                QtCore.QMetaObject.invokeMethod(self, "_update_mt5_status_offline", QtCore.Qt.ConnectionType.QueuedConnection)
 
             QtCore.QMetaObject.invokeMethod(
                 self,
@@ -2283,16 +3256,23 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def _update_mt5_status_online(self) -> None:
-        self._mt5_status_label.setText("Status: CONECTADO (Recebendo Pings)")
+        is_pusher = (self._signal_source.currentIndex() == 1)
+        if is_pusher:
+            self._mt5_status_label.setText("Status: CONECTADO À NUVEM (WebSocket)")
+        else:
+            self._mt5_status_label.setText("Status: CONECTADO (Recebendo Sinais/Pings)")
+            
         self._mt5_status_label.setStyleSheet("font-weight: bold; color: #4CAF50; margin-top: 5px;")
-        # Agenda volta para desconectado em 15s se não receber outro ping
-        QtCore.QTimer.singleShot(15000, self._update_mt5_status_offline)
+        
+        # Se for local, volta para aguardando em 15s (timeout de ping). 
+        # Se for nuvem, mantemos o status até que ocorra um erro de conexão.
+        if not is_pusher:
+            QtCore.QTimer.singleShot(15000, self._update_mt5_status_offline)
 
     @QtCore.Slot()
     def _update_mt5_status_offline(self) -> None:
-        if "CONECTADO" in self._mt5_status_label.text():
-             self._mt5_status_label.setText("Status: Aguardando sinal/ping...")
-             self._mt5_status_label.setStyleSheet("font-weight: bold; color: #FF9800; margin-top: 5px;")
+        self._mt5_status_label.setText("Status: Aguardando sinal/ping...")
+        self._mt5_status_label.setStyleSheet("font-weight: bold; color: #FF9800; margin-top: 5px;")
 
     def _start_mode(self, mode: str, dry_run: bool) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -2355,6 +3335,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             universal_newlines=True,
         )
         self._status.setText(f"Status: rodando ({mode_norm})")
+        try:
+            if bool(getattr(self, "_chk_minimize_on_start", None) is not None) and bool(self._chk_minimize_on_start.isChecked()):
+                self.showMinimized()
+        except Exception:
+            pass
 
         self._proc_thread = threading.Thread(target=self._log_reader_worker, daemon=True)
         self._proc_thread.start()
@@ -2568,6 +3553,16 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     proc.wait(timeout=1.5)
                 except Exception:
                     pass
+            try:
+                if proc.poll() is None and proc.pid:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(int(proc.pid)), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+            except Exception:
+                pass
         self._proc = None
         self._status.setText("Status: parado")
         self._append_ui_log("[ui] stop")
@@ -2748,6 +3743,33 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         h = max(1, int(y2) - int(y1))
         self._grid_roi_edit.setText(f"{x1},{y1},{w},{h}")
         self._update_grid_preview()
+
+    def _update_timer_roi_text_from_points(self) -> None:
+        from .win_input import find_window_rect
+        tl = getattr(self, "_timer_roi_tl", None)
+        br = getattr(self, "_timer_roi_br", None)
+        if tl is None or br is None:
+            return
+        
+        rect = find_window_rect("iq option")
+        x1, y1 = tl
+        x2, y2 = br
+        
+        if rect:
+            # Converte para coordenadas relativas à janela
+            rx1, ry1 = x1 - int(rect[0]), y1 - int(rect[1])
+            rx2, ry2 = x2 - int(rect[0]), y2 - int(rect[1])
+            w = abs(rx2 - rx1)
+            h = abs(ry2 - ry1)
+            rx = min(rx1, rx2)
+            ry = min(ry1, ry2)
+            self._timer_roi_edit.setText(f"{int(rx)},{int(ry)},{int(w)},{int(h)}")
+        else:
+            w = abs(x2 - x1)
+            h = abs(y2 - y1)
+            rx = min(x1, x2)
+            ry = min(y1, y2)
+            self._timer_roi_edit.setText(f"{int(rx)},{int(ry)},{int(w)},{int(h)}")
 
     def _save_roi(self) -> None:
         txt = self._roi_edit.text().strip()

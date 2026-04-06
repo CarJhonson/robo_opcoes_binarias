@@ -27,6 +27,7 @@ if exist "%ICON%" set ICONARG=--icon "%ICON%"
 echo [build] Running PyInstaller...
 ".venv\Scripts\pyinstaller.exe" --noconfirm --clean --windowed --onefile --name "%NAME%" %ICONARG% ^
   --hidden-import websocket ^
+  --hidden-import pysher ^
   --hidden-import mss ^
   --hidden-import numpy ^
   --hidden-import cv2 ^

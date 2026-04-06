@@ -19,7 +19,6 @@ oversold = 30.0
 overbought = 70.0
 
 [gui]
-stake_value = 100.0
 expiry_seconds = 300
 cooldown_seconds = 10
 click_delay_seconds = 0.12
@@ -80,6 +79,8 @@ price_hsv_upper = [30, 255, 255]
 
 invert_call_put_clicks = true
 roi = [82, 102, 1626, 742]
+asset_input_click = [216, 517]
+
 invest_click = [1842, 135]
 expiry_click = [1841, 187]
 expiry_option_click = [1716, 342]
@@ -88,14 +89,16 @@ put_click = [1854, 513]
 asset_search_click = [191, 128]
 asset_watchlist_click = [216, 517]
 asset_first_result_click = [450, 331]
-asset_input_click = [216, 517]
-
+trading_history_click = [38, 211]
+restart_after_trade = false
 mt5_bridge_path = ""
 tesseract_cmd = "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
 ignore_pings = false
 asset_avoid_otc = true
 asset_name_roi = [160, 112, 118, 25]
-restart_after_trade = false
+stake_value = 1.0
+timer_roi = [1131, 107, 129, 68]
+expiry_menu_roi = [1663, 177, 135, 308]
 [gui.expiry_options]
 "300" = [1709, 284]
 
@@ -317,15 +320,19 @@ once = true
 cooldown_seconds = 5
 
 [strategy_state]
+
 stop_win_target = 1000.0
-initial_stake = 100.0
-current_stake = 180.0
+stop_loss_target = "None"
+enabled = true
+initial_stake = 1.0
+current_stake = 1.0
 consecutive_losses = 0
-consecutive_wins = 1
+consecutive_wins = 0
 recovery_mode = false
 recovery_step = 0
 total_loss_sum = 0.0
-session_profit = 85.0
-last_result = "win"
-next_step_description = "Soros (Entrada 100 + 80% = 180)"
+last_result = ""
+next_step_description = "Ciclo resetado - Primeira entrada"
+session_profit = 0.0
+[api.pusher]
 enabled = true

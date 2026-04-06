@@ -84,6 +84,8 @@ class GuiConfig:
     asset_avoid_otc: bool = True # Se True, tenta evitar ativos que contenham (OTC) se o sinal não pedir OTC
     asset_use_watchlist: bool = True
     asset_select_by_keyboard: bool = True
+    timer_roi: Rect | None = None # ROI do cronômetro (ex: [x, y, w, h])
+    expiry_menu_roi: Rect | None = None # ROI do menu de expiração (lista de tempos) para OCR
     alerts_enabled: bool = False
     alerts_roi: Rect | None = None
     alerts_icon_hsv_lower: tuple[int, int, int] = (5, 70, 80)
@@ -199,9 +201,19 @@ class ApiPanelConfig:
 
 
 @dataclass(frozen=True)
+class PusherConfig:
+    enabled: bool = False
+    app_key: str = ""
+    cluster: str = "sa1"
+    channel: str = "trading-signals"
+    event: str = "signal.received"
+
+
+@dataclass(frozen=True)
 class ApiConfig:
     price: ApiPriceConfig = ApiPriceConfig()
     panel: ApiPanelConfig = ApiPanelConfig()
+    pusher: PusherConfig = PusherConfig()
     triggers: list[ApiTriggerConfig] = field(default_factory=list)
     levels: list[ApiLevelConfig] = field(default_factory=list)
 
@@ -209,6 +221,7 @@ class ApiConfig:
 @dataclass(frozen=True)
 class StrategyState:
     enabled: bool = False
+    gale1_enabled: bool = True
     initial_stake: float = 2.0
     current_stake: float = 2.0
     consecutive_losses: int = 0
@@ -483,6 +496,9 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         asset_first_result_click=_parse_point(gui.get("asset_first_result_click"))
         if isinstance(gui, dict)
         else None,
+        trading_history_click=_parse_point(gui.get("trading_history_click"))
+        if isinstance(gui, dict)
+        else None,
         asset_sidebar_roi=_coerce_list_int(gui.get("asset_sidebar_roi"), [0, 100, 300, 600])
         if isinstance(gui, dict)
         else [0, 100, 300, 600],
@@ -498,6 +514,8 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         asset_select_by_keyboard=_coerce_bool(gui.get("asset_select_by_keyboard"), GuiConfig.asset_select_by_keyboard)
         if isinstance(gui, dict)
         else GuiConfig.asset_select_by_keyboard,
+        timer_roi=_parse_rect(gui.get("timer_roi")) if isinstance(gui, dict) else None,
+        expiry_menu_roi=_parse_rect(gui.get("expiry_menu_roi")) if isinstance(gui, dict) else None,
         alerts_enabled=_coerce_bool(gui.get("alerts_enabled"), GuiConfig.alerts_enabled)
         if isinstance(gui, dict)
         else GuiConfig.alerts_enabled,
@@ -790,6 +808,16 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
                 ApiPanelConfig.send_verbose_events,
             ),
         )
+        
+        pusher_raw = api_raw.get("pusher", {})
+        pusher_cfg = PusherConfig(
+            enabled=_coerce_bool(pusher_raw.get("enabled"), False),
+            app_key=_coerce_str(pusher_raw.get("app_key"), ""),
+            cluster=_coerce_str(pusher_raw.get("cluster"), "sa1"),
+            channel=_coerce_str(pusher_raw.get("channel"), "trading-signals"),
+            event=_coerce_str(pusher_raw.get("event"), "signal.received")
+        )
+
         triggers: list[ApiTriggerConfig] = []
         triggers_raw = api_raw.get("triggers", [])
         if isinstance(triggers_raw, list):
@@ -899,12 +927,13 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
                     )
                 )
 
-        api_cfg = ApiConfig(panel=panel_cfg, price=price_cfg, triggers=[*triggers, *expanded_triggers], levels=levels)
+        api_cfg = ApiConfig(panel=panel_cfg, price=price_cfg, pusher=pusher_cfg, triggers=[*triggers, *expanded_triggers], levels=levels)
 
     # Carrega estado da estratégia se existir
     strategy_state_raw = raw.get("strategy_state", {})
     strategy_state = StrategyState(
         enabled=_coerce_bool(strategy_state_raw.get("enabled"), False),
+        gale1_enabled=_coerce_bool(strategy_state_raw.get("gale1_enabled"), True),
         initial_stake=_coerce_float(strategy_state_raw.get("initial_stake"), 2.0),
         current_stake=_coerce_float(strategy_state_raw.get("current_stake"), 2.0),
         consecutive_losses=_coerce_int(strategy_state_raw.get("consecutive_losses"), 0),

@@ -2,9 +2,15 @@ Traceback (most recent call last):
   File "C:\projetos\robo\robo_opcoes_binarias\run_ui.pyw", line 36, in <module>
     raise SystemExit(main())
                      ~~~~^^
-  File "C:\projetos\robo\robo_opcoes_binarias\run_ui.pyw", line 20, in main
-    from robo_opcoes_binarias.ui import run_ui
-  File "C:\projetos\robo\robo_opcoes_binarias\robo_opcoes_binarias\ui.py", line 1406
-    else:
-         ^
-IndentationError: unindent does not match any outer indentation level
+  File "C:\projetos\robo\robo_opcoes_binarias\run_ui.pyw", line 22, in main
+    return int(run_ui(str(cfg)))
+               ~~~~~~^^^^^^^^^^
+  File "C:\projetos\robo\robo_opcoes_binarias\robo_opcoes_binarias\ui.py", line 3276, in run_ui
+    w = RoboManagerWindow(config_path=config_path)
+  File "C:\projetos\robo\robo_opcoes_binarias\robo_opcoes_binarias\ui.py", line 539, in __init__
+    self._build_tab_mt5()
+    ~~~~~~~~~~~~~~~~~~~^^
+  File "C:\projetos\robo\robo_opcoes_binarias\robo_opcoes_binarias\ui.py", line 1308, in _build_tab_mt5
+    self._btn_test_timer_roi.clicked.connect(self._test_timer_roi)
+    ^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'RoboManagerWindow' object has no attribute '_btn_test_timer_roi'. Did you mean: '_test_timer_roi'?
