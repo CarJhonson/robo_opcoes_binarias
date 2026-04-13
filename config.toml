@@ -81,15 +81,6 @@ invert_call_put_clicks = true
 roi = [82, 102, 1626, 742]
 asset_input_click = [216, 517]
 
-invest_click = [1842, 135]
-expiry_click = [1841, 187]
-expiry_option_click = [1716, 342]
-call_click = [1858, 409]
-put_click = [1854, 513]
-asset_search_click = [191, 128]
-asset_watchlist_click = [216, 517]
-asset_first_result_click = [450, 331]
-trading_history_click = [38, 211]
 restart_after_trade = false
 mt5_bridge_path = ""
 tesseract_cmd = "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
@@ -99,6 +90,17 @@ asset_name_roi = [160, 112, 118, 25]
 stake_value = 1.0
 timer_roi = [1131, 107, 129, 68]
 expiry_menu_roi = [1663, 177, 135, 308]
+invest_click = [1842, 135]
+expiry_click = [1841, 187]
+expiry_option_click = [1716, 342]
+call_click = [1858, 409]
+put_click = [1854, 513]
+options_plus_click = [1860, 287]
+asset_search_click = [191, 128]
+asset_watchlist_click = [216, 517]
+asset_first_result_click = [450, 331]
+trading_history_click = [38, 211]
+trading_history_roi = [83, 215, 242, 511]
 [gui.expiry_options]
 "300" = [1709, 284]
 
@@ -134,65 +136,9 @@ levels_poll_interval_seconds = 2.0
 
 [[api.levels]]
 enabled = true
-iq_symbol = "AUDCAD"
-api_symbol = "AUD/CAD"
-buy_price = 0.95033
-sell_price = 0.96776
-buy_condition = "touch"
-sell_condition = "touch"
-once = true
-cooldown_seconds = 5
-
-[[api.levels]]
-enabled = true
-iq_symbol = "AUDJPY"
-api_symbol = "AUD/JPY"
-buy_price = 110.241
-sell_price = 111.78
-buy_condition = "touch"
-sell_condition = "touch"
-once = true
-cooldown_seconds = 5
-
-[[api.levels]]
-enabled = true
-iq_symbol = "AUDUSD"
-api_symbol = "AUD/USD"
-buy_price = 0.69115
-sell_price = 0.70299
-buy_condition = "touch"
-sell_condition = "touch"
-once = true
-cooldown_seconds = 5
-
-[[api.levels]]
-enabled = true
-iq_symbol = "EURAUD"
-api_symbol = "EUR/AUD"
-buy_price = 1.64479
-sell_price = 1.66727
-buy_condition = "touch"
-sell_condition = "touch"
-once = true
-cooldown_seconds = 5
-
-[[api.levels]]
-enabled = true
-iq_symbol = "EURCAD"
-api_symbol = "EUR/CAD"
-buy_price = 1.5794
-sell_price = 1.5994
-buy_condition = "touch"
-sell_condition = "touch"
-once = true
-cooldown_seconds = 5
-
-[[api.levels]]
-enabled = true
-iq_symbol = "EURGBP"
-api_symbol = "EUR/GBP"
-buy_price = 0.86307
-sell_price = 0.86798
+iq_symbol = "EURJPY"
+api_symbol = "EUR/JPY"
+buy_price = 185.104
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
@@ -202,19 +148,19 @@ cooldown_seconds = 5
 enabled = true
 iq_symbol = "EURJPY"
 api_symbol = "EUR/JPY"
-buy_price = 183.192
-sell_price = 184.57
+buy_price = 185.783
+sell_price = 186.232
 buy_condition = "touch"
 sell_condition = "touch"
-once = true
+once = false
 cooldown_seconds = 5
 
 [[api.levels]]
 enabled = true
-iq_symbol = "EURNZD"
-api_symbol = "EUR/NZD"
-buy_price = 1.97517
-sell_price = 1.99872
+iq_symbol = "EURUSD"
+api_symbol = "EUR/USD"
+buy_price = 1.16744
+sell_price = 1.17088
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
@@ -224,8 +170,8 @@ cooldown_seconds = 5
 enabled = true
 iq_symbol = "EURUSD"
 api_symbol = "EUR/USD"
-buy_price = 1.15464
-sell_price = 1.16398
+buy_price = 1.16433
+sell_price = 1.17235
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
@@ -235,8 +181,8 @@ cooldown_seconds = 5
 enabled = true
 iq_symbol = "GBPAUD"
 api_symbol = "GBP/AUD"
-buy_price = 1.90562
-sell_price = 1.92694
+buy_price = 1.89307
+sell_price = 1.90786
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
@@ -244,10 +190,10 @@ cooldown_seconds = 5
 
 [[api.levels]]
 enabled = true
-iq_symbol = "GBPCAD"
-api_symbol = "GBP/CAD"
-buy_price = 1.82322
-sell_price = 1.84788
+iq_symbol = "GBPAUD"
+api_symbol = "GBP/AUD"
+buy_price = 1.89591
+sell_price = 1.90698
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
@@ -257,8 +203,8 @@ cooldown_seconds = 5
 enabled = true
 iq_symbol = "GBPCHF"
 api_symbol = "GBP/CHF"
-buy_price = 1.0487
-sell_price = 1.06243
+buy_price = 1.105993
+sell_price = 1.06246
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
@@ -266,10 +212,9 @@ cooldown_seconds = 5
 
 [[api.levels]]
 enabled = true
-iq_symbol = "GBPJPY"
-api_symbol = "GBP/JPY"
-buy_price = 211.597
-sell_price = 213.748
+iq_symbol = "GBPCHF"
+api_symbol = "GBP/CHF"
+buy_price = 1.05843
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
@@ -279,8 +224,8 @@ cooldown_seconds = 5
 enabled = true
 iq_symbol = "GBPNZD"
 api_symbol = "GBP/NZD"
-buy_price = 2.292231
-sell_price = 2.31006
+buy_price = 2.29063
+sell_price = 2.30025
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
@@ -288,10 +233,30 @@ cooldown_seconds = 5
 
 [[api.levels]]
 enabled = true
-iq_symbol = "GBPUSD"
-api_symbol = "GBP/USD"
-buy_price = 1.32519
-sell_price = 1.34457
+iq_symbol = "GBPNZD"
+api_symbol = "GBP/NZD"
+sell_price = 2.30621
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5
+
+[[api.levels]]
+enabled = true
+iq_symbol = "GBPNZD"
+api_symbol = "GBP/NZD"
+buy_price = 2.2889
+sell_price = 2.3034
+buy_condition = "touch"
+sell_condition = "touch"
+once = false
+cooldown_seconds = 5
+
+[[api.levels]]
+enabled = true
+iq_symbol = "NZDCAD"
+api_symbol = "NZD/CAD"
+buy_price = 0.80775
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
@@ -301,8 +266,8 @@ cooldown_seconds = 5
 enabled = true
 iq_symbol = "NZDCAD"
 api_symbol = "NZD/CAD"
-buy_price = 0.79251
-sell_price = 0.8068
+buy_price = 0.80124
+sell_price = 0.81146
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
@@ -310,14 +275,67 @@ cooldown_seconds = 5
 
 [[api.levels]]
 enabled = true
-iq_symbol = "USDCAD"
-api_symbol = "USD/CAD"
-buy_price = 1.37112
-sell_price = 1.3799
+iq_symbol = "NZDCAD"
+api_symbol = "NZD/CAD"
+buy_price = 0.80505
+sell_price = 0.81309
 buy_condition = "touch"
 sell_condition = "touch"
 once = true
 cooldown_seconds = 5
+
+[[api.levels]]
+enabled = true
+iq_symbol = "NZDCAD"
+api_symbol = "NZD/CAD"
+buy_price = 0.80664
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5
+
+[[api.levels]]
+enabled = true
+iq_symbol = "USDJPY"
+api_symbol = "USD/JPY"
+buy_price = 158.481
+sell_price = 159.688
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5
+
+[[api.levels]]
+enabled = true
+iq_symbol = "USDJPY"
+api_symbol = "USD/JPY"
+buy_price = 158.183
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5
+
+[[api.levels]]
+enabled = true
+iq_symbol = "USDJPY"
+api_symbol = "USD/JPY"
+buy_price = 157.897
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5
+
+[[api.levels]]
+enabled = true
+iq_symbol = "USDJPY"
+api_symbol = "USD/JPY"
+buy_price = 158.641
+sell_price = 159.311
+buy_condition = "touch"
+sell_condition = "touch"
+once = true
+cooldown_seconds = 5
+
 
 [strategy_state]
 
@@ -334,5 +352,6 @@ total_loss_sum = 0.0
 last_result = ""
 next_step_description = "Ciclo resetado - Primeira entrada"
 session_profit = 0.0
+first_half_hour_only = false
 [api.pusher]
 enabled = true

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -50,6 +52,97 @@ def _beep_result(result: str) -> None:
             time.sleep(0.12)
     except Exception:
         pass
+
+
+def _prompt_manual_result(trade_id: str, symbol: str, direction: str, timeout_seconds: float) -> str | None:
+    try:
+        import tkinter as tk
+    except Exception:
+        return None
+
+    try:
+        try:
+            if winsound is not None:
+                for _ in range(2):
+                    winsound.Beep(1600, 260)  # type: ignore[attr-defined]
+                    time.sleep(0.08)
+                    winsound.Beep(900, 260)  # type: ignore[attr-defined]
+                    time.sleep(0.08)
+            else:
+                for _ in range(4):
+                    print("\a", end="", flush=True)
+                    time.sleep(0.12)
+        except Exception:
+            pass
+
+        root = tk.Tk()
+        root.title("Confirmar resultado")
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+
+        msg = tk.Label(root, text=f"Trade sem resultado detectado.\n{symbol} {direction.upper()}\nID: {trade_id}")
+        msg.pack(padx=14, pady=(12, 8))
+
+        remain_var = tk.StringVar(value="")
+        remain_lbl = tk.Label(root, textvariable=remain_var)
+        remain_lbl.pack(padx=14, pady=(0, 10))
+
+        res: dict[str, str | None] = {"val": None}
+
+        btns = tk.Frame(root)
+        btns.pack(padx=14, pady=(0, 12))
+
+        def _set(v: str) -> None:
+            res["val"] = v
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+        tk.Button(btns, text="WIN", width=12, command=lambda: _set("win")).pack(side=tk.LEFT, padx=6)
+        tk.Button(btns, text="LOSS", width=12, command=lambda: _set("loss")).pack(side=tk.LEFT, padx=6)
+        tk.Button(btns, text="Ignorar", width=12, command=lambda: _set(None)).pack(side=tk.LEFT, padx=6)
+
+        start = time.monotonic()
+
+        def _tick() -> None:
+            rem = float(timeout_seconds) - float(time.monotonic() - start)
+            if rem <= 0:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                return
+            remain_var.set(f"Tempo para responder: {int(rem)}s")
+            try:
+                root.after(250, _tick)
+            except Exception:
+                pass
+
+        try:
+            root.after(0, _tick)
+        except Exception:
+            pass
+
+        try:
+            root.update_idletasks()
+            w = root.winfo_width()
+            h = root.winfo_height()
+            sw = root.winfo_screenwidth()
+            sh = root.winfo_screenheight()
+            x = int((sw - w) / 2)
+            y = int((sh - h) / 2)
+            root.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+
+        root.mainloop()
+        v = res.get("val")
+        return str(v) if v in ("win", "loss") else None
+    except Exception:
+        return None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -307,6 +400,7 @@ def main(argv: list[str] | None = None) -> int:
         recent_events_order: list[str] = []
         last_batch_signal_ts: float | None = None
         last_batch_set_at: float = 0.0
+        last_live_cfg = config
 
         def _clear_pending_signals():
             """Remove todos os arquivos de sinal pendentes para evitar trades atrasados."""
@@ -326,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
         asset_stage_delay = getattr(args, "asset_stage_delay", None)
 
         def process_signal(data: dict):
-            nonlocal last_license_check, pause_trading
+            nonlocal last_license_check, pause_trading, last_live_cfg
             
             # Verificação de licença a cada 5 minutos (300 segundos)
             now_ts = time.time()
@@ -385,6 +479,8 @@ def main(argv: list[str] | None = None) -> int:
                 return
 
             try:
+                orig_gui = bot._gui
+                gui_overridden = False
                 # Se o sinal vier do WebSocket (Nuvem), os dados podem estar dentro de 'signal'
                 if "signal" in data and isinstance(data["signal"], dict):
                     source_info = data.get("source", "cloud/websocket")
@@ -419,10 +515,32 @@ def main(argv: list[str] | None = None) -> int:
                     logger.warning("MT5 sinal: Dados inválidos ou direção não suportada: %s", data)
                     return
 
+                def _tf_to_expiry(tf: str) -> tuple[int, str] | None:
+                    s = str(tf or "").strip().lower()
+                    if not s:
+                        return None
+                    s = s.replace(" ", "")
+                    if s.startswith("m"):
+                        s = s[1:]
+                    if s.endswith("m"):
+                        s = s[:-1]
+                    try:
+                        n = int(float(s))
+                    except Exception:
+                        return None
+                    if n in (1, 5, 15):
+                        return int(n * 60), f"{n}M"
+                    return None
+
+                tf_raw = str(data.get("timeframe") or data.get("tf") or "").strip()
+
                 try:
                     now_epoch = float(time.time())
                     if sig_ts is not None:
-                        max_age = 30.0
+                        try:
+                            max_age = float(getattr(getattr(last_live_cfg, "gui", None), "signal_max_age_seconds", 20.0) or 20.0)
+                        except Exception:
+                            max_age = 20.0
                         if (now_epoch - float(sig_ts)) > float(max_age):
                             logger.warning(
                                 "MT5 sinal IGNORADO: sinal expirado (age=%.1fs > %.1fs): %s %s ts=%s",
@@ -451,11 +569,59 @@ def main(argv: list[str] | None = None) -> int:
                 live_cfg = None
                 try:
                     live_cfg = load_config(args.config)
+                    if live_cfg is not None:
+                        last_live_cfg = live_cfg
                 except Exception:
                     live_cfg = None
-                if live_cfg is not None:
+
+                cfg_use = live_cfg or last_live_cfg or config
+
+                if cfg_use is not None:
                     try:
-                        st_live = live_cfg.strategy_state
+                        pref = str(getattr(cfg_use.strategy_state, "timeframe_preference", "auto") or "auto").lower()
+                        pick = None
+                        if pref == "auto":
+                            pick = _tf_to_expiry(tf_raw)
+                        elif pref in ("m1", "m5", "m15"):
+                            pick = _tf_to_expiry(pref)
+                        if pick is not None:
+                            secs, label = pick
+                            bot._gui = dataclasses.replace(
+                                bot._gui,
+                                expiry_seconds=int(secs),
+                                expiry_label=str(label),
+                                expiry_auto_select=True,
+                            )
+                            gui_overridden = True
+                            logger.info(
+                                "MT5: tempo da operação=%s -> expiração=%ss (%s)",
+                                (pref if pref != "auto" else tf_raw or "-"),
+                                int(secs),
+                                str(label),
+                            )
+                        else:
+                            logger.info(
+                                "MT5: tempo da operação=%s (timeframe_sinal=%s) -> mantendo expiração atual (%ss)",
+                                str(pref),
+                                (tf_raw or "-"),
+                                int(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0),
+                            )
+                    except Exception:
+                        pass
+                    try:
+                        st_live2 = cfg_use.strategy_state
+                        if bool(getattr(st_live2, "first_half_hour_only", False)):
+                            now_min = int(datetime.datetime.now().minute)
+                            if now_min >= 30:
+                                logger.warning(
+                                    "MT5 sinal IGNORADO: filtro 30min/h ativo (minuto=%d).", int(now_min)
+                                )
+                                _clear_pending_signals()
+                                return
+                    except Exception:
+                        pass
+                    try:
+                        st_live = cfg_use.strategy_state
                         prof = float(st_live.session_profit)
                         stop_win = st_live.stop_win_target
                         stop_loss = st_live.stop_loss_target
@@ -520,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 if action != "arm":
                     # 1. Tenta ler o horário de término no menu de expiração
-                    finish_time = bot._find_expiry_finish_time(config.gui)
+                    finish_time = bot._find_expiry_finish_time(bot._gui)
                     
                     # Executa o Trade
                     stake_used = None
@@ -546,150 +712,200 @@ def main(argv: list[str] | None = None) -> int:
                         except Exception:
                             pass
 
-                    stake_used = float(bot._execute_trade(direction))
+                    try:
+                        stake_used = float(bot._execute_trade(direction))
+                    except RuntimeError as e:
+                        if "expiry_option_unavailable:" in str(e):
+                            reason = str(e).strip()
+                            logger.warning(
+                                "MT5 sinal IGNORADO: não foi possível selecionar a expiração (%s). Trade cancelado.",
+                                reason,
+                            )
+                            try:
+                                bot._panel_emit(
+                                    "trade_result",
+                                    {
+                                        "trade_id": trade_id,
+                                        "iq_symbol": symbol,
+                                        "direction": direction,
+                                        "result": "cancelled",
+                                        "is_gale": False,
+                                        "status": f"cancelado / {reason}",
+                                        "lucro": 0.0,
+                                    },
+                                )
+                            except Exception:
+                                pass
+                            _clear_pending_signals()
+                            return
+                        raise
                     trade_open_dt = datetime.datetime.now()
                     
                     # 2. Busca ativa por Balão ou Cronômetro Vermelho
                     logger.info("MT5: Iniciando monitoramento IMEDIATO (Balão/Top Timer)...")
                     
                     result = None
-                    start_wait = time.time()
+                    start_wait = time.monotonic()
                     attempt = 0
                     timer_was_red = False
-                    expected_dur = int(getattr(getattr(config, "gui", None), "expiry_seconds", 0) or 0)
+                    expected_dur = int(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0)
                     if expected_dur <= 0:
                         expected_dur = int(getattr(config, "order_duration_seconds", 0) or 0)
                     if expected_dur <= 0:
                         expected_dur = 300
-                    expected_end_dt = None
-                    seconds_to_end = None
-                    try:
-                        if finish_time:
-                            h_f, m_f = map(int, str(finish_time).split(":")[:2])
-                            now_dt = datetime.datetime.now()
-                            end_dt = now_dt.replace(hour=h_f, minute=m_f, second=0, microsecond=0)
-                            if end_dt > now_dt + datetime.timedelta(minutes=1):
-                                end_dt -= datetime.timedelta(days=1)
-                            if end_dt < now_dt - datetime.timedelta(minutes=30):
-                                end_dt += datetime.timedelta(days=1)
-                            raw_secs = float((end_dt - now_dt).total_seconds())
-                            # Só confia no horário OCR se ele estiver no futuro e fizer sentido para a duração esperada
-                            min_plausible = max(15.0, float(expected_dur) * 0.5)
-                            if min_plausible <= raw_secs <= float(expected_dur + 240):
-                                expected_end_dt = end_dt
-                                seconds_to_end = raw_secs
-                    except Exception:
-                        expected_end_dt = None
-                        seconds_to_end = None
-
-                    base_gate = float(expected_dur)
-                    if seconds_to_end is not None:
-                        base_gate = min(float(expected_dur), float(seconds_to_end))
-                    # Só começa a usar o "cronômetro vermelho" perto do fim para evitar falso positivo
-                    min_end_gate = max(20, int(base_gate * 0.75))
-                    visual_gate = max(10, int(base_gate * 0.60))
-                    max_wait = int(max(300, min(900, expected_dur + 240)))
-                    if seconds_to_end is not None:
-                        max_wait = int(max(120, min(900, seconds_to_end + 240)))
+                    grace_after_expiry = 120
+                    max_wait = int(max(120, min(1800, expected_dur + grace_after_expiry)))
                     end_deadline = float(start_wait) + float(max_wait)
+                    last_timer_txt = None
+                    red_hits = 0
+                    red_lost_hits = 0
+                    red_started_at = 0.0
+                    result_phase_started_at = 0.0
+                    result_phase = False
+                    last_status_log_at = 0.0
                     
-                    while time.time() < end_deadline:
+                    while time.monotonic() < end_deadline:
                         attempt += 1
                         
                         # NOVO: Ping do cronômetro no console (se ROI configurado)
                         timer_txt = bot._read_timer_text()
-                        if timer_txt:
+                        if timer_txt and timer_txt != last_timer_txt:
+                            last_timer_txt = timer_txt
                             logger.info("MT5: Cronômetro detectado: %s", timer_txt)
+                        elapsed = time.monotonic() - start_wait
 
-                        now_dt = datetime.datetime.now()
-                        if expected_end_dt is not None:
-                            secs_left = float((expected_end_dt - now_dt).total_seconds())
-                            if now_dt < (expected_end_dt + datetime.timedelta(seconds=8)):
-                                if attempt % 5 == 0:
-                                    logger.info("MT5: Aguardando expiração... (faltam ~%ds)", max(0, int(secs_left)))
-                                time.sleep(2.0)
-                                continue
-
-                        elapsed = time.time() - start_wait
-                        if expected_end_dt is None and elapsed < float(visual_gate):
-                            if attempt % 5 == 0:
-                                logger.info("MT5: Aguardando janela de checagem do balão... (%ds decorridos)", int(elapsed))
-                            time.sleep(2.0)
-                            continue
-
-                        # 2.1. Tenta detecção visual do Balão (Prioridade 1)
-                        visual_res = bot._detect_visual_result(config.gui)
-                        if visual_res:
-                            logger.info("MT5: Balão detectado (%s) na tentativa %d.", visual_res.upper(), attempt)
-                            result = visual_res
-                            break
-                        
-                        if elapsed >= float(min_end_gate):
-                            is_red = bot._detect_top_timer_is_red()
-                            if is_red:
+                        try:
+                            is_red = bool(bot._detect_top_timer_is_red())
+                        except Exception:
+                            is_red = False
+                        if is_red:
+                            red_hits += 1
+                            red_lost_hits = 0
+                            if (not timer_was_red) and red_hits >= 2:
                                 timer_was_red = True
+                                if red_started_at <= 0.0:
+                                    red_started_at = float(time.monotonic())
                                 logger.info("MT5: Cronômetro superior está VERMELHO (contagem regressiva).")
-                            if timer_was_red and not is_red:
-                                logger.info("MT5: Cronômetro vermelho sumiu. Buscando resultado...")
-                                time.sleep(2.0)
-                                visual_res2 = bot._detect_visual_result(config.gui)
-                                if visual_res2:
-                                    result = visual_res2
-                                    break
+                        else:
+                            red_hits = 0
+                            if timer_was_red:
+                                red_lost_hits += 1
+                        red_ready = bool(timer_was_red) and (red_started_at > 0.0) and ((time.monotonic() - float(red_started_at)) >= 30.0)
+                        trade_over = elapsed >= float(expected_dur)
+                        if (not result_phase) and (time.monotonic() - float(last_status_log_at)) >= 30.0:
+                            last_status_log_at = float(time.monotonic())
+                            rem = max(0, int(float(expected_dur) - float(elapsed)))
+                            if timer_was_red and red_started_at > 0.0 and (not red_ready):
+                                waited = max(0, int(time.monotonic() - float(red_started_at)))
+                                logger.info(
+                                    "MT5: Vermelho detectado. Aguardando janela mínima (30s). waited=%ds faltam=%ds p/ habilitar verificação.",
+                                    int(waited),
+                                    max(0, 30 - int(waited)),
+                                )
+                            elif not timer_was_red:
+                                logger.info("MT5: Aguardando cronômetro ficar vermelho... faltam~%ds p/ expiração.", int(rem))
+                        if (not result_phase) and (red_ready or trade_over):
+                            result_phase = True
+                            result_phase_started_at = float(time.monotonic())
+                            if trade_over and (not timer_was_red):
+                                logger.warning(
+                                    "MT5: Tempo máximo do trade atingido (expiração=%ds) sem detectar cronômetro vermelho. Iniciando verificação de resultado...",
+                                    int(expected_dur),
+                                )
+                            else:
+                                logger.info("MT5: Janela de verificação habilitada (vermelho>=30s ou expiração atingida).")
 
-                        if expected_end_dt is None and elapsed >= float(expected_dur + 8) and (attempt % 5 == 0):
-                            res_try = bot._detect_visual_result(config.gui)
-                            if res_try:
-                                result = res_try
+                        if result_phase:
+                            visual_res = bot._detect_visual_result(bot._gui)
+                            if visual_res:
+                                logger.info("MT5: Balão detectado (%s) na tentativa %d.", visual_res.upper(), attempt)
+                                result = visual_res
+                                break
+                            if (time.monotonic() - float(result_phase_started_at)) >= 70.0:
                                 break
                         
                         if attempt % 5 == 0:
-                            logger.info("MT5: Monitorando trade... (%ds decorridos)", int(time.time() - start_wait))
+                            logger.info("MT5: Monitorando trade... (%ds decorridos)", int(time.monotonic() - start_wait))
                             
-                        sleep_s = 2.0 if (expected_end_dt is not None or elapsed >= float(visual_gate)) else 10.0
+                        if result_phase:
+                            sleep_s = 1.0
+                        elif timer_was_red or is_red:
+                            sleep_s = 1.0
+                        else:
+                            sleep_s = 2.0
                         time.sleep(float(sleep_s))
 
                     if not result:
                         try:
                             tag = f"{trade_id}_t{int(time.time())}"
-                            res_dbg = bot._detect_result_balloon_cv_only(config.gui, debug_tag=tag)
+                            res_dbg = bot._detect_result_balloon_cv_only(bot._gui, debug_tag=tag)
                             if res_dbg:
                                 result = res_dbg
                         except Exception:
                             pass
+
                     if not result:
                         try:
-                            result = bot._detect_result_from_history(
-                                config.gui, symbol, retries=12, delay_seconds=1.0, min_trade_dt=trade_open_dt
-                            )
+                            g = bot._gui
+                            hist_roi = getattr(g, "trading_history_roi", None)
+                            if g.trading_history_click is not None and hist_roi is not None:
+                                tag = f"{trade_id}_hist_t{int(time.time())}"
+                                hist = bot._detect_last_trade_from_history_roi(g, debug_tag=tag)
+                                if isinstance(hist, dict):
+                                    rr = str(hist.get("result") or "").strip().lower()
+                                    txt = str(hist.get("text") or "").upper()
+                                    sym_norm = re.sub(r"[^A-Z0-9]", "", str(symbol or "").upper())
+                                    if rr in ("win", "loss") and (not sym_norm or sym_norm in txt):
+                                        logger.info("MT5: Resultado via histórico (%s).", rr.upper())
+                                        result = rr
+                                    else:
+                                        logger.warning("MT5: Histórico não confirmou resultado (result=%s sym_ok=%s).", rr, bool(sym_norm and sym_norm in txt))
                         except Exception:
-                            result = None
+                            pass
+
+                    if not result:
+                        try:
+                            g = bot._gui
+                            if bool(getattr(g, "manual_result_prompt_enabled", True)):
+                                timeout_s = float(getattr(g, "manual_result_prompt_timeout_seconds", 120.0) or 120.0)
+                                logger.warning(
+                                    "MT5: Resultado não confirmado. Aguardando confirmação manual (até %.0fs)...",
+                                    float(timeout_s),
+                                )
+                                manual = _prompt_manual_result(trade_id, symbol, direction, timeout_s)
+                                if manual in ("win", "loss"):
+                                    result = manual
+                        except Exception:
+                            pass
 
                     if result:
                         _beep_result(result)
                         bot._update_strategy_after_result(result, stake_used=float(stake_used))
-                        
-                        # --- REPORTA AO PAINEL (TRADE INICIAL) ---
+
                         from .config import load_config
+
                         updated_cfg = load_config(args.config)
                         st = updated_cfg.strategy_state
-                        
+
                         used = float(stake_used) if stake_used is not None else float(st.current_stake)
                         pr = payout_rate if payout_rate is not None else float(updated_cfg.payout or 0.85)
                         profit_val = (float(used) * float(pr)) if result == "win" else -float(used)
-                        
-                        bot._panel_emit("trade_result", {
-                            "trade_id": trade_id,
-                            "iq_symbol": symbol,
-                            "direction": direction,
-                            "result": result,
-                            "is_gale": False,
-                            "status": "fechado / " + result.lower(),
-                            "lucro": profit_val,
-                            "session_profit": st.session_profit,
-                            "stop_win": st.stop_win_target,
-                            "stop_loss": st.stop_loss_target
-                        })
+
+                        bot._panel_emit(
+                            "trade_result",
+                            {
+                                "trade_id": trade_id,
+                                "iq_symbol": symbol,
+                                "direction": direction,
+                                "result": result,
+                                "is_gale": False,
+                                "status": "fechado / " + result.lower(),
+                                "lucro": profit_val,
+                                "session_profit": st.session_profit,
+                                "stop_win": st.stop_win_target,
+                                "stop_loss": st.stop_loss_target,
+                            },
+                        )
 
                         try:
                             prof = float(st.session_profit)
@@ -704,8 +920,7 @@ def main(argv: list[str] | None = None) -> int:
                                 return
                         except Exception:
                             pass
-                        
-                        # Lógica de Re-entrada (Gale 1) se for LOSS
+
                         if result == "loss":
                             try:
                                 live_cfg_after = load_config(args.config)
@@ -719,32 +934,22 @@ def main(argv: list[str] | None = None) -> int:
                                 return
 
                             logger.info("MT5: LOSS confirmado. Executando Re-entrada (Gale 1)...")
+                            logger.info("MT5 (Gale): mantendo ativo atual (sem reabrir) para Re-entrada.")
 
-                            try:
-                                ok_open = bot._open_asset(symbol, step_delay_seconds=asset_step_delay, stage_delay_seconds=asset_stage_delay)
-                                if not ok_open:
-                                    logger.warning("MT5 (Gale): não foi possível reabrir o ativo para Re-entrada: %s", symbol)
-                                    pause_trading = True
-                                    return
-                            except Exception:
-                                logger.exception("MT5 (Gale): falha ao reabrir o ativo para Re-entrada: %s", symbol)
-                                pause_trading = True
-                                return
-                            
-                            # Tenta ler o horário de término para o Gale 1
-                            finish_time_gale = bot._find_expiry_finish_time(config.gui)
-                            
-                            # --- REPORTA ABERTURA DO GALE AO PAINEL ---
-                            bot._panel_emit("trade_opened", {
-                                "trade_id": trade_id,
-                                "iq_symbol": symbol,
-                                "direction": direction,
-                                "status": "gale 1",
-                                "is_gale": True,
-                                "gale_step": 1
-                            })
+                            finish_time_gale = bot._find_expiry_finish_time(bot._gui)
 
-                            # Executa o Gale 1
+                            bot._panel_emit(
+                                "trade_opened",
+                                {
+                                    "trade_id": trade_id,
+                                    "iq_symbol": symbol,
+                                    "direction": direction,
+                                    "status": "gale 1",
+                                    "is_gale": True,
+                                    "gale_step": 1,
+                                },
+                            )
+
                             stake_gale_used = float(stake_used) if stake_used is not None else None
                             payout_gale = None
                             try:
@@ -761,153 +966,261 @@ def main(argv: list[str] | None = None) -> int:
                                     stake_gale_used = float(live_cfg_g.gui.stake_value) if live_cfg_g is not None else None
                                 except Exception:
                                     stake_gale_used = None
-                            stake_gale_used = float(bot._execute_trade(direction, stake_override=stake_gale_used))
+                            try:
+                                stake_gale_used = float(bot._execute_trade(direction, stake_override=stake_gale_used))
+                            except RuntimeError as e:
+                                if "expiry_option_unavailable:" in str(e):
+                                    reason = str(e).strip()
+                                    logger.warning(
+                                        "MT5 (Gale) CANCELADO: não foi possível selecionar a expiração (%s).",
+                                        reason,
+                                    )
+                                    try:
+                                        bot._panel_emit(
+                                            "trade_result",
+                                            {
+                                                "trade_id": trade_id,
+                                                "iq_symbol": symbol,
+                                                "direction": direction,
+                                                "result": "cancelled",
+                                                "is_gale": True,
+                                                "gale_step": 1,
+                                                "status": f"cancelado / {reason}",
+                                                "lucro": 0.0,
+                                            },
+                                        )
+                                    except Exception:
+                                        pass
+                                    _clear_pending_signals()
+                                    return
+                                raise
                             trade_open_dt_gale = datetime.datetime.now()
-                            
-                            # Polling para o Gale também (Máx 5 min)
-                            logger.info("MT5 (Gale): Iniciando busca ativa IMEDIATA de resultado (Balão/Top Timer)...")
+
+                            logger.info(
+                                "MT5 (Gale): Iniciando busca ativa IMEDIATA de resultado (Balão/Top Timer)..."
+                            )
                             final_res = None
-                            start_wait_gale = time.time()
+                            start_wait_gale = time.monotonic()
                             attempt_gale = 0
                             timer_was_red_gale = False
-                            expected_dur_gale = int(getattr(getattr(config, "gui", None), "expiry_seconds", 0) or 0)
+                            expected_dur_gale = int(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0)
                             if expected_dur_gale <= 0:
                                 expected_dur_gale = int(getattr(config, "order_duration_seconds", 0) or 0)
                             if expected_dur_gale <= 0:
                                 expected_dur_gale = 300
-                            expected_end_dt_gale = None
-                            seconds_to_end_gale = None
-                            try:
-                                if finish_time_gale:
-                                    h_f, m_f = map(int, str(finish_time_gale).split(":")[:2])
-                                    now_dt = datetime.datetime.now()
-                                    end_dt = now_dt.replace(hour=h_f, minute=m_f, second=0, microsecond=0)
-                                    if end_dt > now_dt + datetime.timedelta(minutes=1):
-                                        end_dt -= datetime.timedelta(days=1)
-                                    if end_dt < now_dt - datetime.timedelta(minutes=30):
-                                        end_dt += datetime.timedelta(days=1)
-                                    raw_secs = float((end_dt - now_dt).total_seconds())
-                                    min_plausible = max(15.0, float(expected_dur_gale) * 0.5)
-                                    if min_plausible <= raw_secs <= float(expected_dur_gale + 240):
-                                        expected_end_dt_gale = end_dt
-                                        seconds_to_end_gale = raw_secs
-                            except Exception:
-                                expected_end_dt_gale = None
-                                seconds_to_end_gale = None
-
-                            base_gate_gale = float(expected_dur_gale)
-                            if seconds_to_end_gale is not None:
-                                base_gate_gale = min(float(expected_dur_gale), float(seconds_to_end_gale))
-                            min_end_gate_gale = max(20, int(base_gate_gale * 0.75))
-                            visual_gate_gale = max(10, int(base_gate_gale * 0.60))
-                            max_wait_gale = int(max(300, min(900, expected_dur_gale + 240)))
-                            if seconds_to_end_gale is not None:
-                                max_wait_gale = int(max(120, min(900, seconds_to_end_gale + 240)))
+                            grace_after_expiry_gale = 120
+                            max_wait_gale = int(max(120, min(1800, expected_dur_gale + grace_after_expiry_gale)))
                             end_deadline_gale = float(start_wait_gale) + float(max_wait_gale)
-                            
-                            while time.time() < end_deadline_gale:
+                            red_hits_gale = 0
+                            red_lost_hits_gale = 0
+                            red_started_at_gale = 0.0
+                            result_phase_started_at_gale = 0.0
+                            result_phase_gale = False
+                            last_status_log_at_gale = 0.0
+
+                            while time.monotonic() < end_deadline_gale:
                                 attempt_gale += 1
-                                
-                                # NOVO: Ping do cronômetro no console
+
                                 timer_txt = bot._read_timer_text()
                                 if timer_txt:
                                     logger.info("MT5 (Gale): Cronômetro detectado: %s", timer_txt)
+                                elapsed_gale = time.monotonic() - start_wait_gale
 
-                                now_dt = datetime.datetime.now()
-                                if expected_end_dt_gale is not None:
-                                    secs_left = float((expected_end_dt_gale - now_dt).total_seconds())
-                                    if secs_left > 10.0:
-                                        if attempt_gale % 5 == 0:
-                                            logger.info("MT5 (Gale): Aguardando expiração... (faltam ~%ds)", int(secs_left))
-                                        time.sleep(5.0 if secs_left > 25.0 else 2.0)
-                                        continue
-
-                                elapsed_gale = time.time() - start_wait_gale
-                                if expected_end_dt_gale is None and elapsed_gale < float(visual_gate_gale):
-                                    if attempt_gale % 5 == 0:
-                                        logger.info(
-                                            "MT5 (Gale): Aguardando janela de checagem do balão... (%ds decorridos)",
-                                            int(elapsed_gale),
-                                        )
-                                    time.sleep(2.0)
-                                    continue
-
-                                visual_res_gale = bot._detect_visual_result(config.gui)
-                                if visual_res_gale:
-                                    logger.info("MT5 (Gale): Balão detectado (%s) na tentativa %d.", visual_res_gale.upper(), attempt_gale)
-                                    final_res = visual_res_gale
-                                    break
-                                
-                                if elapsed_gale >= float(min_end_gate_gale):
-                                    is_red_gale = bot._detect_top_timer_is_red()
-                                    if is_red_gale:
+                                try:
+                                    is_red_gale = bool(bot._detect_top_timer_is_red())
+                                except Exception:
+                                    is_red_gale = False
+                                if is_red_gale:
+                                    red_hits_gale += 1
+                                    red_lost_hits_gale = 0
+                                    if (not timer_was_red_gale) and red_hits_gale >= 2:
                                         timer_was_red_gale = True
+                                        if red_started_at_gale <= 0.0:
+                                            red_started_at_gale = float(time.monotonic())
                                         logger.info("MT5 (Gale): Cronômetro superior está VERMELHO.")
-                                    if timer_was_red_gale and not is_red_gale:
-                                        logger.info("MT5 (Gale): Cronômetro vermelho sumiu. Buscando resultado...")
-                                        time.sleep(2.0)
-                                        visual_res_gale2 = bot._detect_visual_result(config.gui)
-                                        if visual_res_gale2:
-                                            final_res = visual_res_gale2
-                                            break
+                                else:
+                                    red_hits_gale = 0
+                                    if timer_was_red_gale:
+                                        red_lost_hits_gale += 1
+                                red_ready_gale = bool(timer_was_red_gale) and (red_started_at_gale > 0.0) and (
+                                    (time.monotonic() - float(red_started_at_gale)) >= 30.0
+                                )
+                                trade_over_gale = elapsed_gale >= float(expected_dur_gale)
+                                if (not result_phase_gale) and (time.monotonic() - float(last_status_log_at_gale)) >= 30.0:
+                                    last_status_log_at_gale = float(time.monotonic())
+                                    rem = max(0, int(float(expected_dur_gale) - float(elapsed_gale)))
+                                    if timer_was_red_gale and red_started_at_gale > 0.0 and (not red_ready_gale):
+                                        waited = max(0, int(time.monotonic() - float(red_started_at_gale)))
+                                        logger.info(
+                                            "MT5 (Gale): Vermelho detectado. Aguardando janela mínima (30s). waited=%ds faltam=%ds p/ habilitar verificação.",
+                                            int(waited),
+                                            max(0, 30 - int(waited)),
+                                        )
+                                    elif not timer_was_red_gale:
+                                        logger.info("MT5 (Gale): Aguardando cronômetro ficar vermelho... faltam~%ds p/ expiração.", int(rem))
+                                if (not result_phase_gale) and (red_ready_gale or trade_over_gale):
+                                    result_phase_gale = True
+                                    result_phase_started_at_gale = float(time.monotonic())
+                                    if trade_over_gale and (not timer_was_red_gale):
+                                        logger.warning(
+                                            "MT5 (Gale): Tempo máximo do trade atingido (expiração=%ds) sem detectar cronômetro vermelho. Iniciando verificação de resultado...",
+                                            int(expected_dur_gale),
+                                        )
+                                    else:
+                                        logger.info("MT5 (Gale): Janela de verificação habilitada (vermelho>=30s ou expiração atingida).")
 
-                                if expected_end_dt_gale is None and elapsed_gale >= float(expected_dur_gale + 8) and (attempt_gale % 5 == 0):
-                                    res_try = bot._detect_visual_result(config.gui)
-                                    if res_try:
-                                        final_res = res_try
+                                if result_phase_gale:
+                                    visual_res_gale = bot._detect_visual_result(bot._gui)
+                                    if visual_res_gale:
+                                        logger.info(
+                                            "MT5 (Gale): Balão detectado (%s) na tentativa %d.",
+                                            visual_res_gale.upper(),
+                                            attempt_gale,
+                                        )
+                                        final_res = visual_res_gale
                                         break
-                                
-                                sleep_s = 2.0 if (expected_end_dt_gale is not None or elapsed_gale >= float(visual_gate_gale)) else 10.0
+                                    if (time.monotonic() - float(result_phase_started_at_gale)) >= 70.0:
+                                        break
+
+                                if result_phase_gale:
+                                    sleep_s = 1.0
+                                elif timer_was_red_gale or is_red_gale:
+                                    sleep_s = 1.0
+                                else:
+                                    sleep_s = 2.0
                                 time.sleep(float(sleep_s))
-                                
+
                             if not final_res:
                                 try:
                                     tag = f"{trade_id}_g1_t{int(time.time())}"
-                                    res_dbg = bot._detect_result_balloon_cv_only(config.gui, debug_tag=tag)
+                                    res_dbg = bot._detect_result_balloon_cv_only(bot._gui, debug_tag=tag)
                                     if res_dbg:
                                         final_res = res_dbg
                                 except Exception:
                                     pass
+
                             if not final_res:
                                 try:
-                                    final_res = bot._detect_result_from_history(
-                                        config.gui, symbol, retries=12, delay_seconds=1.0, min_trade_dt=trade_open_dt_gale
-                                    )
+                                    g = bot._gui
+                                    hist_roi = getattr(g, "trading_history_roi", None)
+                                    if g.trading_history_click is not None and hist_roi is not None:
+                                        tag = f"{trade_id}_g1_hist_t{int(time.time())}"
+                                        hist = bot._detect_last_trade_from_history_roi(g, debug_tag=tag)
+                                        if isinstance(hist, dict):
+                                            rr = str(hist.get("result") or "").strip().lower()
+                                            txt = str(hist.get("text") or "").upper()
+                                            sym_norm = re.sub(r"[^A-Z0-9]", "", str(symbol or "").upper())
+                                            if rr in ("win", "loss") and (not sym_norm or sym_norm in txt):
+                                                logger.info("MT5 (Gale): Resultado via histórico (%s).", rr.upper())
+                                                final_res = rr
+                                            else:
+                                                logger.warning(
+                                                    "MT5 (Gale): Histórico não confirmou resultado (result=%s sym_ok=%s).",
+                                                    rr,
+                                                    bool(sym_norm and sym_norm in txt),
+                                                )
                                 except Exception:
-                                    final_res = None
+                                    pass
+
+                            if not final_res:
+                                try:
+                                    g = bot._gui
+                                    if bool(getattr(g, "manual_result_prompt_enabled", True)):
+                                        timeout_s = float(
+                                            getattr(g, "manual_result_prompt_timeout_seconds", 120.0) or 120.0
+                                        )
+                                        logger.warning(
+                                            "MT5 (Gale): Resultado não confirmado. Aguardando confirmação manual (até %.0fs)...",
+                                            float(timeout_s),
+                                        )
+                                        manual = _prompt_manual_result(trade_id, symbol, direction, timeout_s)
+                                        if manual in ("win", "loss"):
+                                            final_res = manual
+                                except Exception:
+                                    pass
 
                             if final_res:
                                 _beep_result(final_res)
                                 bot._update_strategy_after_result(final_res, stake_used=float(stake_gale_used))
-                                
-                                # --- REPORTA AO PAINEL (GALE 1) ---
-                                from .config import load_config
+
                                 updated_cfg = load_config(args.config)
                                 st = updated_cfg.strategy_state
-                                
-                                used_g = float(stake_gale_used) if stake_gale_used is not None else float(st.current_stake)
+
+                                used_g = (
+                                    float(stake_gale_used)
+                                    if stake_gale_used is not None
+                                    else float(st.current_stake)
+                                )
                                 pr_g = payout_gale if payout_gale is not None else float(updated_cfg.payout or 0.85)
                                 profit_gale = (float(used_g) * float(pr_g)) if final_res == "win" else -float(used_g)
-                                
-                                bot._panel_emit("trade_result", {
+
+                                bot._panel_emit(
+                                    "trade_result",
+                                    {
+                                        "trade_id": trade_id,
+                                        "iq_symbol": symbol,
+                                        "direction": direction,
+                                        "result": final_res,
+                                        "is_gale": True,
+                                        "gale_step": 1,
+                                        "status": "fechado / " + final_res.lower(),
+                                        "lucro": profit_gale,
+                                        "session_profit": st.session_profit,
+                                        "stop_win": st.stop_win_target,
+                                        "stop_loss": st.stop_loss_target,
+                                    },
+                                )
+                            else:
+                                try:
+                                    updated_cfg = load_config(args.config)
+                                    st = updated_cfg.strategy_state
+                                    bot._panel_emit(
+                                        "trade_result",
+                                        {
+                                            "trade_id": trade_id,
+                                            "iq_symbol": symbol,
+                                            "direction": direction,
+                                            "result": "unknown",
+                                            "is_gale": True,
+                                            "gale_step": 1,
+                                            "status": "fechado / unknown",
+                                            "lucro": 0.0,
+                                            "session_profit": st.session_profit,
+                                            "stop_win": st.stop_win_target,
+                                            "stop_loss": st.stop_loss_target,
+                                        },
+                                    )
+                                except Exception:
+                                    pass
+                                logger.warning(
+                                    "MT5 (Gale): Resultado não confirmado. Gale ignorado e robô liberado para novos sinais."
+                                )
+                    else:
+                        try:
+                            from .config import load_config
+
+                            updated_cfg = load_config(args.config)
+                            st = updated_cfg.strategy_state
+                            bot._panel_emit(
+                                "trade_result",
+                                {
                                     "trade_id": trade_id,
                                     "iq_symbol": symbol,
                                     "direction": direction,
-                                    "result": final_res,
-                                    "is_gale": True,
-                                    "gale_step": 1,
-                                    "status": "fechado / " + final_res.lower(),
-                                    "lucro": profit_gale,
+                                    "result": "unknown",
+                                    "is_gale": False,
+                                    "status": "fechado / unknown",
+                                    "lucro": 0.0,
                                     "session_profit": st.session_profit,
                                     "stop_win": st.stop_win_target,
-                                    "stop_loss": st.stop_loss_target
-                                })
-                            else:
-                                pause_trading = True
-                                logger.error("MT5 (Gale): Resultado não confirmado. Pausando para evitar novos trades.")
-                    else:
-                        pause_trading = True
-                        logger.warning("MT5: Não foi possível confirmar o resultado (Balão) após 5 minutos.")
+                                    "stop_loss": st.stop_loss_target,
+                                },
+                            )
+                        except Exception:
+                            pass
+                        logger.warning(
+                            "MT5: Resultado não confirmado. Trade ignorado e robô liberado para novos sinais."
+                        )
                 
                 # FIM DO CICLO: Limpa qualquer sinal que tenha chegado durante a operação
                 _clear_pending_signals()
@@ -917,6 +1230,11 @@ def main(argv: list[str] | None = None) -> int:
                 # Em caso de erro, também limpa para não entrar em loop de erro com o mesmo sinal
                 _clear_pending_signals()
             finally:
+                try:
+                    if gui_overridden:
+                        bot._gui = orig_gui
+                except Exception:
+                    pass
                 # O release só acontece aqui, garantindo que o robô ignore sinais 
                 # durante todo o processo (incluindo leitura do histórico)
                 trade_lock.release()
@@ -1312,8 +1630,9 @@ def main(argv: list[str] | None = None) -> int:
                                     if end_dt < now_dt - datetime.timedelta(minutes=30):
                                         end_dt += datetime.timedelta(days=1)
                                     raw_secs = float((end_dt - now_dt).total_seconds())
-                                    min_plausible = max(15.0, float(expected_dur) * 0.5)
-                                    if min_plausible <= raw_secs <= float(expected_dur + 240):
+                                    min_plausible = 2.0
+                                    max_plausible = float(expected_dur) + 900.0
+                                    if min_plausible <= raw_secs <= max_plausible:
                                         expected_end_dt = end_dt
                                         seconds_to_end = raw_secs
                             except Exception:
@@ -1324,10 +1643,16 @@ def main(argv: list[str] | None = None) -> int:
                             if seconds_to_end is not None:
                                 base_gate = min(float(expected_dur), float(seconds_to_end))
                             min_end_gate = max(20, int(base_gate * 0.75))
-                            max_wait = int(max(300, min(900, expected_dur + 240)))
+                            grace_after_expiry = 15
+                            max_wait = int(max(120, min(900, expected_dur + grace_after_expiry)))
                             if seconds_to_end is not None:
-                                max_wait = int(max(120, min(900, seconds_to_end + 240)))
+                                max_wait = int(max(120, min(900, seconds_to_end + grace_after_expiry)))
                             end_deadline = float(start_wait) + float(max_wait)
+                            zero_hits = 0
+                            last_zero_hit_at = 0.0
+                            red_hits = 0
+                            red_lost_hits = 0
+                            red_started_at = 0.0
                             
                             while time.time() < end_deadline:
                                 attempt += 1
@@ -1336,25 +1661,58 @@ def main(argv: list[str] | None = None) -> int:
                                 timer_txt = bot._read_timer_text()
                                 if timer_txt:
                                     logger.info("Teste: Cronômetro detectado: %s", timer_txt)
+                                if timer_txt == "00:00":
+                                    now0 = time.monotonic()
+                                    if (now0 - float(last_zero_hit_at)) <= 1.5:
+                                        zero_hits += 1
+                                    else:
+                                        zero_hits = 1
+                                    last_zero_hit_at = float(now0)
+                                else:
+                                    zero_hits = 0
 
                                 now_dt = datetime.datetime.now()
                                 secs_left = None
                                 if expected_end_dt is not None:
                                     secs_left = float((expected_end_dt - now_dt).total_seconds())
-                                    if now_dt < (expected_end_dt + datetime.timedelta(seconds=8)):
+                                    if zero_hits >= 2:
+                                        try:
+                                            is_red0 = bool(bot._detect_top_timer_is_red())
+                                        except Exception:
+                                            is_red0 = False
+                                        if is_red0 and now_dt >= (expected_end_dt - datetime.timedelta(seconds=10)):
+                                            timer_was_red = True
+                                            logger.info("Teste: Cronômetro zerado (00:00) no vermelho. Iniciando verificação de resultado imediatamente.")
+                                            break
+                                    if now_dt < (expected_end_dt + datetime.timedelta(seconds=2)):
                                         if attempt % 5 == 0:
                                             logger.info("Teste: Aguardando expiração... (faltam ~%ds)", max(0, int(secs_left)))
                                         time.sleep(2.0)
                                         continue
 
-                                # 1. Tenta visual (Balão)
-                                visual_res = bot._detect_visual_result(config.gui)
+                                trade_over = (expected_end_dt is not None and now_dt >= expected_end_dt) or (
+                                    expected_end_dt is None and (time.time() - start_wait) >= float(expected_dur)
+                                )
+                                red_ready = bool(timer_was_red) and (red_started_at > 0.0) and ((time.monotonic() - float(red_started_at)) >= 30.0)
+                                visual_res = None
+                                if trade_over or red_ready:
+                                    visual_res = bot._detect_visual_result(config.gui)
                                 if visual_res:
-                                    logger.info("Teste: Balão detectado (%s) na tentativa %d.", visual_res.upper(), attempt)
-                                    hist_res = visual_res
-                                    break
+                                    if trade_over or red_ready:
+                                        logger.info("Teste: Balão detectado (%s) na tentativa %d.", visual_res.upper(), attempt)
+                                        hist_res = visual_res
+                                        break
 
                                 elapsed = time.time() - start_wait
+                                if expected_end_dt is None and zero_hits >= 2 and elapsed >= float(max(0, expected_dur - 15)):
+                                    try:
+                                        is_red0 = bool(bot._detect_top_timer_is_red())
+                                    except Exception:
+                                        is_red0 = False
+                                    if is_red0:
+                                        timer_was_red = True
+                                        logger.info("Teste: Cronômetro zerado (00:00) no vermelho. Iniciando verificação de resultado imediatamente.")
+                                        break
                                 if expected_end_dt is not None and now_dt >= (expected_end_dt + datetime.timedelta(seconds=8)):
                                     res_try = bot._detect_visual_result(config.gui)
                                     if res_try:
@@ -1364,15 +1722,30 @@ def main(argv: list[str] | None = None) -> int:
                                 if elapsed >= float(min_end_gate):
                                     is_red = bot._detect_top_timer_is_red()
                                     if is_red:
-                                        timer_was_red = True
-                                        logger.info("Teste: Cronômetro superior está VERMELHO.")
-                                    if timer_was_red and not is_red:
-                                        logger.info("Teste: Cronômetro vermelho sumiu. Buscando resultado...")
-                                        time.sleep(2.0)
-                                        visual_res2 = bot._detect_visual_result(config.gui)
-                                        if visual_res2:
-                                            hist_res = visual_res2
-                                            break
+                                        red_hits += 1
+                                        red_lost_hits = 0
+                                        if (not timer_was_red) and red_hits >= 2:
+                                            timer_was_red = True
+                                            if red_started_at <= 0.0:
+                                                red_started_at = float(time.monotonic())
+                                            logger.info("Teste: Cronômetro superior está VERMELHO.")
+                                    else:
+                                        red_hits = 0
+                                        if timer_was_red:
+                                            red_lost_hits += 1
+                                    if timer_was_red and (not is_red) and red_lost_hits >= 2:
+                                        if red_started_at > 0.0 and (time.monotonic() - float(red_started_at)) < 30.0:
+                                            timer_was_red = False
+                                            red_started_at = 0.0
+                                            red_hits = 0
+                                            red_lost_hits = 0
+                                        else:
+                                            logger.info("Teste: Cronômetro vermelho sumiu. Buscando resultado...")
+                                            time.sleep(2.0)
+                                            visual_res2 = bot._detect_visual_result(config.gui)
+                                            if visual_res2:
+                                                hist_res = visual_res2
+                                                break
                                 
                                 if expected_end_dt is None and elapsed >= float(expected_dur + 8) and (attempt % 5 == 0):
                                     res_try = bot._detect_visual_result(config.gui)

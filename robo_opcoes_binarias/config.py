@@ -74,11 +74,13 @@ class GuiConfig:
     expiry_options: dict[int, Point] = field(default_factory=dict)
     call_click: Point | None = None
     put_click: Point | None = None
+    options_plus_click: Point | None = None
     asset_search_click: Point | None = None
     asset_input_click: Point | None = None
     asset_watchlist_click: Point | None = None
     asset_first_result_click: Point | None = None
     trading_history_click: Point | None = None # Ícone de histórico (relógio) à esquerda
+    trading_history_roi: Rect | None = None # ROI da lista/detalhe do histórico para leitura do último trade
     asset_sidebar_roi: list[int] = field(default_factory=lambda: [0, 100, 300, 600]) # Área do menu lateral (Tendências, Digital, Watchlist)
     asset_name_roi: list[int] = field(default_factory=lambda: [0, 0, 350, 60]) # Área do nome do ativo (topo esquerdo)
     asset_avoid_otc: bool = True # Se True, tenta evitar ativos que contenham (OTC) se o sinal não pedir OTC
@@ -103,9 +105,12 @@ class GuiConfig:
     expiry_seconds: int = 300
     expiry_auto_select: bool = False
     expiry_label: str = "5 min"
+    manual_result_prompt_enabled: bool = True
+    manual_result_prompt_timeout_seconds: float = 120.0
     tesseract_cmd: str = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
     mt5_bridge_path: str = ""
     ignore_pings: bool = False
+    signal_max_age_seconds: float = 20.0
     expiry_ocr_left_offset: int = 380
     expiry_ocr_top_offset: int = 20
     expiry_ocr_width: int = 460
@@ -222,10 +227,13 @@ class ApiConfig:
 class StrategyState:
     enabled: bool = False
     gale1_enabled: bool = True
+    first_half_hour_only: bool = False
+    timeframe_preference: str = "auto"
     initial_stake: float = 2.0
     current_stake: float = 2.0
     consecutive_losses: int = 0
     consecutive_wins: int = 0
+    soros_pending: bool = False
     recovery_mode: bool = False
     recovery_step: int = 0
     total_loss_sum: float = 0.0
@@ -491,6 +499,7 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         expiry_options=expiry_options,
         call_click=_parse_point(gui.get("call_click")) if isinstance(gui, dict) else None,
         put_click=_parse_point(gui.get("put_click")) if isinstance(gui, dict) else None,
+        options_plus_click=_parse_point(gui.get("options_plus_click")) if isinstance(gui, dict) else None,
         asset_search_click=_parse_point(gui.get("asset_search_click")) if isinstance(gui, dict) else None,
         asset_watchlist_click=_parse_point(gui.get("asset_watchlist_click")) if isinstance(gui, dict) else None,
         asset_first_result_click=_parse_point(gui.get("asset_first_result_click"))
@@ -499,6 +508,7 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         trading_history_click=_parse_point(gui.get("trading_history_click"))
         if isinstance(gui, dict)
         else None,
+        trading_history_roi=_parse_rect(gui.get("trading_history_roi")) if isinstance(gui, dict) else None,
         asset_sidebar_roi=_coerce_list_int(gui.get("asset_sidebar_roi"), [0, 100, 300, 600])
         if isinstance(gui, dict)
         else [0, 100, 300, 600],
@@ -577,6 +587,16 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         expiry_label=_coerce_str(gui.get("expiry_label"), GuiConfig.expiry_label)
         if isinstance(gui, dict)
         else GuiConfig.expiry_label,
+        manual_result_prompt_enabled=_coerce_bool(
+            gui.get("manual_result_prompt_enabled"), GuiConfig.manual_result_prompt_enabled
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.manual_result_prompt_enabled,
+        manual_result_prompt_timeout_seconds=_coerce_float(
+            gui.get("manual_result_prompt_timeout_seconds"), GuiConfig.manual_result_prompt_timeout_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.manual_result_prompt_timeout_seconds,
         tesseract_cmd=_coerce_str(gui.get("tesseract_cmd"), GuiConfig.tesseract_cmd)
         if isinstance(gui, dict)
         else GuiConfig.tesseract_cmd,
@@ -586,6 +606,9 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         ignore_pings=_coerce_bool(gui.get("ignore_pings"), GuiConfig.ignore_pings)
         if isinstance(gui, dict)
         else GuiConfig.ignore_pings,
+        signal_max_age_seconds=_coerce_float(gui.get("signal_max_age_seconds"), GuiConfig.signal_max_age_seconds)
+        if isinstance(gui, dict)
+        else GuiConfig.signal_max_age_seconds,
         expiry_ocr_left_offset=_coerce_int(
             gui.get("expiry_ocr_left_offset"), GuiConfig.expiry_ocr_left_offset
         )
@@ -934,10 +957,13 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
     strategy_state = StrategyState(
         enabled=_coerce_bool(strategy_state_raw.get("enabled"), False),
         gale1_enabled=_coerce_bool(strategy_state_raw.get("gale1_enabled"), True),
+        first_half_hour_only=_coerce_bool(strategy_state_raw.get("first_half_hour_only"), False),
+        timeframe_preference=_coerce_str(strategy_state_raw.get("timeframe_preference"), "auto"),
         initial_stake=_coerce_float(strategy_state_raw.get("initial_stake"), 2.0),
         current_stake=_coerce_float(strategy_state_raw.get("current_stake"), 2.0),
         consecutive_losses=_coerce_int(strategy_state_raw.get("consecutive_losses"), 0),
         consecutive_wins=_coerce_int(strategy_state_raw.get("consecutive_wins"), 0),
+        soros_pending=_coerce_bool(strategy_state_raw.get("soros_pending"), False),
         recovery_mode=_coerce_bool(strategy_state_raw.get("recovery_mode"), False),
         recovery_step=_coerce_int(strategy_state_raw.get("recovery_step"), 0),
         total_loss_sum=_coerce_float(strategy_state_raw.get("total_loss_sum"), 0.0),

@@ -253,6 +253,7 @@ class IqOptionGuiBot:
         self._rel_expiry_options: dict[int, tuple[int, int]] | None = None
         self._rel_call_click: tuple[int, int] | None = None
         self._rel_put_click: tuple[int, int] | None = None
+        self._rel_options_plus_click: tuple[int, int] | None = None
         self._rel_asset_search_click: tuple[int, int] | None = None
         self._rel_asset_input_click: tuple[int, int] | None = None
         self._rel_asset_watchlist_click: tuple[int, int] | None = None
@@ -961,6 +962,10 @@ class IqOptionGuiBot:
             self._rel_call_click = (int(gui.call_click.x) - int(win.left), int(gui.call_click.y) - int(win.top))
         if gui.put_click is not None:
             self._rel_put_click = (int(gui.put_click.x) - int(win.left), int(gui.put_click.y) - int(win.top))
+        if getattr(gui, "options_plus_click", None) is not None:
+            pt = gui.options_plus_click
+            if pt is not None:
+                self._rel_options_plus_click = (int(pt.x) - int(win.left), int(pt.y) - int(win.top))
         if gui.asset_search_click is not None:
             self._rel_asset_search_click = (
                 int(gui.asset_search_click.x) - int(win.left),
@@ -4221,6 +4226,11 @@ class IqOptionGuiBot:
             dx, dy = self._rel_put_click
             put_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
 
+        options_plus_click = getattr(gui, "options_plus_click", None)
+        if win is not None and self._rel_options_plus_click is not None:
+            dx, dy = self._rel_options_plus_click
+            options_plus_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+
         if invest_click is not None:
             logger.info("Definindo valor: $ %.2f", stake_value)
             if panel is not None and self._panel_send_verbose_events():
@@ -4278,8 +4288,23 @@ class IqOptionGuiBot:
                 if option is not None:
                     _click(option)
                 else:
-                    logger.warning("Não há expiry_options configurado e OCR falhou em encontrar '%s'; mantendo expiração atual", gui.expiry_label)
-                    _click(expiry_click) # Clica fora para fechar o menu
+                    desired = int(gui.expiry_seconds)
+                    logger.warning(
+                        "Não há expiry_options configurado e OCR falhou em encontrar '%s'; mantendo expiração atual",
+                        gui.expiry_label,
+                    )
+                    try:
+                        _click(expiry_click)
+                    except Exception:
+                        pass
+                    try:
+                        send_escape()
+                        time.sleep(0.10)
+                    except Exception:
+                        pass
+                    if desired == 60:
+                        raise RuntimeError("expiry_option_unavailable:m1")
+                    raise RuntimeError(f"expiry_option_unavailable:{desired}")
                 
                 # Aumentado de 0.2 para 0.5 após a seleção do tempo
                 time.sleep(0.5)
@@ -4305,7 +4330,17 @@ class IqOptionGuiBot:
         except Exception:
             pass
         if expiry_click is not None:
-            # Aumentado de 2.05 para 2.55 para garantir que o botão COMPRA/VENDA esteja liberado em VPS
+            time.sleep(0.10)
+
+        if options_plus_click is not None:
+            logger.info("Clicando botão + (Opções)")
+            if panel is not None and self._panel_send_verbose_events():
+                self._panel_emit("trade_step", {"step": "click_plus_options"})
+            activate_window("iq option")
+            time.sleep(0.1)
+            _click(options_plus_click)
+            time.sleep(2.55)
+        elif expiry_click is not None:
             time.sleep(2.55)
 
         if direction_norm == "call":
@@ -6230,9 +6265,26 @@ class IqOptionGuiBot:
         
         try:
             # PSM 7: Treat the image as a single text line.
-            text = pytesseract.image_to_string(resized, config='--psm 7').strip()
-            if text:
-                return text
+            raw = pytesseract.image_to_string(
+                resized,
+                config="--psm 7 -c tessedit_char_whitelist=0123456789:msMS",
+            )
+            text = str(raw or "").strip().lower().replace(" ", "")
+            if not text:
+                return None
+
+            import re
+
+            m = re.search(r"(\d{1,2}:\d{2})", text)
+            if m:
+                return m.group(1)
+            m = re.search(r"(\d+[ms])", text)
+            if m:
+                return m.group(1)
+
+            if not re.search(r"\d", text):
+                return None
+            return text
         except Exception:
             pass
         return None
@@ -7049,6 +7101,272 @@ class IqOptionGuiBot:
             left_click(gui.trading_history_click.x, gui.trading_history_click.y)
             time.sleep(0.5)
 
+    def _detect_last_trade_from_history_roi(
+        self,
+        gui: GuiConfig,
+        debug_tag: str | None = None,
+    ) -> dict | None:
+        try:
+            import cv2
+            import numpy as np
+            import pytesseract
+            from .win_input import left_click
+        except Exception:
+            return None
+
+        if not gui.trading_history_click or (gui.trading_history_click.x == 0 and gui.trading_history_click.y == 0):
+            return None
+        if gui.trading_history_roi is None:
+            return None
+
+        try:
+            if gui.tesseract_cmd:
+                pytesseract.pytesseract.tesseract_cmd = str(gui.tesseract_cmd)
+        except Exception:
+            pass
+
+        left_click(gui.trading_history_click.x, gui.trading_history_click.y)
+        time.sleep(1.2)
+
+        try:
+            _, ui_capturer = self._ensure_capturers()
+            win = self._iq_window_rect()
+            if win is None:
+                return None
+            full_screen, _, _ = ui_capturer.grab_bgr_with_origin(win)
+            h_full, w_full = full_screen.shape[:2]
+
+            r = gui.trading_history_roi
+            x0 = max(0, int(r.left))
+            y0 = max(0, int(r.top))
+            x1 = min(int(w_full), x0 + int(r.width))
+            y1 = min(int(h_full), y0 + int(r.height))
+            if x1 <= x0 or y1 <= y0:
+                return None
+
+            crop = full_screen[int(y0) : int(y1), int(x0) : int(x1)]
+            if crop.size == 0:
+                return None
+
+            h, w = crop.shape[:2]
+            if h <= 0 or w <= 0:
+                return None
+
+            def _row_score(row_bgr) -> tuple[int, int, int]:
+                try:
+                    hh, ww = row_bgr.shape[:2]
+                    if hh <= 0 or ww <= 0:
+                        return (0, 0, 0)
+                    x0r = int(ww * 0.55)
+                    y0r = int(hh * 0.35)
+                    roi = row_bgr[y0r:hh, x0r:ww]
+                    if roi.size == 0:
+                        roi = row_bgr
+                    hsv0 = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+                    mg = cv2.inRange(hsv0, np.array([35, 50, 50]), np.array([90, 255, 255]))
+                    mr = cv2.bitwise_or(
+                        cv2.inRange(hsv0, np.array([0, 50, 50]), np.array([20, 255, 255])),
+                        cv2.inRange(hsv0, np.array([155, 50, 50]), np.array([180, 255, 255])),
+                    )
+                    g0 = int(cv2.countNonZero(mg))
+                    r0 = int(cv2.countNonZero(mr))
+                    return (g0 + r0, g0, r0)
+                except Exception:
+                    return (0, 0, 0)
+
+            def _ocr_profit_text(img_bgr) -> str:
+                try:
+                    g0 = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+                    try:
+                        clahe2 = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+                        g0 = clahe2.apply(g0)
+                    except Exception:
+                        pass
+                    _, th0 = cv2.threshold(g0, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    inv0 = 255 - th0
+                    sf0 = 4.0
+                    rz0 = cv2.resize(inv0, None, fx=sf0, fy=sf0, interpolation=cv2.INTER_CUBIC)
+                    for psm in (7, 6, 11):
+                        t0 = pytesseract.image_to_string(
+                            rz0,
+                            config=(
+                                f"--psm {int(psm)} "
+                                "-c tessedit_char_whitelist=0123456789+-,.$R% "
+                                "-c preserve_interword_spaces=1"
+                            ),
+                        )
+                        if str(t0 or "").strip():
+                            return str(t0)
+                except Exception:
+                    pass
+                return ""
+
+            stripes = 6 if h >= 120 else 4
+            pick_threshold = 80
+            top_idx = -1
+            top_score = 0
+            top_g = 0
+            top_r = 0
+            best_idx = -1
+            best_score = 0
+            best_g = 0
+            best_r = 0
+
+            for si in range(stripes):
+                ya = int((si * h) / stripes)
+                yb2 = int(((si + 1) * h) / stripes)
+                if yb2 <= ya:
+                    continue
+                row = crop[ya:yb2, 0:w]
+                score, gg0, rr0 = _row_score(row)
+
+                if score > best_score:
+                    best_score = score
+                    best_idx = si
+                    best_g = gg0
+                    best_r = rr0
+
+                if top_idx < 0 and score >= pick_threshold:
+                    top_idx = si
+                    top_score = score
+                    top_g = gg0
+                    top_r = rr0
+                    break
+
+            pick_idx = top_idx if top_idx >= 0 else best_idx
+            pick_score = top_score if top_idx >= 0 else best_score
+            pick_g = top_g if top_idx >= 0 else best_g
+            pick_r = top_r if top_idx >= 0 else best_r
+
+            crop_row = crop
+            if pick_idx is not None and int(pick_idx) >= 0 and pick_score > 0:
+                ya = int((int(pick_idx) * h) / stripes)
+                yb2 = int(((int(pick_idx) + 1) * h) / stripes)
+                if yb2 > ya:
+                    crop_row = crop[ya:yb2, 0:w]
+
+            hsv = cv2.cvtColor(crop_row, cv2.COLOR_BGR2HSV)
+            lower_green = np.array([35, 50, 50])
+            upper_green = np.array([90, 255, 255])
+            lower_red1 = np.array([0, 50, 50])
+            upper_red1 = np.array([20, 255, 255])
+            lower_red2 = np.array([155, 50, 50])
+            upper_red2 = np.array([180, 255, 255])
+
+            mask_green = cv2.inRange(hsv, lower_green, upper_green)
+            mask_red = cv2.bitwise_or(
+                cv2.inRange(hsv, lower_red1, upper_red1),
+                cv2.inRange(hsv, lower_red2, upper_red2),
+            )
+
+            h2, w2 = crop_row.shape[:2]
+            x2a = int(w2 * 0.55)
+            y2a = int(h2 * 0.35)
+            g = int(cv2.countNonZero(mask_green[y2a:h2, x2a:w2]))
+            rr = int(cv2.countNonZero(mask_red[y2a:h2, x2a:w2]))
+            area = int((h2 - y2a) * (w2 - x2a)) if (h2 > y2a and w2 > x2a) else int(h2 * w2)
+            g_ratio = (float(g) / float(area)) if area > 0 else 0.0
+            r_ratio = (float(rr) / float(area)) if area > 0 else 0.0
+
+            gray = cv2.cvtColor(crop_row, cv2.COLOR_BGR2GRAY)
+            try:
+                clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+                gray = clahe.apply(gray)
+            except Exception:
+                pass
+            _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            img_inv = 255 - th
+            sf = 3.0
+            resized = cv2.resize(img_inv, None, fx=sf, fy=sf, interpolation=cv2.INTER_CUBIC)
+
+            txt = ""
+            try:
+                txt = str(
+                    pytesseract.image_to_string(
+                        resized,
+                        config="--psm 6 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:+-.,$% ",
+                    )
+                )
+            except Exception:
+                txt = ""
+
+            import re
+
+            text_up = str(txt or "").upper()
+            profit = None
+            profit_text = ""
+            try:
+                hh, ww = crop_row.shape[:2]
+                xpa0 = int(ww * 0.60)
+                ypa0 = int(hh * 0.30)
+                profit_area = crop_row[ypa0:hh, xpa0:ww]
+                profit_text = _ocr_profit_text(profit_area)
+            except Exception:
+                profit_area = None  # type: ignore[assignment]
+                profit_text = ""
+
+            combined = (profit_text + "\n" + text_up).upper()
+            m1 = re.search(r"([+-])\s*(?:R?\$)?\s*(\d+(?:[.,]\d+)?)", combined)
+            if m1:
+                sgn = -1.0 if str(m1.group(1)) == "-" else 1.0
+                raw = str(m1.group(2)).replace(" ", "").replace(",", ".")
+                try:
+                    profit = float(raw) * float(sgn)
+                except Exception:
+                    profit = None
+
+            result = None
+            if profit is not None:
+                result = "win" if float(profit) > 0 else "loss"
+            elif "WIN" in text_up or "WlN" in text_up:
+                result = "win"
+            elif "LOSS" in text_up or "LOSE" in text_up:
+                result = "loss"
+            else:
+                if (g_ratio > 0.012) and (g_ratio > float(r_ratio * 2.2)) and g > 120:
+                    result = "win"
+                elif (r_ratio > 0.012) and (r_ratio > float(g_ratio * 2.2)) and rr > 120:
+                    result = "loss"
+
+            if debug_tag:
+                try:
+                    dbg_dir = os.path.join(os.getcwd(), "debug_images")
+                    os.makedirs(dbg_dir, exist_ok=True)
+                    cv2.imwrite(os.path.join(dbg_dir, f"history_roi_{debug_tag}.png"), crop)
+                    cv2.imwrite(os.path.join(dbg_dir, f"history_row_{debug_tag}.png"), crop_row)
+                    try:
+                        if profit_area is not None and getattr(profit_area, "size", 0) > 0:
+                            cv2.imwrite(os.path.join(dbg_dir, f"history_profit_{debug_tag}.png"), profit_area)
+                    except Exception:
+                        pass
+                    cv2.imwrite(os.path.join(dbg_dir, f"history_mask_g_{debug_tag}.png"), mask_green)
+                    cv2.imwrite(os.path.join(dbg_dir, f"history_mask_r_{debug_tag}.png"), mask_red)
+                    cv2.imwrite(os.path.join(dbg_dir, f"history_thr_{debug_tag}.png"), img_inv)
+                except Exception:
+                    pass
+
+            return {
+                "result": result,
+                "profit": profit,
+                "text": txt,
+                "profit_text": profit_text,
+                "g_ratio": g_ratio,
+                "r_ratio": r_ratio,
+                "picked_row": pick_idx,
+                "picked_score": pick_score,
+                "picked_g": pick_g,
+                "picked_r": pick_r,
+            }
+        except Exception as e:
+            logger.error("Erro no histórico (ROI): %s", e)
+            return None
+        finally:
+            try:
+                left_click(gui.trading_history_click.x, gui.trading_history_click.y)
+            except Exception:
+                pass
+            time.sleep(0.5)
+
     def _find_expiry_option_point(self, gui: GuiConfig) -> Point | None:
         if gui.expiry_click is None:
             return None
@@ -7155,6 +7473,75 @@ class IqOptionGuiBot:
                     continue
             return None, 1.0
 
+        def _match_tf_token(target_num: str, t: str) -> bool:
+            s = re.sub(r"[^0-9a-z]", "", str(t or "").lower())
+            if not s:
+                return False
+            if target_num == "1":
+                return s in {"1m", "1min", "im", "imin", "lm", "lmin"} or bool(re.search(r"(?:^|[^0-9])\d+im$", s))
+            if target_num == "5":
+                return s in {"5m", "5min", "sm", "smin"} or bool(re.search(r"(?:^|[^0-9])\d+sm$", s))
+            if target_num == "15":
+                return s in {"15m", "15min", "i5m", "i5min", "l5m", "l5min"}
+            return s in {f"{target_num}m", f"{target_num}min"}
+
+        def _try_right_column_timeframe_click(target_num: str) -> Point | None:
+            try:
+                cw = int(crop.shape[1])
+                ch = int(crop.shape[0])
+                if cw <= 0 or ch <= 0:
+                    return None
+                x_cut = int(max(0, min(cw - 1, round(cw * 0.72))))
+                right = crop[:, x_cut:cw]
+                data_dict_r, scale_factor_r = _get_ocr_data(right)
+                if not data_dict_r:
+                    return None
+                by_line_r: dict[tuple[int, int], list[int]] = {}
+                n_r = len(data_dict_r.get("text", []))
+                for i in range(n_r):
+                    txt = str(data_dict_r["text"][i]).strip().lower()
+                    if not txt:
+                        continue
+                    try:
+                        block = int(data_dict_r.get("block_num", [0])[i])
+                        line = int(data_dict_r.get("line_num", [0])[i])
+                    except Exception:
+                        block = 0
+                        line = 0
+                    by_line_r.setdefault((block, line), []).append(i)
+
+                for _, idxs in by_line_r.items():
+                    toks = [str(data_dict_r["text"][i]).strip() for i in idxs if str(data_dict_r["text"][i]).strip()]
+                    if not toks:
+                        continue
+                    if not any(_match_tf_token(str(target_num), t) for t in toks):
+                        continue
+                    xs = []
+                    ys = []
+                    xe = []
+                    ye = []
+                    for i in idxs:
+                        x = int(data_dict_r["left"][i])
+                        y = int(data_dict_r["top"][i])
+                        w = int(data_dict_r["width"][i])
+                        h = int(data_dict_r["height"][i])
+                        xs.append(x)
+                        ys.append(y)
+                        xe.append(x + w)
+                        ye.append(y + h)
+                    if not xs:
+                        continue
+                    bx0 = (min(xs) / float(scale_factor_r)) + float(x_cut)
+                    by0 = (min(ys) / float(scale_factor_r))
+                    bx1 = (max(xe) / float(scale_factor_r)) + float(x_cut)
+                    by1 = (max(ye) / float(scale_factor_r))
+                    cx = int((bx0 + bx1) / 2)
+                    cy = int((by0 + by1) / 2)
+                    return Point(x=int(left) + x0 + int(cx), y=int(top) + y0 + int(cy))
+            except Exception:
+                return None
+            return None
+
         data_dict, scale_factor = _get_ocr_data(crop)
         if not data_dict:
             return None
@@ -7163,6 +7550,12 @@ class IqOptionGuiBot:
         import re
         num_match = re.search(r"(\d+)", target_label)
         target_num = num_match.group(1) if num_match else None
+
+        if target_num in {"1", "5", "15"} and getattr(gui, "expiry_menu_roi", None) is not None:
+            pt_r = _try_right_column_timeframe_click(str(target_num))
+            if pt_r is not None:
+                logger.info("Selecionando expiração por OCR (coluna direita): %s", str(gui.expiry_label))
+                return pt_r
         
         by_line: dict[tuple[int, int], list[int]] = {}
         n = len(data_dict.get("text", []))
@@ -7188,16 +7581,10 @@ class IqOptionGuiBot:
                 match = True
             elif target_num:
                 # Busca flexível por "5m", "5min", "5 m" ou até "sm" (erro comum de OCR para 5)
-                alt_num = "s" if target_num == "5" else target_num
-                pattern = r"\b({0}|{1})\s*(m|min)\b".format(target_num, alt_num)
-                if re.search(pattern, line_text):
+                if any(_match_tf_token(str(target_num), t) for t in tokens):
                     match = True
                 else:
-                    norm_tokens = [re.sub(r"[^0-9a-z]", "", t) for t in tokens]
-                    if any(t in {f"{target_num}m", f"{target_num}min", f"{alt_num}m", f"{alt_num}min"} for t in norm_tokens):
-                        match = True
-                    elif target_num in norm_tokens and any(t in {"m", "min"} for t in norm_tokens):
-                        match = True
+                    pass
             
             if not match:
                 continue
@@ -7226,13 +7613,34 @@ class IqOptionGuiBot:
         if best_box is None:
             try:
                 if getattr(gui, "expiry_menu_roi", None) is not None and target_num in {"1", "5", "15"}:
-                    row_map = {"1": 0, "5": 1, "15": 2}
-                    idx = int(row_map[str(target_num)])
+                    idx = None
+                    if target_num == "1":
+                        try:
+                            all_tokens = [
+                                str(t).strip().lower()
+                                for t in data_dict.get("text", [])
+                                if str(t).strip()
+                            ]
+                            norm_all = [re.sub(r"[^0-9a-z]", "", t) for t in all_tokens]
+                            has_1m = any(
+                                re.search(r"(?:^|[^0-9])(1m|1min|im|imin|lm|lmin)$", t) or re.search(r"\d+im$", t)
+                                for t in norm_all
+                            )
+                        except Exception:
+                            has_1m = False
+                        if has_1m:
+                            idx = 0
+                    elif target_num == "5":
+                        idx = 1
+                    elif target_num == "15":
+                        idx = 2
+                    if idx is None:
+                        raise RuntimeError("no-fallback-row")
                     h = int(y1) - int(y0)
                     w = int(x1) - int(x0)
                     if h > 0 and w > 0:
                         row_h = float(h) / 3.0
-                        cy = float(y0) + (row_h * (float(idx) + 0.5))
+                        cy = float(y0) + (row_h * (float(int(idx)) + 0.5))
                         cx = float(x0) + (float(w) * 0.50)
                         logger.info(
                             "OCR Expiracao: fallback por linha (target=%s) idx=%d roi=%s",
@@ -7331,6 +7739,7 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
         new_stake = initial
         new_losses = int(state.consecutive_losses)
         new_wins = int(state.consecutive_wins)
+        new_soros_pending = bool(getattr(state, "soros_pending", False))
         new_recovery = bool(state.recovery_mode)
         new_rec_step = int(state.recovery_step)
         new_loss_sum = float(state.total_loss_sum)
@@ -7340,57 +7749,59 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
         # Calcula o resultado financeiro do trade atual
         trade_profit = 0.0
         payout_rate = float(cfg.payout or 0.85)
+        recovery_multiplier = 1.5
+        recovery_trigger_losses = 4
+        recovery_soros_bonus = 0.8
+        soros_bonus = initial * recovery_soros_bonus
+
+        def _base_stake(recovery: bool) -> float:
+            return (initial * recovery_multiplier) if recovery else initial
         
         if res == "win":
             trade_profit = current * payout_rate
             new_losses = 0
             new_wins += 1
-            if new_recovery:
-                # Win na recuperação limpa tudo
-                new_recovery = False
-                new_rec_step = 0
-                new_loss_sum = 0.0
-                new_stake = initial
-                desc = "Recuperação bem sucedida! Resetando para valor original"
-            elif new_wins == 1:
-                # Primeiro win, faz Soros (Valor Definido + 80% do Valor Definido)
-                # Se o usuário definiu 100, Soros deve ser 180 (100 + 80)
-                new_stake = initial + (initial * 0.8)
-                desc = f"Soros (Entrada {initial:.0f} + 80% = {new_stake:.0f})"
+            new_loss_sum = 0.0
+            if new_soros_pending:
+                new_soros_pending = False
+                if new_recovery and new_rec_step >= 1:
+                    new_recovery = False
+                    new_rec_step = 0
+                    new_stake = _base_stake(False)
+                    desc = "Recuperação concluída (Win Recuperação + Win Soros). Voltando ao valor original"
+                else:
+                    new_stake = _base_stake(new_recovery)
+                    desc = "Soros concluído. Voltando ao valor base"
             else:
-                # Segundo win seguido (ou mais), volta ao inicial
-                new_wins = 0
-                new_stake = initial
-                desc = "Ciclo Soros finalizado. Voltando ao valor original"
+                if new_recovery:
+                    new_rec_step = 1
+                    new_soros_pending = True
+                    new_stake = _base_stake(True) + soros_bonus
+                    desc = "WIN na Recuperação. Próxima entrada = Recuperação + Soros (+80%)"
+                else:
+                    new_soros_pending = True
+                    new_stake = _base_stake(False) + soros_bonus
+                    desc = "WIN no valor base. Próxima entrada = Soros (+80%)"
         else: # LOSS
             trade_profit = -current
             new_wins = 0
             new_losses += 1
             new_loss_sum += current
+            new_soros_pending = False
             
             if new_recovery:
-                new_rec_step += 1
-                if new_rec_step >= 2:
-                    # Segunda tentativa de recuperação falhou, volta ao inicial
-                    new_recovery = False
-                    new_rec_step = 0
-                    new_loss_sum = 0.0
-                    new_stake = initial
-                    desc = "Fim das tentativas de recuperação. Voltando ao valor original"
-                else:
-                    # Segunda tentativa de recuperação (mesmo valor)
-                    new_stake = current
-                    desc = "Segunda tentativa de recuperação (Soma dos 4 loss + 25%)"
-            elif new_losses >= 4:
-                # Inicia modo recuperação
+                new_rec_step = 0
+                new_stake = _base_stake(True)
+                desc = "Recuperação: LOSS. Voltando para +50%"
+            elif new_losses >= recovery_trigger_losses:
                 new_recovery = True
-                new_rec_step = 1
-                new_stake = (new_loss_sum * 1.25)
-                desc = "Iniciando Recuperação (Soma dos 4 loss + 25%)"
+                new_rec_step = 0
+                new_stake = _base_stake(True)
+                desc = f"Iniciando Recuperação (+50%) após {recovery_trigger_losses} loss seguidos"
             else:
                 # Loss normal antes de 4 seguidos
-                new_stake = initial
-                desc = f"Loss ({new_losses}/4). Mantendo valor original"
+                new_stake = _base_stake(False)
+                desc = f"Loss ({new_losses}/{recovery_trigger_losses}). Mantendo valor original"
 
         # Atualiza lucro da sessão
         new_session_profit += trade_profit
@@ -7409,6 +7820,7 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
             "current_stake": float(new_stake),
             "consecutive_losses": int(new_losses),
             "consecutive_wins": int(new_wins),
+            "soros_pending": bool(new_soros_pending),
             "recovery_mode": bool(new_recovery),
             "recovery_step": int(new_rec_step),
             "total_loss_sum": float(new_loss_sum),

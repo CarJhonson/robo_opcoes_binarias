@@ -602,6 +602,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._refresh_sidebar_roi()
         self._refresh_mt5_config()
         self._refresh_timer_roi()
+        self._refresh_history_roi()
         self._refresh_expiry_menu_roi()
 
         self._cursor_timer = QtCore.QTimer(self)
@@ -856,6 +857,14 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_gale1_enabled = QtWidgets.QCheckBox("Ativar Reentrada (Gale 1) no Copy Trader")
         self._strat_gale1_enabled.setToolTip("Se desativado, após LOSS o robô não faz Re-entrada (Gale 1) automaticamente.")
         form.addRow("", self._strat_gale1_enabled)
+
+        self._strat_first_half_hour_only = QtWidgets.QCheckBox("Operar apenas nos primeiros 30 min de cada hora")
+        self._strat_first_half_hour_only.setToolTip("Se ativado: minuto 00-29 opera, minuto 30-59 ignora todos os sinais.")
+        form.addRow("", self._strat_first_half_hour_only)
+
+        self._strat_tf_pref = QtWidgets.QComboBox()
+        self._strat_tf_pref.addItems(["Automático", "M1", "M5", "M15"])
+        form.addRow("Tempo da operação:", self._strat_tf_pref)
         
         self._strat_stop_win = QtWidgets.QDoubleSpinBox()
         self._strat_stop_win.setRange(0.0, 100000.0)
@@ -891,10 +900,12 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         info = QtWidgets.QLabel(
             "Regras da Estratégia:\n"
             "1. Primeira entrada: Valor definido.\n"
-            "2. Se WIN: Próxima entrada = Valor + 80% (Soros).\n"
-            "3. Após 2ª entrada (Win ou Loss): Volta ao valor original.\n"
-            "4. Se 4 LOSS seguidos: Próxima entrada = Soma dos 4 Loss + 25% (Recuperação).\n"
-            "5. Recuperação: Tenta até 2 vezes. Se Win ou 2º Loss: Volta ao valor original."
+            "2. Se WIN no valor base: Próxima entrada = Valor base + 80% (Soros).\n"
+            "3. Após a entrada Soros (Win ou Loss): Volta ao valor base.\n"
+            "4. Se 4 LOSS seguidos: Entra em Recuperação.\n"
+            "5. Recuperação: Valor base = Valor original + 50%.\n"
+            "6. Se WIN na Recuperação: Próxima entrada = Recuperação + 80% (Soros).\n"
+            "7. Se WIN também na entrada Soros da Recuperação: Volta ao valor original."
         )
         info.setStyleSheet("color: #555; background-color: #f5f5f5; padding: 10px; border-radius: 5px; margin-top: 10px;")
         lay.addWidget(info)
@@ -907,6 +918,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_initial_stake.valueChanged.connect(self._save_strategy_initial_stake)
         self._strat_restart_after.toggled.connect(self._save_strategy_restart_after)
         self._strat_gale1_enabled.toggled.connect(self._save_strategy_gale1_enabled)
+        self._strat_first_half_hour_only.toggled.connect(self._save_strategy_first_half_hour_only)
+        self._strat_tf_pref.currentIndexChanged.connect(self._save_strategy_tf_pref)
         self._strat_stop_win.valueChanged.connect(self._save_strategy_targets)
         self._strat_stop_loss.valueChanged.connect(self._save_strategy_targets)
 
@@ -917,6 +930,26 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._append_ui_log(f"[ui] gale 1 {'ativado' if val else 'desativado'}")
         except Exception as e:
             logger.error("Erro ao salvar gale1_enabled via UI: %s", e)
+
+    def _save_strategy_first_half_hour_only(self) -> None:
+        try:
+            val = bool(self._strat_first_half_hour_only.isChecked())
+            self._editor.save_strategy_state_kv({"first_half_hour_only": val})
+            self._append_ui_log(
+                f"[ui] filtro 30min/h {'ativado' if val else 'desativado'}"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar first_half_hour_only via UI: %s", e)
+
+    def _save_strategy_tf_pref(self) -> None:
+        try:
+            idx = int(self._strat_tf_pref.currentIndex())
+            mapping = {0: "auto", 1: "m1", 2: "m5", 3: "m15"}
+            val = mapping.get(idx, "auto")
+            self._editor.save_strategy_state_kv({"timeframe_preference": val})
+            self._append_ui_log(f"[ui] tempo da operação: {val}")
+        except Exception as e:
+            logger.error("Erro ao salvar timeframe_preference via UI: %s", e)
 
     def _save_strategy_targets(self) -> None:
         """Salva as metas de stop win/loss no config.toml."""
@@ -1018,6 +1051,20 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 self._strat_gale1_enabled.blockSignals(False)
             except Exception:
                 pass
+            try:
+                self._strat_first_half_hour_only.blockSignals(True)
+                self._strat_first_half_hour_only.setChecked(bool(getattr(state, "first_half_hour_only", False)))
+                self._strat_first_half_hour_only.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                tf = str(getattr(state, "timeframe_preference", "auto") or "auto").lower()
+                idx = {"auto": 0, "m1": 1, "m5": 2, "m15": 3}.get(tf, 0)
+                self._strat_tf_pref.blockSignals(True)
+                self._strat_tf_pref.setCurrentIndex(int(idx))
+                self._strat_tf_pref.blockSignals(False)
+            except Exception:
+                pass
         except Exception as e:
             logger.error("Erro ao atualizar UI da estratégia: %s", e)
 
@@ -1069,6 +1116,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 "current_stake": initial_val,
                 "consecutive_losses": 0,
                 "consecutive_wins": 0,
+                "soros_pending": False,
                 "recovery_mode": False,
                 "recovery_step": 0,
                 "total_loss_sum": 0.0,
@@ -1132,6 +1180,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             "expiry_option_click",
             "call_click",
             "put_click",
+            "options_plus_click",
             "asset_search_click",
             "asset_watchlist_click",
             "asset_first_result_click",
@@ -1146,6 +1195,44 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
         self._btn_points_save = QtWidgets.QPushButton("Salvar coordenadas")
         form.addRow("", self._btn_points_save)
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Histórico (Último Trade) ---"))
+        self._history_roi_edit = QtWidgets.QLineEdit()
+        self._history_roi_edit.setPlaceholderText("x,y,w,h (área do último trade no histórico)")
+        form.addRow("ROI Histórico:", self._history_roi_edit)
+
+        history_capture_row = QtWidgets.QHBoxLayout()
+        self._roi_history_x1 = QtWidgets.QLineEdit()
+        self._roi_history_x1.setPlaceholderText("X1")
+        self._roi_history_y1 = QtWidgets.QLineEdit()
+        self._roi_history_y1.setPlaceholderText("Y1")
+        self._roi_history_x2 = QtWidgets.QLineEdit()
+        self._roi_history_x2.setPlaceholderText("X2")
+        self._roi_history_y2 = QtWidgets.QLineEdit()
+        self._roi_history_y2.setPlaceholderText("Y2")
+
+        self._btn_capture_history_p1 = QtWidgets.QPushButton("Ponto 1")
+        self._btn_capture_history_p2 = QtWidgets.QPushButton("Ponto 2")
+        self._btn_calc_history_roi = QtWidgets.QPushButton("Calcular ROI")
+        self._btn_save_history_roi = QtWidgets.QPushButton("Salvar ROI")
+        self._btn_test_history_roi = QtWidgets.QPushButton("Testar Histórico")
+
+        history_capture_row.addWidget(QtWidgets.QLabel("X1:"))
+        history_capture_row.addWidget(self._roi_history_x1)
+        history_capture_row.addWidget(QtWidgets.QLabel("Y1:"))
+        history_capture_row.addWidget(self._roi_history_y1)
+        history_capture_row.addWidget(self._btn_capture_history_p1)
+        history_capture_row.addSpacing(10)
+        history_capture_row.addWidget(QtWidgets.QLabel("X2:"))
+        history_capture_row.addWidget(self._roi_history_x2)
+        history_capture_row.addWidget(QtWidgets.QLabel("Y2:"))
+        history_capture_row.addWidget(self._roi_history_y2)
+        history_capture_row.addWidget(self._btn_capture_history_p2)
+        history_capture_row.addSpacing(10)
+        history_capture_row.addWidget(self._btn_calc_history_roi)
+        history_capture_row.addWidget(self._btn_save_history_roi)
+        history_capture_row.addWidget(self._btn_test_history_roi)
+        form.addRow("Captura ROI Histórico:", history_capture_row)
 
         form.addRow("", QtWidgets.QLabel("Mosaico (grid 2x2)"))
 
@@ -1401,6 +1488,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_calc_timer_roi.clicked.connect(self._calc_timer_roi)
         self._btn_save_timer_roi.clicked.connect(self._save_timer_roi)
         self._btn_test_timer_roi.clicked.connect(self._test_timer_roi)
+        self._btn_capture_history_p1.clicked.connect(self._capture_history_roi_p1)
+        self._btn_capture_history_p2.clicked.connect(self._capture_history_roi_p2)
+        self._btn_calc_history_roi.clicked.connect(self._calc_history_roi)
+        self._btn_save_history_roi.clicked.connect(self._save_history_roi)
+        self._btn_test_history_roi.clicked.connect(self._test_history_roi)
         self._btn_capture_expiry_menu_p1.clicked.connect(self._capture_expiry_menu_roi_p1)
         self._btn_capture_expiry_menu_p2.clicked.connect(self._capture_expiry_menu_roi_p2)
         self._btn_calc_expiry_menu_roi.clicked.connect(self._calc_expiry_menu_roi)
@@ -1453,6 +1545,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
         self._mt5_ignore_pings = QtWidgets.QCheckBox("Ignorar Pings (Melhora Performance)")
         form.addRow("", self._mt5_ignore_pings)
+
+        self._signal_max_age = QtWidgets.QSpinBox()
+        self._signal_max_age.setRange(1, 300)
+        self._signal_max_age.setValue(20)
+        form.addRow("Atraso máx do sinal (s):", self._signal_max_age)
 
         self._asset_avoid_otc = QtWidgets.QCheckBox("Evitar OTC (Detectar via OCR)")
         self._asset_avoid_otc.setToolTip("Se o sinal não for OTC e o robô abrir um OTC por engano, ele tentará corrigir.")
@@ -1610,6 +1707,141 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     self._timer_roi_edit.setText(",".join(map(str, roi)))
         except Exception as e:
             logger.error("Erro ao atualizar Timer ROI na UI: %s", e)
+
+    def _capture_history_roi_p1(self) -> None:
+        from .win_input import get_cursor_pos, find_window_rect
+        try:
+            x, y = get_cursor_pos()
+            rect = find_window_rect("iq option")
+            if rect:
+                rx = x - int(rect[0])
+                ry = y - int(rect[1])
+                self._roi_history_x1.setText(str(int(rx)))
+                self._roi_history_y1.setText(str(int(ry)))
+                self._append_ui_log(f"[ui] Ponto 1 ROI Histórico: {int(rx)},{int(ry)}")
+            else:
+                self._roi_history_x1.setText(str(int(x)))
+                self._roi_history_y1.setText(str(int(y)))
+                self._append_ui_log(f"[ui] Ponto 1 ROI Histórico (Absoluto): {int(x)},{int(y)}")
+        except Exception as e:
+            logger.error("Erro ao capturar ponto 1 histórico: %s", e)
+
+    def _capture_history_roi_p2(self) -> None:
+        from .win_input import get_cursor_pos, find_window_rect
+        try:
+            x, y = get_cursor_pos()
+            rect = find_window_rect("iq option")
+            if rect:
+                rx = x - int(rect[0])
+                ry = y - int(rect[1])
+                self._roi_history_x2.setText(str(int(rx)))
+                self._roi_history_y2.setText(str(int(ry)))
+                self._append_ui_log(f"[ui] Ponto 2 ROI Histórico: {int(rx)},{int(ry)}")
+            else:
+                self._roi_history_x2.setText(str(int(x)))
+                self._roi_history_y2.setText(str(int(y)))
+                self._append_ui_log(f"[ui] Ponto 2 ROI Histórico (Absoluto): {int(x)},{int(y)}")
+        except Exception as e:
+            logger.error("Erro ao capturar ponto 2 histórico: %s", e)
+
+    def _calc_history_roi(self) -> None:
+        try:
+            x1 = int(self._roi_history_x1.text().strip())
+            y1 = int(self._roi_history_y1.text().strip())
+            x2 = int(self._roi_history_x2.text().strip())
+            y2 = int(self._roi_history_y2.text().strip())
+
+            w = abs(x2 - x1)
+            h = abs(y2 - y1)
+            rx = min(x1, x2)
+            ry = min(y1, y2)
+
+            roi_str = f"{rx},{ry},{w},{h}"
+            self._history_roi_edit.setText(roi_str)
+            self._append_ui_log(f"[ui] ROI Histórico calculado: {roi_str}")
+        except Exception:
+            self._append_ui_log("[ui] Erro ao calcular ROI Histórico")
+
+    def _save_history_roi(self) -> None:
+        try:
+            roi_str = self._history_roi_edit.text().strip()
+            if not roi_str:
+                return
+            roi = [int(x.strip()) for x in roi_str.split(",")]
+            if len(roi) == 4:
+                self._editor.save_gui_kv({"trading_history_roi": roi})
+                self._append_ui_log(f"[ui] ROI Histórico salvo: {roi_str}")
+            else:
+                self._append_ui_log("[ui] Formato de ROI inválido (x,y,w,h)")
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao salvar ROI Histórico: {e}")
+
+    def _refresh_history_roi(self) -> None:
+        try:
+            from .config import load_config
+
+            cfg = load_config(self._config_path)
+            roi = getattr(cfg.gui, "trading_history_roi", None)
+            if roi:
+                if hasattr(roi, "left"):
+                    self._history_roi_edit.setText(f"{roi.left},{roi.top},{roi.width},{roi.height}")
+                elif isinstance(roi, list) and len(roi) == 4:
+                    self._history_roi_edit.setText(",".join(map(str, roi)))
+        except Exception as e:
+            logger.error("Erro ao atualizar History ROI na UI: %s", e)
+
+    def _test_history_roi(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import IqOptionGuiBot
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar dependências: {e}")
+            return
+        try:
+            import os
+            import time
+
+            self._save_history_roi()
+            cfg = load_config(self._config_path)
+            bot = IqOptionGuiBot(cfg)
+
+            if cfg.gui.trading_history_click is None:
+                self._append_ui_log("[ui] Erro: trading_history_click não configurado")
+                return
+            if getattr(cfg.gui, "trading_history_roi", None) is None:
+                self._append_ui_log("[ui] Erro: trading_history_roi não configurado")
+                return
+
+            tag = str(int(time.time()))
+            res = bot._detect_last_trade_from_history_roi(cfg.gui, debug_tag=tag)
+            if not res:
+                self._append_ui_log("[ui] Histórico: não foi possível ler o último trade (ROI)")
+            else:
+                self._append_ui_log(
+                    f"[ui] Histórico (ROI): result={res.get('result')} profit={res.get('profit')} profit_text={str(res.get('profit_text') or '').strip()} text={str(res.get('text') or '').strip()}"
+                )
+
+            try:
+                dbg_dir = os.path.join(os.getcwd(), "debug_images")
+                for fn in (
+                    f"history_roi_{tag}.png",
+                    f"history_row_{tag}.png",
+                    f"history_profit_{tag}.png",
+                    f"history_mask_g_{tag}.png",
+                    f"history_mask_r_{tag}.png",
+                    f"history_thr_{tag}.png",
+                ):
+                    p = os.path.join(dbg_dir, fn)
+                    if os.path.exists(p):
+                        self._append_ui_log(f"[ui] Debug histórico: {fn}")
+                        try:
+                            os.startfile(p)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste do histórico: {e}")
 
     def _capture_expiry_menu_roi_p1(self) -> None:
         from .win_input import get_cursor_pos, find_window_rect
@@ -2101,6 +2333,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             mt5_path = self._mt5_bridge_path.text().strip()
             tess_path = self._tesseract_path.text().strip()
             ignore_pings = self._mt5_ignore_pings.isChecked()
+            max_age = int(self._signal_max_age.value())
             avoid_otc = self._asset_avoid_otc.isChecked()
             roi_str = self._asset_name_roi_edit.text().strip()
             input_pt_str = self._asset_input_click_edit.text().strip()
@@ -2112,6 +2345,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 "mt5_bridge_path": mt5_path,
                 "tesseract_cmd": tess_path,
                 "ignore_pings": ignore_pings,
+                "signal_max_age_seconds": int(max_age),
                 "asset_avoid_otc": avoid_otc
             }
             
@@ -2148,6 +2382,10 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._mt5_bridge_path.setText(cfg.gui.mt5_bridge_path or "")
             self._tesseract_path.setText(cfg.gui.tesseract_cmd or "")
             self._mt5_ignore_pings.setChecked(cfg.gui.ignore_pings)
+            try:
+                self._signal_max_age.setValue(int(getattr(cfg.gui, "signal_max_age_seconds", 20.0) or 20.0))
+            except Exception:
+                self._signal_max_age.setValue(20)
             self._asset_avoid_otc.setChecked(cfg.gui.asset_avoid_otc)
             
             if cfg.gui.asset_name_roi:
@@ -2427,6 +2665,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._test_log.clear()
         except Exception:
             pass
+        env = os.environ.copy()
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
         self._proc = subprocess.Popen(
             args,
             stdout=subprocess.PIPE,
@@ -2435,6 +2676,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             text=True,
             bufsize=1,
             universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
         )
         self._status.setText(f"Status: rodando ({cmd})")
         def _reader() -> None:
@@ -3205,7 +3449,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             
         self._status.setText(f"Status: rodando {self._last_mode}")
         self._append_ui_log(f"[ui] executando: {' '.join(args)}")
-        
+        env = os.environ.copy()
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
         self._proc = subprocess.Popen(
             args, 
             stdout=subprocess.PIPE, 
@@ -3213,7 +3459,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             text=True, 
             bufsize=1, 
             encoding="utf-8",
-            errors="replace"
+            errors="replace",
+            env=env,
         )
         self._proc_thread = threading.Thread(target=self._log_reader_worker, daemon=True)
         self._proc_thread.start()
@@ -3325,6 +3572,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 args += ["--dry-run"]
 
         self._append_ui_log(f"[ui] start: {' '.join(args)}")
+        env = os.environ.copy()
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
         self._proc = subprocess.Popen(
             args,
             stdout=subprocess.PIPE,
@@ -3333,6 +3583,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             text=True,
             bufsize=1,
             universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
         )
         self._status.setText(f"Status: rodando ({mode_norm})")
         try:
