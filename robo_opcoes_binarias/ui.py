@@ -858,6 +858,14 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_gale1_enabled.setToolTip("Se desativado, após LOSS o robô não faz Re-entrada (Gale 1) automaticamente.")
         form.addRow("", self._strat_gale1_enabled)
 
+        self._strat_recovery_enabled = QtWidgets.QCheckBox("Ativar mão de Recuperação (+50%)")
+        self._strat_recovery_enabled.setToolTip("Se desativado, após 4 LOSS seguidos o robô mantém o valor base e não entra em recuperação.")
+        form.addRow("", self._strat_recovery_enabled)
+
+        self._strat_accept_otc = QtWidgets.QCheckBox("Aceitar OTC")
+        self._strat_accept_otc.setToolTip("Se ativado, o robô pode operar sinais OTC. Se desativado, tenta evitar OTC quando o sinal não pedir OTC.")
+        form.addRow("", self._strat_accept_otc)
+
         self._strat_first_half_hour_only = QtWidgets.QCheckBox("Operar apenas nos primeiros 30 min de cada hora")
         self._strat_first_half_hour_only.setToolTip("Se ativado: minuto 00-29 opera, minuto 30-59 ignora todos os sinais.")
         form.addRow("", self._strat_first_half_hour_only)
@@ -865,6 +873,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_tf_pref = QtWidgets.QComboBox()
         self._strat_tf_pref.addItems(["Automático", "M1", "M5", "M15"])
         form.addRow("Tempo da operação:", self._strat_tf_pref)
+
+        self._strat_signal_source_filter = QtWidgets.QComboBox()
+        self._strat_signal_source_filter.setEditable(True)
+        self._strat_signal_source_filter.addItems(["", "brabo", "suporte_resistencia", "samuel"])
+        if self._strat_signal_source_filter.lineEdit() is not None:
+            self._strat_signal_source_filter.lineEdit().setPlaceholderText("Ex.: brabo")
+        form.addRow("Fonte dos sinais (opcional):", self._strat_signal_source_filter)
         
         self._strat_stop_win = QtWidgets.QDoubleSpinBox()
         self._strat_stop_win.setRange(0.0, 100000.0)
@@ -897,18 +912,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         row_btns.addWidget(self._btn_strat_reset)
         lay.addLayout(row_btns)
 
-        info = QtWidgets.QLabel(
-            "Regras da Estratégia:\n"
-            "1. Primeira entrada: Valor definido.\n"
-            "2. Se WIN no valor base: Próxima entrada = Valor base + 80% (Soros).\n"
-            "3. Após a entrada Soros (Win ou Loss): Volta ao valor base.\n"
-            "4. Se 4 LOSS seguidos: Entra em Recuperação.\n"
-            "5. Recuperação: Valor base = Valor original + 50%.\n"
-            "6. Se WIN na Recuperação: Próxima entrada = Recuperação + 80% (Soros).\n"
-            "7. Se WIN também na entrada Soros da Recuperação: Volta ao valor original."
-        )
-        info.setStyleSheet("color: #555; background-color: #f5f5f5; padding: 10px; border-radius: 5px; margin-top: 10px;")
-        lay.addWidget(info)
+        self._strat_rules_info = QtWidgets.QLabel()
+        self._strat_rules_info.setWordWrap(True)
+        self._strat_rules_info.setStyleSheet("color: #555; background-color: #f5f5f5; padding: 10px; border-radius: 5px; margin-top: 10px;")
+        lay.addWidget(self._strat_rules_info)
+        self._update_strategy_rules_text()
 
         lay.addStretch(1)
         self._tabs.addTab(w, "Estratégias")
@@ -918,8 +926,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_initial_stake.valueChanged.connect(self._save_strategy_initial_stake)
         self._strat_restart_after.toggled.connect(self._save_strategy_restart_after)
         self._strat_gale1_enabled.toggled.connect(self._save_strategy_gale1_enabled)
+        self._strat_recovery_enabled.toggled.connect(self._save_strategy_recovery_enabled)
+        self._strat_accept_otc.toggled.connect(self._save_strategy_accept_otc)
         self._strat_first_half_hour_only.toggled.connect(self._save_strategy_first_half_hour_only)
         self._strat_tf_pref.currentIndexChanged.connect(self._save_strategy_tf_pref)
+        self._strat_signal_source_filter.currentIndexChanged.connect(self._save_strategy_signal_source_filter)
+        if self._strat_signal_source_filter.lineEdit() is not None:
+            self._strat_signal_source_filter.lineEdit().editingFinished.connect(self._save_strategy_signal_source_filter)
         self._strat_stop_win.valueChanged.connect(self._save_strategy_targets)
         self._strat_stop_loss.valueChanged.connect(self._save_strategy_targets)
 
@@ -930,6 +943,47 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._append_ui_log(f"[ui] gale 1 {'ativado' if val else 'desativado'}")
         except Exception as e:
             logger.error("Erro ao salvar gale1_enabled via UI: %s", e)
+
+    def _save_strategy_recovery_enabled(self) -> None:
+        try:
+            from .config import load_config
+
+            val = bool(self._strat_recovery_enabled.isChecked())
+            kv = {"recovery_enabled": val}
+            if not val:
+                cfg = load_config(self._config_path)
+                state = cfg.strategy_state
+                if bool(getattr(state, "recovery_mode", False)):
+                    kv.update(
+                        {
+                            "current_stake": float(state.initial_stake),
+                            "recovery_mode": False,
+                            "recovery_step": 0,
+                            "soros_pending": False,
+                            "next_step_description": "Recuperação desativada. Voltando ao valor base",
+                        }
+                    )
+            self._editor.save_strategy_state_kv(kv)
+            self._update_strategy_rules_text()
+            self._append_ui_log(f"[ui] mão de recuperação {'ativada' if val else 'desativada'}")
+            self._refresh_strategy_state()
+        except Exception as e:
+            logger.error("Erro ao salvar recovery_enabled via UI: %s", e)
+
+    def _save_strategy_accept_otc(self) -> None:
+        try:
+            val = bool(self._strat_accept_otc.isChecked())
+            self._editor.save_gui_kv({"asset_avoid_otc": not val})
+            if hasattr(self, "_asset_avoid_otc"):
+                try:
+                    self._asset_avoid_otc.blockSignals(True)
+                    self._asset_avoid_otc.setChecked(not val)
+                    self._asset_avoid_otc.blockSignals(False)
+                except Exception:
+                    pass
+            self._append_ui_log(f"[ui] OTC {'aceito' if val else 'bloqueado'}")
+        except Exception as e:
+            logger.error("Erro ao salvar asset_avoid_otc via UI da estratégia: %s", e)
 
     def _save_strategy_first_half_hour_only(self) -> None:
         try:
@@ -950,6 +1004,45 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._append_ui_log(f"[ui] tempo da operação: {val}")
         except Exception as e:
             logger.error("Erro ao salvar timeframe_preference via UI: %s", e)
+
+    def _save_strategy_signal_source_filter(self) -> None:
+        try:
+            val = str(self._strat_signal_source_filter.currentText() or "").strip()
+            self._editor.save_strategy_state_kv({"signal_source_filter": val})
+            self._append_ui_log(
+                f"[ui] fonte dos sinais: {val if val else 'todas'}"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar signal_source_filter via UI: %s", e)
+
+    def _update_strategy_rules_text(self) -> None:
+        recovery_enabled = False
+        try:
+            recovery_enabled = bool(self._strat_recovery_enabled.isChecked())
+        except Exception:
+            recovery_enabled = False
+
+        if recovery_enabled:
+            item4 = "4. Se a Recuperação estiver ativada e houver 4 LOSS seguidos: Entra em Recuperação."
+            item5 = "5. Recuperação: Valor base = Valor original + 50%."
+            item6 = "6. Se WIN na Recuperação: Próxima entrada = Recuperação + 80% (Soros)."
+            item7 = "7. Se WIN também na entrada Soros da Recuperação: Volta ao valor original."
+        else:
+            item4 = "4. Se a Recuperação estiver desativada e houver 4 LOSS seguidos: Mantém o valor base e não entra em Recuperação."
+            item5 = "5. Recuperação: desativada nesta estratégia."
+            item6 = "6. Se a Recuperação for ativada: após WIN na Recuperação, a próxima entrada usa Soros (+80%)."
+            item7 = "7. Se a Recuperação for ativada e o Soros da Recuperação vencer: volta ao valor original."
+
+        self._strat_rules_info.setText(
+            "Regras da Estratégia:\n"
+            "1. Primeira entrada: Valor definido.\n"
+            "2. Se WIN no valor base: Próxima entrada = Valor base + 80% (Soros).\n"
+            "3. Após a entrada Soros (Win ou Loss): Volta ao valor base.\n"
+            f"{item4}\n"
+            f"{item5}\n"
+            f"{item6}\n"
+            f"{item7}"
+        )
 
     def _save_strategy_targets(self) -> None:
         """Salva as metas de stop win/loss no config.toml."""
@@ -1052,9 +1145,21 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
             try:
+                self._strat_recovery_enabled.blockSignals(True)
+                self._strat_recovery_enabled.setChecked(bool(getattr(state, "recovery_enabled", False)))
+                self._strat_recovery_enabled.blockSignals(False)
+            except Exception:
+                pass
+            try:
                 self._strat_first_half_hour_only.blockSignals(True)
                 self._strat_first_half_hour_only.setChecked(bool(getattr(state, "first_half_hour_only", False)))
                 self._strat_first_half_hour_only.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                self._strat_signal_source_filter.blockSignals(True)
+                self._strat_signal_source_filter.setCurrentText(str(getattr(state, "signal_source_filter", "") or ""))
+                self._strat_signal_source_filter.blockSignals(False)
             except Exception:
                 pass
             try:
@@ -1065,6 +1170,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 self._strat_tf_pref.blockSignals(False)
             except Exception:
                 pass
+            try:
+                self._strat_accept_otc.blockSignals(True)
+                self._strat_accept_otc.setChecked(not bool(getattr(cfg.gui, "asset_avoid_otc", True)))
+                self._strat_accept_otc.blockSignals(False)
+            except Exception:
+                pass
+            self._update_strategy_rules_text()
         except Exception as e:
             logger.error("Erro ao atualizar UI da estratégia: %s", e)
 

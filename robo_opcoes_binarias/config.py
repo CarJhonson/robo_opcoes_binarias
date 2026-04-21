@@ -227,7 +227,9 @@ class ApiConfig:
 class StrategyState:
     enabled: bool = False
     gale1_enabled: bool = True
+    recovery_enabled: bool = False
     first_half_hour_only: bool = False
+    signal_source_filter: str = ""
     timeframe_preference: str = "auto"
     initial_stake: float = 2.0
     current_stake: float = 2.0
@@ -957,7 +959,9 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
     strategy_state = StrategyState(
         enabled=_coerce_bool(strategy_state_raw.get("enabled"), False),
         gale1_enabled=_coerce_bool(strategy_state_raw.get("gale1_enabled"), True),
+        recovery_enabled=_coerce_bool(strategy_state_raw.get("recovery_enabled"), False),
         first_half_hour_only=_coerce_bool(strategy_state_raw.get("first_half_hour_only"), False),
+        signal_source_filter=_coerce_str(strategy_state_raw.get("signal_source_filter"), ""),
         timeframe_preference=_coerce_str(strategy_state_raw.get("timeframe_preference"), "auto"),
         initial_stake=_coerce_float(strategy_state_raw.get("initial_stake"), 2.0),
         current_stake=_coerce_float(strategy_state_raw.get("current_stake"), 2.0),

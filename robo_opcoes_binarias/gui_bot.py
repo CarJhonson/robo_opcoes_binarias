@@ -7749,10 +7749,15 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
         # Calcula o resultado financeiro do trade atual
         trade_profit = 0.0
         payout_rate = float(cfg.payout or 0.85)
+        recovery_enabled = bool(getattr(state, "recovery_enabled", False))
         recovery_multiplier = 1.5
         recovery_trigger_losses = 4
         recovery_soros_bonus = 0.8
         soros_bonus = initial * recovery_soros_bonus
+
+        if not recovery_enabled:
+            new_recovery = False
+            new_rec_step = 0
 
         def _base_stake(recovery: bool) -> float:
             return (initial * recovery_multiplier) if recovery else initial
@@ -7789,15 +7794,20 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
             new_loss_sum += current
             new_soros_pending = False
             
-            if new_recovery:
+            if new_recovery and recovery_enabled:
                 new_rec_step = 0
                 new_stake = _base_stake(True)
                 desc = "Recuperação: LOSS. Voltando para +50%"
-            elif new_losses >= recovery_trigger_losses:
+            elif recovery_enabled and new_losses >= recovery_trigger_losses:
                 new_recovery = True
                 new_rec_step = 0
                 new_stake = _base_stake(True)
                 desc = f"Iniciando Recuperação (+50%) após {recovery_trigger_losses} loss seguidos"
+            elif (not recovery_enabled) and new_losses >= recovery_trigger_losses:
+                new_recovery = False
+                new_rec_step = 0
+                new_stake = _base_stake(False)
+                desc = f"Loss ({new_losses}/{recovery_trigger_losses}). Recuperação desativada, mantendo valor original"
             else:
                 # Loss normal antes de 4 seguidos
                 new_stake = _base_stake(False)

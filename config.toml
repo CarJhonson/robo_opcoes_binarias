@@ -82,13 +82,6 @@ roi = [82, 102, 1626, 742]
 asset_input_click = [216, 517]
 
 restart_after_trade = false
-mt5_bridge_path = ""
-tesseract_cmd = "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
-ignore_pings = false
-asset_avoid_otc = true
-asset_name_roi = [160, 112, 118, 25]
-stake_value = 1.0
-timer_roi = [1131, 107, 129, 68]
 expiry_menu_roi = [1663, 177, 135, 308]
 invest_click = [1842, 135]
 expiry_click = [1841, 187]
@@ -101,6 +94,14 @@ asset_watchlist_click = [216, 517]
 asset_first_result_click = [450, 331]
 trading_history_click = [38, 211]
 trading_history_roi = [83, 215, 242, 511]
+stake_value = 10.0
+mt5_bridge_path = ""
+tesseract_cmd = "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
+ignore_pings = false
+signal_max_age_seconds = 20
+asset_avoid_otc = true
+asset_name_roi = [160, 112, 118, 25]
+timer_roi = [1180, 118, 68, 29]
 [gui.expiry_options]
 "300" = [1709, 284]
 
@@ -339,19 +340,22 @@ cooldown_seconds = 5
 
 [strategy_state]
 
-stop_win_target = 1000.0
+first_half_hour_only = false
+gale1_enabled = false
+initial_stake = 10.0
+stop_win_target = 967.0
 stop_loss_target = "None"
-enabled = true
-initial_stake = 1.0
-current_stake = 1.0
-consecutive_losses = 0
+signal_source_filter = "brabo"
+current_stake = 10.0
+consecutive_losses = 1
 consecutive_wins = 0
+soros_pending = false
 recovery_mode = false
 recovery_step = 0
-total_loss_sum = 0.0
-last_result = ""
-next_step_description = "Ciclo resetado - Primeira entrada"
-session_profit = 0.0
-first_half_hour_only = false
+total_loss_sum = 10.0
+session_profit = -10.0
+last_result = "loss"
+next_step_description = "Loss (1/4). Mantendo valor original"
+enabled = true
 [api.pusher]
 enabled = true

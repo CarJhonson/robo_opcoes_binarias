@@ -31,6 +31,51 @@ from .win_input import get_cursor_pos
 logger = logging.getLogger("robo.cli")
 
 
+def _normalize_source_token(value: object) -> str:
+    s = str(value or "").strip().casefold()
+    if not s:
+        return ""
+    # Uniformiza separadores para aceitar pequenas variações como
+    # "suporte resistencia", "suporte_resistencia" e "suporte-resistencia".
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _collect_signal_source_candidates(*containers: object) -> list[str]:
+    keys = (
+        "source",
+        "source_name",
+        "strategy",
+        "strategy_name",
+        "provider",
+        "provider_name",
+        "channel",
+        "group",
+        "name",
+        "origin",
+        "tag",
+        "fonte",
+        "fonte_sinal",
+        "signal_source",
+        "signal_source_name",
+    )
+    seen: set[str] = set()
+    candidates: list[str] = []
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        for key in keys:
+            val = container.get(key)
+            txt = str(val).strip() if val is not None else ""
+            if not txt:
+                continue
+            dedupe_key = txt.casefold()
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            candidates.append(txt)
+    return candidates
+
+
 def _beep_result(result: str) -> None:
     r = str(result or "").strip().lower()
     if r not in ("win", "loss"):
@@ -481,6 +526,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 orig_gui = bot._gui
                 gui_overridden = False
+                signal_envelope = data if isinstance(data, dict) else {}
                 # Se o sinal vier do WebSocket (Nuvem), os dados podem estar dentro de 'signal'
                 if "signal" in data and isinstance(data["signal"], dict):
                     source_info = data.get("source", "cloud/websocket")
@@ -577,6 +623,29 @@ def main(argv: list[str] | None = None) -> int:
                 cfg_use = live_cfg or last_live_cfg or config
 
                 if cfg_use is not None:
+                    try:
+                        source_filter = str(
+                            getattr(cfg_use.strategy_state, "signal_source_filter", "") or ""
+                        ).strip()
+                        if source_filter:
+                            candidates = _collect_signal_source_candidates(signal_envelope, data)
+                            wanted_raw = source_filter.casefold()
+                            wanted_norm = _normalize_source_token(source_filter)
+                            matched = any(
+                                (wanted_raw and wanted_raw in cand.casefold())
+                                or (wanted_norm and wanted_norm in _normalize_source_token(cand))
+                                for cand in candidates
+                            )
+                            if not matched:
+                                logger.warning(
+                                    "MT5 sinal IGNORADO: filtro de fonte='%s' nao bateu com %s",
+                                    source_filter,
+                                    candidates or ["<sem fonte>"],
+                                )
+                                _clear_pending_signals()
+                                return
+                    except Exception:
+                        pass
                     try:
                         pref = str(getattr(cfg_use.strategy_state, "timeframe_preference", "auto") or "auto").lower()
                         pick = None
