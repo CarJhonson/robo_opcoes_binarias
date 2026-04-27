@@ -1,31 +1,33 @@
 @echo off
-setlocal
+setlocal EnableExtensions
 cd /d "%~dp0"
 
-REM Build standalone EXE with PyInstaller (Windows)
-set NAME=RoboOBManager
+REM Build standalone single EXE with PyInstaller (Windows)
+set "NAME=RoboOBManager"
+set "PYTHON_EXE="
 
-if not exist ".venv\Scripts\python.exe" (
-  echo [build] Creating venv...
-  py -3 -m venv .venv
+call :resolve_python
+if errorlevel 1 goto :fail
+
+echo [build] Using Python: "%PYTHON_EXE%"
+echo [build] Installing deps...
+"%PYTHON_EXE%" -m pip install --upgrade pip wheel setuptools
+if errorlevel 1 goto :fail
+if exist "requirements.txt" (
+  "%PYTHON_EXE%" -m pip install -r requirements.txt pyinstaller
+) else (
+  "%PYTHON_EXE%" -m pip install pyinstaller
 )
-
-echo [build] Installing deps (showing output)...
-".venv\Scripts\python.exe" -m pip install --upgrade pip wheel setuptools
-if errorlevel 1 goto :fail
-".venv\Scripts\python.exe" -m pip install -r requirements.txt pyinstaller
 if errorlevel 1 goto :fail
 
-echo [build] Cleaning previous dist/build...
-if exist build rd /s /q build
-if exist dist rd /s /q dist
+echo [build] Cleaning previous artifacts...
+if exist "build\%NAME%" rd /s /q "build\%NAME%"
+if exist "dist\%NAME%" rd /s /q "dist\%NAME%"
+if exist "dist\%NAME%.exe" del /f /q "dist\%NAME%.exe"
 
-set ICON=assets\robo_opcoes_binarias.ico
-set ICONARG=
-if exist "%ICON%" set ICONARG=--icon "%ICON%"
-
-echo [build] Running PyInstaller...
-".venv\Scripts\pyinstaller.exe" --noconfirm --clean --windowed --onefile --name "%NAME%" %ICONARG% ^
+echo [build] Running PyInstaller (onefile)...
+"%PYTHON_EXE%" -m PyInstaller --noconfirm --clean --windowed --onefile --name "%NAME%" ^
+  --icon "assets\robo_opcoes_binarias.ico" ^
   --hidden-import websocket ^
   --hidden-import pysher ^
   --hidden-import mss ^
@@ -33,21 +35,51 @@ echo [build] Running PyInstaller...
   --hidden-import cv2 ^
   --hidden-import pytesseract ^
   --hidden-import requests ^
+  --hidden-import certifi ^
+  --hidden-import PySide6.QtCore ^
+  --hidden-import PySide6.QtGui ^
+  --hidden-import PySide6.QtWidgets ^
+  --collect-data certifi ^
+  --exclude-module PySide6.QtWebEngineCore ^
+  --exclude-module PySide6.QtWebEngineWidgets ^
+  --exclude-module PySide6.QtWebEngineQuick ^
+  --exclude-module PySide6.QtWebView ^
   --add-data "config.toml;." ^
   app_entry.py
 if errorlevel 1 goto :fail
 
-echo [build] Done. Output: dist\%NAME%.exe
-echo Leve o arquivo dist\%NAME%.exe para o cliente.
+echo [build] Done. Output file: dist\%NAME%.exe
+echo [build] Copie apenas o arquivo dist\%NAME%.exe para a VPS/cliente.
 endlocal
 exit /b 0
 
+:resolve_python
+if exist ".venv\Scripts\python.exe" (
+  for %%I in (".venv\Scripts\python.exe") do set "PYTHON_EXE=%%~fI"
+  exit /b 0
+)
+
+where /q py
+if not errorlevel 1 (
+  echo [build] Creating venv...
+  py -3 -m venv .venv
+  if not errorlevel 1 if exist ".venv\Scripts\python.exe" (
+    for %%I in (".venv\Scripts\python.exe") do set "PYTHON_EXE=%%~fI"
+    exit /b 0
+  )
+)
+
+for /f "usebackq delims=" %%I in (`where python 2^>nul`) do (
+  set "PYTHON_EXE=%%~fI"
+  exit /b 0
+)
+
+echo [build] Python nao encontrado.
+exit /b 1
+
 :fail
 echo.
-echo [build] Falhou. Veja as mensagens acima. Se persistir:
-echo   1) Apague a pasta .venv
-echo   2) Rode novamente este script
-echo   3) Ou rode manualmente:
-echo      .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --name "%NAME%" %ICONARG% run_ui.pyw
+echo [build] Falhou. Veja as mensagens acima.
+echo [build] Se persistir, apague build\%NAME%, dist\%NAME% e dist\%NAME%.exe antes de tentar novamente.
 endlocal
 exit /b 1

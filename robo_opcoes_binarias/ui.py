@@ -16,12 +16,16 @@ from typing import Any
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
-except ImportError:
-    # Apenas se o erro for de importação direta (falta da lib)
-    raise RuntimeError("PySide6 não está instalado. Rode: pip install PySide6")
-except Exception:
-    # Se for erro de DLL (comum em EXE), deixa o Python lançar o erro original detalhado
+except ModuleNotFoundError as e:
+    if str(getattr(e, "name", "") or "") == "PySide6":
+        raise RuntimeError("PySide6 não está instalado. Rode: pip install PySide6") from e
     raise
+except ImportError as e:
+    raise RuntimeError(
+        "Falha ao carregar PySide6/Qt. Isso normalmente indica DLL nativa ausente "
+        "ou Windows incompatível com a versão atual do Qt. Erro original: "
+        f"{e}"
+    ) from e
 
 try:
     import winsound  # type: ignore[import-not-found]
@@ -1157,9 +1161,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
             try:
-                self._strat_signal_source_filter.blockSignals(True)
-                self._strat_signal_source_filter.setCurrentText(str(getattr(state, "signal_source_filter", "") or ""))
-                self._strat_signal_source_filter.blockSignals(False)
+                combo = self._strat_signal_source_filter
+                editor = combo.lineEdit()
+                editing_source_filter = bool(editor is not None and editor.hasFocus())
+                if not editing_source_filter:
+                    combo.blockSignals(True)
+                    combo.setCurrentText(str(getattr(state, "signal_source_filter", "") or ""))
+                    combo.blockSignals(False)
             except Exception:
                 pass
             try:

@@ -449,6 +449,63 @@ def find_window_hwnds(title_substring: str) -> list[int]:
     return hwnds
 
 
+def _get_window_text(hwnd: int) -> str:
+    try:
+        ln = int(user32.GetWindowTextLengthW(hwnd))
+        if ln <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(int(ln) + 1)
+        user32.GetWindowTextW(hwnd, buf, int(ln) + 1)
+        return str(buf.value or "").strip()
+    except Exception:
+        return ""
+
+
+def get_window_texts(title_substring: str) -> list[str]:
+    texts: list[str] = []
+    hwnds = find_window_hwnds(title_substring)
+    if not hwnds:
+        return texts
+
+    try:
+        user32.EnumChildWindows.argtypes = [
+            wintypes.HWND,
+            ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM),
+            wintypes.LPARAM,
+        ]
+        user32.EnumChildWindows.restype = wintypes.BOOL
+    except Exception:
+        pass
+
+    for hwnd in hwnds:
+        title = _get_window_text(hwnd)
+        if title:
+            texts.append(title)
+
+        child_texts: list[str] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_child_proc(child_hwnd: int, lparam: int) -> bool:
+            try:
+                txt = _get_window_text(child_hwnd)
+                if txt:
+                    child_texts.append(txt)
+            except Exception:
+                pass
+            return True
+
+        try:
+            cb = WNDENUMPROC(_enum_child_proc)
+            user32.EnumChildWindows(int(hwnd), cb, 0)
+        except Exception:
+            pass
+
+        texts.extend(child_texts)
+        if texts:
+            break
+    return texts
+
+
 def activate_window(title_substring: str) -> bool:
     hwnds = find_window_hwnds(title_substring)
     if not hwnds:

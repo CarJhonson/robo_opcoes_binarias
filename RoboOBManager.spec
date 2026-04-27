@@ -1,16 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_data_files
+
+datas = [('config.toml', '.')]
+datas += collect_data_files('certifi')
 
 
 a = Analysis(
     ['app_entry.py'],
     pathex=[],
     binaries=[],
-    datas=[('config.toml', '.')],
-    hiddenimports=['websocket', 'pysher', 'mss', 'numpy', 'cv2', 'pytesseract', 'requests'],
+    datas=datas,
+    hiddenimports=['websocket', 'pysher', 'mss', 'numpy', 'cv2', 'pytesseract', 'requests', 'certifi', 'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.QtWebEngineQuick', 'PySide6.QtWebView'],
     noarchive=False,
     optimize=0,
 )

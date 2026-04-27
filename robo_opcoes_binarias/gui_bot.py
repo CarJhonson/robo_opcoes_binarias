@@ -4155,11 +4155,8 @@ class IqOptionGuiBot:
         if self._gui.prevent_overlapping_trades:
             self._trade_lock_until = now + float(self._gui.expiry_seconds)
 
-    def _execute_trade(self, direction: str, stake_override: float | None = None) -> float:
+    def _prepare_trade(self, stake_override: float | None = None) -> float:
         gui = self._gui
-        direction_norm = str(direction or "").strip().lower()
-        
-        # 1. Verifica se a estratégia está ligada e calcula o valor da entrada
         stake_value = float(gui.stake_value)
         strat_enabled = False
         strat_desc = ""
@@ -4184,8 +4181,7 @@ class IqOptionGuiBot:
                 pass
 
         logger.info(
-            "Executando trade: direction=%s valor=$ %.2f expiração=%ss",
-            direction_norm,
+            "Preparando trade: valor=$ %.2f expiração=%ss",
             stake_value,
             int(gui.expiry_seconds),
         )
@@ -4194,8 +4190,7 @@ class IqOptionGuiBot:
             self._panel_emit(
                 "trade_step",
                 {
-                    "step": "execute_trade",
-                    "direction": direction_norm,
+                    "step": "prepare_trade",
                     "stake": float(stake_value),
                     "expiry_seconds": float(gui.expiry_seconds),
                     "strat_enabled": strat_enabled,
@@ -4210,21 +4205,6 @@ class IqOptionGuiBot:
         if win is not None and self._rel_invest_click is not None:
             dx, dy = self._rel_invest_click
             invest_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
-
-        expiry_click = gui.expiry_click
-        if win is not None and self._rel_expiry_click is not None:
-            dx, dy = self._rel_expiry_click
-            expiry_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
-
-        call_click = gui.call_click
-        if win is not None and self._rel_call_click is not None:
-            dx, dy = self._rel_call_click
-            call_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
-
-        put_click = gui.put_click
-        if win is not None and self._rel_put_click is not None:
-            dx, dy = self._rel_put_click
-            put_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
 
         options_plus_click = getattr(gui, "options_plus_click", None)
         if win is not None and self._rel_options_plus_click is not None:
@@ -4259,6 +4239,33 @@ class IqOptionGuiBot:
         else:
             logger.warning("Valor não definido: gui.invest_click não configurado")
 
+        self._apply_trade_expiry()
+
+        if options_plus_click is not None:
+            logger.info("Clicando botão + (Opções)")
+            if panel is not None and self._panel_send_verbose_events():
+                self._panel_emit("trade_step", {"step": "click_plus_options"})
+            activate_window("iq option")
+            time.sleep(0.1)
+            _click(options_plus_click)
+            time.sleep(2.55)
+        elif expiry_click is not None:
+            time.sleep(2.55)
+
+        return float(stake_value)
+
+    def _apply_trade_expiry(self) -> None:
+        gui = self._gui
+        panel = self._panel_cfg()
+
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+
+        expiry_click = gui.expiry_click
+        if win is not None and self._rel_expiry_click is not None:
+            dx, dy = self._rel_expiry_click
+            expiry_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+
         if expiry_click is not None:
             use_ocr_expiry = bool(getattr(gui, "expiry_auto_select", False)) or (getattr(gui, "expiry_menu_roi", None) is not None)
             if use_ocr_expiry:
@@ -4266,25 +4273,22 @@ class IqOptionGuiBot:
                 if panel is not None and self._panel_send_verbose_events():
                     self._panel_emit("trade_step", {"step": "set_expiry_auto", "expiry_seconds": float(gui.expiry_seconds)})
                 _click(expiry_click)
-                # Aumentado para 0.85 para garantir que o menu de expiração (especialmente Digital) carregue totalmente
                 time.sleep(0.85)
-                # Prioriza OCR para Digital onde a ordem muda, mas mantém expiry_options como fallback rápido
                 pt_ocr = self._find_expiry_option_point(gui)
                 option = None
-                
+
                 if pt_ocr is not None:
                     logger.info("Selecionando expiração por OCR: %s", gui.expiry_label)
                     option = pt_ocr
                 else:
-                    # Fallback para coordenadas fixas se o OCR falhar
                     option = gui.expiry_options.get(int(gui.expiry_seconds))
                     if win is not None and self._rel_expiry_options is not None and int(gui.expiry_seconds) in self._rel_expiry_options:
                         odx, ody = self._rel_expiry_options[int(gui.expiry_seconds)]
                         option = Point(x=int(win.left) + int(odx), y=int(win.top) + int(ody))
-                    
+
                     if option is not None:
                         logger.info("OCR falhou, selecionando expiração por expiry_options (coordenada fixa)")
-                
+
                 if option is not None:
                     _click(option)
                 else:
@@ -4305,8 +4309,7 @@ class IqOptionGuiBot:
                     if desired == 60:
                         raise RuntimeError("expiry_option_unavailable:m1")
                     raise RuntimeError(f"expiry_option_unavailable:{desired}")
-                
-                # Aumentado de 0.2 para 0.5 após a seleção do tempo
+
                 time.sleep(0.5)
             else:
                 logger.info("Definindo expiração: %ss", int(gui.expiry_seconds))
@@ -4332,16 +4335,32 @@ class IqOptionGuiBot:
         if expiry_click is not None:
             time.sleep(0.10)
 
-        if options_plus_click is not None:
-            logger.info("Clicando botão + (Opções)")
-            if panel is not None and self._panel_send_verbose_events():
-                self._panel_emit("trade_step", {"step": "click_plus_options"})
-            activate_window("iq option")
-            time.sleep(0.1)
-            _click(options_plus_click)
-            time.sleep(2.55)
-        elif expiry_click is not None:
-            time.sleep(2.55)
+    def _click_trade_direction(self, direction: str, stake_value: float | None = None) -> None:
+        gui = self._gui
+        direction_norm = str(direction or "").strip().lower()
+        panel = self._panel_cfg()
+        if panel is not None and self._panel_send_verbose_events():
+            payload = {
+                "step": "execute_trade",
+                "direction": direction_norm,
+                "expiry_seconds": float(gui.expiry_seconds),
+            }
+            if stake_value is not None:
+                payload["stake"] = float(stake_value)
+            self._panel_emit("trade_step", payload)
+
+        self._ensure_window_relative_geometry()
+        win = self._iq_window_rect()
+
+        call_click = gui.call_click
+        if win is not None and self._rel_call_click is not None:
+            dx, dy = self._rel_call_click
+            call_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
+
+        put_click = gui.put_click
+        if win is not None and self._rel_put_click is not None:
+            dx, dy = self._rel_put_click
+            put_click = Point(x=int(win.left) + int(dx), y=int(win.top) + int(dy))
 
         if direction_norm == "call":
             if call_click is None:
@@ -4376,6 +4395,10 @@ class IqOptionGuiBot:
             logger.info("Aguardando 10 segundos para estabilização pós-reinicio...")
             time.sleep(10.0)
             logger.info("Monitoramento retomado.")
+
+    def _execute_trade(self, direction: str, stake_override: float | None = None) -> float:
+        stake_value = float(self._prepare_trade(stake_override=stake_override))
+        self._click_trade_direction(direction, stake_value=stake_value)
 
         return float(stake_value)
 

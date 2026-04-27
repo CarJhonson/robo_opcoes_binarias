@@ -108,6 +108,7 @@ class GuiConfig:
     manual_result_prompt_enabled: bool = True
     manual_result_prompt_timeout_seconds: float = 120.0
     tesseract_cmd: str = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    alert_popup_ocr_roi: Rect | None = None
     mt5_bridge_path: str = ""
     ignore_pings: bool = False
     signal_max_age_seconds: float = 20.0
@@ -196,6 +197,7 @@ class ApiPanelConfig:
     api_key_env: str = "ROBO_PANEL_API_KEY"
     config_path: str = "/api/robot/config"
     levels_path: str = "/api/robot/levels"
+    signals_path: str = "/api/robot/signals"
     events_path: str = "/api/robot/events"
     license_path: str = "/api/robot/check-license"
     timeout_seconds: float = 1.5
@@ -602,6 +604,7 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         tesseract_cmd=_coerce_str(gui.get("tesseract_cmd"), GuiConfig.tesseract_cmd)
         if isinstance(gui, dict)
         else GuiConfig.tesseract_cmd,
+        alert_popup_ocr_roi=_parse_rect(gui.get("alert_popup_ocr_roi")) if isinstance(gui, dict) else None,
         mt5_bridge_path=_coerce_str(gui.get("mt5_bridge_path"), GuiConfig.mt5_bridge_path)
         if isinstance(gui, dict)
         else GuiConfig.mt5_bridge_path,
@@ -803,6 +806,10 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
             ),
             levels_path=_coerce_str(
                 (panel_raw.get("levels_path") if isinstance(panel_raw, dict) else None), ApiPanelConfig.levels_path
+            ),
+            signals_path=_coerce_str(
+                (panel_raw.get("signals_path") if isinstance(panel_raw, dict) else None),
+                ApiPanelConfig.signals_path,
             ),
             events_path=_coerce_str(
                 (panel_raw.get("events_path") if isinstance(panel_raw, dict) else None),

@@ -446,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
         last_batch_signal_ts: float | None = None
         last_batch_set_at: float = 0.0
         last_live_cfg = config
+        pending_arm: dict[str, object] | None = None
 
         def _clear_pending_signals():
             """Remove todos os arquivos de sinal pendentes para evitar trades atrasados."""
@@ -465,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         asset_stage_delay = getattr(args, "asset_stage_delay", None)
 
         def process_signal(data: dict):
-            nonlocal last_license_check, pause_trading, last_live_cfg
+            nonlocal last_license_check, pause_trading, last_live_cfg, pending_arm
             
             # Verificação de licença a cada 5 minutos (300 segundos)
             now_ts = time.time()
@@ -578,7 +579,41 @@ def main(argv: list[str] | None = None) -> int:
                         return int(n * 60), f"{n}M"
                     return None
 
+                def _resolve_signal_expiry_seconds() -> int:
+                    pick = _tf_to_expiry(tf_raw)
+                    if pick is not None:
+                        return int(pick[0])
+                    try:
+                        val = int(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0)
+                        if val > 0:
+                            return val
+                    except Exception:
+                        pass
+                    try:
+                        val = int(getattr(config, "order_duration_seconds", 0) or 0)
+                        if val > 0:
+                            return val
+                    except Exception:
+                        pass
+                    return 60
+
                 tf_raw = str(data.get("timeframe") or data.get("tf") or "").strip()
+                skip_signal_age_check = False
+                if pending_arm is not None and action == "execute":
+                    try:
+                        pending_symbol = str(pending_arm.get("symbol") or "").strip().upper()
+                        pending_timeframe = str(pending_arm.get("timeframe") or "").strip().upper()
+                        incoming_symbol = str(symbol or "").strip().upper()
+                        incoming_timeframe = str(tf_raw or "").strip().upper()
+                        same_pending_symbol = incoming_symbol == pending_symbol
+                        same_pending_timeframe = (
+                            not incoming_timeframe
+                            or not pending_timeframe
+                            or incoming_timeframe == pending_timeframe
+                        )
+                        skip_signal_age_check = same_pending_symbol and same_pending_timeframe
+                    except Exception:
+                        skip_signal_age_check = False
 
                 try:
                     now_epoch = float(time.time())
@@ -587,17 +622,26 @@ def main(argv: list[str] | None = None) -> int:
                             max_age = float(getattr(getattr(last_live_cfg, "gui", None), "signal_max_age_seconds", 20.0) or 20.0)
                         except Exception:
                             max_age = 20.0
-                        if (now_epoch - float(sig_ts)) > float(max_age):
-                            logger.warning(
-                                "MT5 sinal IGNORADO: sinal expirado (age=%.1fs > %.1fs): %s %s ts=%s",
-                                float(now_epoch - float(sig_ts)),
-                                float(max_age),
-                                symbol,
-                                direction,
-                                str(sig_ts_raw),
-                            )
-                            _clear_pending_signals()
-                            return
+                        signal_age = float(now_epoch - float(sig_ts))
+                        if signal_age > float(max_age):
+                            if skip_signal_age_check:
+                                logger.info(
+                                    "MT5 sinal EXECUTE: ignorando expire de %.1fs porque ha ARM pendente para %s %s.",
+                                    float(max_age),
+                                    str(symbol or "").strip().upper(),
+                                    str(tf_raw or "").strip().upper() or "-",
+                                )
+                            else:
+                                logger.warning(
+                                    "MT5 sinal IGNORADO: sinal expirado (age=%.1fs > %.1fs): %s %s ts=%s",
+                                    float(signal_age),
+                                    float(max_age),
+                                    symbol,
+                                    direction,
+                                    str(sig_ts_raw),
+                                )
+                                _clear_pending_signals()
+                                return
                         if last_batch_signal_ts is not None and int(float(sig_ts)) == int(float(last_batch_signal_ts)):
                             logger.warning(
                                 "MT5 sinal IGNORADO: lote de sinais (timestamp) já consumido: %s %s ts=%s",
@@ -708,10 +752,114 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception:
                         pass
 
+                now_mono = time.monotonic()
+                if pending_arm is not None:
+                    try:
+                        pending_deadline = float(pending_arm.get("deadline_monotonic", 0.0) or 0.0)
+                    except Exception:
+                        pending_deadline = 0.0
+                    if pending_deadline > 0.0 and now_mono >= pending_deadline:
+                        pending_symbol = str(pending_arm.get("symbol") or "").strip().upper()
+                        pending_trade_id = str(pending_arm.get("trade_id") or "").strip()
+                        pending_tf = str(pending_arm.get("timeframe") or "").strip().upper()
+                        logger.warning(
+                            "MT5 sinal ARM CANCELADO: timeout aguardando EXECUTE para %s %s.",
+                            pending_symbol,
+                            pending_tf or "-",
+                        )
+                        try:
+                            bot._panel_emit(
+                                "trade_result",
+                                {
+                                    "trade_id": pending_trade_id,
+                                    "iq_symbol": pending_symbol,
+                                    "direction": str(pending_arm.get("direction") or "").strip().lower(),
+                                    "result": "cancelled",
+                                    "is_gale": False,
+                                    "status": "cancelado / timeout_execute",
+                                    "lucro": 0.0,
+                                },
+                            )
+                        except Exception:
+                            pass
+                        pending_arm = None
+                        _clear_pending_signals()
+
+                if pending_arm is not None:
+                    pending_symbol = str(pending_arm.get("symbol") or "").strip().upper()
+                    pending_direction = str(pending_arm.get("direction") or "").strip().lower()
+                    pending_timeframe = str(pending_arm.get("timeframe") or "").strip().upper()
+                    pending_trade_id = str(pending_arm.get("trade_id") or "").strip()
+                    incoming_symbol = str(symbol or "").strip().upper()
+                    incoming_timeframe = str(tf_raw or "").strip().upper()
+                    same_pending_symbol = incoming_symbol == pending_symbol
+                    same_pending_timeframe = (
+                        not incoming_timeframe
+                        or not pending_timeframe
+                        or incoming_timeframe == pending_timeframe
+                    )
+                    if action == "arm" and same_pending_symbol and same_pending_timeframe:
+                        wait_expiry_seconds = int(max(60, _resolve_signal_expiry_seconds()))
+                        wait_timeout_seconds = int(wait_expiry_seconds + 60)
+                        pending_arm["deadline_monotonic"] = float(time.monotonic()) + float(wait_timeout_seconds)
+                        pending_arm["expiry_seconds"] = int(wait_expiry_seconds)
+                        if incoming_timeframe:
+                            pending_arm["timeframe"] = incoming_timeframe
+                        if direction in {"call", "put"}:
+                            pending_arm["direction"] = direction
+                        logger.info(
+                            "MT5 sinal ARM RENOVADO: aguardando EXECUTE de %s %s por ate %ds (direcao=%s).",
+                            pending_symbol,
+                            incoming_timeframe or pending_timeframe or "-",
+                            int(wait_timeout_seconds),
+                            str(pending_arm.get("direction") or "").strip().lower() or "-",
+                        )
+                        try:
+                            bot._panel_emit(
+                                "trade_step",
+                                {
+                                    "step": "signal_rearmed",
+                                    "trade_id": pending_trade_id,
+                                    "iq_symbol": pending_symbol,
+                                    "direction": str(pending_arm.get("direction") or "").strip().lower(),
+                                    "execute_timeout_seconds": float(wait_timeout_seconds),
+                                    "expiry_seconds": float(wait_expiry_seconds),
+                                },
+                            )
+                        except Exception:
+                            pass
+                        _clear_pending_signals()
+                        return
+                    if action != "execute":
+                        logger.warning(
+                            "MT5 sinal IGNORADO: aguardando EXECUTE pendente para %s %s.",
+                            pending_symbol,
+                            pending_timeframe or "-",
+                        )
+                        _clear_pending_signals()
+                        return
+                    if symbol.upper() != pending_symbol:
+                        logger.warning(
+                            "MT5 sinal EXECUTE IGNORADO: aguardando EXECUTE de %s, recebido %s.",
+                            pending_symbol,
+                            symbol.upper(),
+                        )
+                        _clear_pending_signals()
+                        return
+                    if pending_direction in {"call", "put"} and direction != pending_direction:
+                        logger.warning(
+                            "MT5 sinal EXECUTE IGNORADO: direcao divergente para %s (esperado=%s recebido=%s).",
+                            pending_symbol,
+                            pending_direction,
+                            direction,
+                        )
+                        _clear_pending_signals()
+                        return
+                    trade_id = pending_trade_id or f"trd_{uuid.uuid4().hex[:8]}"
+                else:
+                    trade_id = f"trd_{uuid.uuid4().hex[:8]}"
+
                 logger.info("MT5 sinal: %s %s %s", symbol, direction, action)
-                
-                # Gera um ID único para este ciclo de trade (Inicial + Gales)
-                trade_id = f"trd_{uuid.uuid4().hex[:8]}"
 
                 try:
                     now_epoch2 = float(time.time())
@@ -725,35 +873,99 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:
                     pass
                 
-                # --- EXECUÇÃO DO TRADE ---
-                # (O restante da lógica de execução permanece a mesma)
-                
-                # --- REPORTA ABERTURA AO PAINEL ---
-                bot._panel_emit("trade_opened", {
-                    "trade_id": trade_id,
-                    "iq_symbol": symbol,
-                    "direction": direction,
-                    "status": "aberto",
-                    "is_gale": False
-                })
+                if action == "arm":
+                    # Limpa sinais que possam ter acumulado antes de começar a preparação.
+                    _clear_pending_signals()
 
-                # Limpa sinais que possam ter acumulado antes de começar
-                _clear_pending_signals()
+                    # ARM prepara somente o ativo atual, valor, tempo e botão +.
+                    ok_open = bot._open_asset(symbol, step_delay_seconds=asset_step_delay, stage_delay_seconds=asset_stage_delay)
+                    if not ok_open:
+                        logger.warning("MT5 sinal IGNORADO: não foi possível abrir o ativo (fechado/indisponível): %s", symbol)
+                        _clear_pending_signals()
+                        return
 
-                # Abre o ativo confiando no clique (Watchlist OCR já garante o foco)
-                ok_open = bot._open_asset(symbol, step_delay_seconds=asset_step_delay, stage_delay_seconds=asset_stage_delay)
-                if not ok_open:
-                    logger.warning("MT5 sinal IGNORADO: não foi possível abrir o ativo (fechado/indisponível): %s", symbol)
+                    time.sleep(1.0)
+                    active_asset = bot._get_active_asset_name()
+                    if active_asset:
+                        logger.info("Ativo detectado na tela (Informativo): %s", active_asset)
+
+                    try:
+                        prepared_stake = float(bot._prepare_trade())
+                        wait_expiry_seconds = int(max(60, _resolve_signal_expiry_seconds()))
+                        wait_timeout_seconds = int(wait_expiry_seconds + 60)
+                        pending_arm = {
+                            "trade_id": trade_id,
+                            "symbol": symbol.upper(),
+                            "direction": direction,
+                            "timeframe": str(tf_raw or "").strip().upper(),
+                            "expiry_seconds": int(wait_expiry_seconds),
+                            "deadline_monotonic": float(time.monotonic()) + float(wait_timeout_seconds),
+                            "stake": float(prepared_stake),
+                        }
+                        bot._panel_emit(
+                            "trade_step",
+                            {
+                                "step": "signal_armed",
+                                "trade_id": trade_id,
+                                "iq_symbol": symbol,
+                                "direction": direction,
+                                "stake": float(prepared_stake),
+                                "expiry_seconds": float(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0),
+                                "execute_timeout_seconds": float(wait_timeout_seconds),
+                            },
+                        )
+                    except RuntimeError as e:
+                        if "expiry_option_unavailable:" in str(e):
+                            reason = str(e).strip()
+                            logger.warning(
+                                "MT5 sinal ARM IGNORADO: não foi possível preparar a expiração (%s).",
+                                reason,
+                            )
+                            _clear_pending_signals()
+                            return
+                        raise
+                    logger.info(
+                        "MT5 sinal ARM: ativo preparado e aguardando EXECUTE de %s por ate %ds.",
+                        symbol.upper(),
+                        int(wait_timeout_seconds),
+                    )
                     _clear_pending_signals()
                     return
-                
-                # Apenas log informativo, sem travar o trade
-                time.sleep(1.0)
-                active_asset = bot._get_active_asset_name()
-                if active_asset:
-                    logger.info("Ativo detectado na tela (Informativo): %s", active_asset)
 
                 if action != "arm":
+                    if pending_arm is None:
+                        # Sem ARM pendente, qualquer sinal não-ARM executa o fluxo completo.
+                        _clear_pending_signals()
+                        ok_open = bot._open_asset(symbol, step_delay_seconds=asset_step_delay, stage_delay_seconds=asset_stage_delay)
+                        if not ok_open:
+                            logger.warning("MT5 sinal IGNORADO: não foi possível abrir o ativo (fechado/indisponível): %s", symbol)
+                            _clear_pending_signals()
+                            return
+
+                        time.sleep(1.0)
+                        active_asset = bot._get_active_asset_name()
+                        if active_asset:
+                            logger.info("Ativo detectado na tela (Informativo): %s", active_asset)
+                    else:
+                        logger.info(
+                            "MT5 sinal EXECUTE: ativo ja preparado no modo ARM para %s; realizando somente CALL/PUT.",
+                            str(pending_arm.get("symbol") or "").strip().upper(),
+                        )
+
+                    bot._panel_emit("trade_opened", {
+                        "trade_id": trade_id,
+                        "iq_symbol": symbol,
+                        "direction": direction,
+                        "status": "aberto",
+                        "is_gale": False
+                    })
+
+                    if pending_arm is not None:
+                        logger.info(
+                            "MT5 sinal EXECUTE: reutilizando ARM pendente de %s %s.",
+                            str(pending_arm.get("symbol") or "").strip().upper(),
+                            str(pending_arm.get("timeframe") or "").strip().upper() or "-",
+                        )
                     # 1. Tenta ler o horário de término no menu de expiração
                     finish_time = bot._find_expiry_finish_time(bot._gui)
                     
@@ -782,7 +994,13 @@ def main(argv: list[str] | None = None) -> int:
                             pass
 
                     try:
-                        stake_used = float(bot._execute_trade(direction))
+                        if pending_arm is not None:
+                            armed_stake = pending_arm.get("stake")
+                            stake_used = float(armed_stake) if armed_stake is not None else None
+                            bot._apply_trade_expiry()
+                            bot._click_trade_direction(direction, stake_value=stake_used)
+                        else:
+                            stake_used = float(bot._execute_trade(direction))
                     except RuntimeError as e:
                         if "expiry_option_unavailable:" in str(e):
                             reason = str(e).strip()
@@ -808,6 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
                             _clear_pending_signals()
                             return
                         raise
+                    pending_arm = None
                     trade_open_dt = datetime.datetime.now()
                     
                     # 2. Busca ativa por Balão ou Cronômetro Vermelho

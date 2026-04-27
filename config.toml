@@ -129,6 +129,7 @@ robot_id = "demo"
 api_key_env = "ROBO_PANEL_API_KEY"
 config_path = "/api/robot/config"
 levels_path = "/api/robot/levels"
+signals_path = "/api/robot/signals"
 events_path = "/api/robot/events"
 timeout_seconds = 1.5
 levels_poll_interval_seconds = 2.0

@@ -12,7 +12,7 @@ input bool   InpAutoRearmEnabled = false;
 input int    InpAutoRearmSeconds = 300;
 input int    InpCooldownSeconds = 20;
 input bool   InpUseChartLevels = true;
-input int    InpChartScanSeconds = 1;
+input int    InpChartScanSeconds = 5;
 input string InpChartCallPrefix = "GC_CALL_";
 input string InpChartPutPrefix = "GC_PUT_";
 input bool   InpChartUseColorFallback = false;
@@ -23,6 +23,7 @@ input int    InpPanelY = 20;
 input int    InpPanelButtonW = 160;
 input int    InpPanelButtonH = 24;
 input string InpSignalTimeframeDefault = "M5";
+input string InpSignalFonte = "suporte_resistencia";
 input string InpLevelsApiUrl = "https://gcsoftwares.com/api/robot/levels/by-symbol-text";
 input string InpLevelsApiMethod = "GET";
 input bool   InpApiSendSymbol = true;
@@ -32,6 +33,12 @@ input int    InpMinApiFetchSeconds = 30;
 input int    InpApiBackoffSecondsOn429 = 30;
 input int    InpApiCacheMaxAgeSeconds = 300;
 input int    InpLogApiResponseHeadChars = 180;
+input bool   InpPanelSyncEnabled = true;
+input bool   InpPanelSyncOnInit = true;
+input string InpPanelSyncEventsUrl = "https://gcsoftwares.com/api/robot/levels/events";
+input string InpPanelSyncSnapshotUrl = "https://gcsoftwares.com/api/robot/levels/snapshot";
+input string InpPanelSyncBearerToken = "";
+input bool   InpPanelSyncVerbose = false;
 input bool   InpEnableLog = true;
 input int    InpLogIntervalSeconds = 60;
 input int    InpLogReloadIntervalSeconds = 60;
@@ -41,6 +48,9 @@ input bool   InpEnableSignalAlert = true;
 input bool   InpEnableSignalSound = true;
 input string InpSignalSoundFile = "alert.wav";
 input bool   InpVerboseSignals = true;
+input bool   InpSkipUntilLossCycleEnabled = true;
+input bool   InpSkipUntilLossVerbose = true;
+input bool   InpShowSkipUntilLossStatus = true;
 input bool   InpDebugTouchBlocks = false;
 input int    InpDebugTouchIntervalSeconds = 2;
 input bool   InpDrawLevelsOnChart = true;
@@ -78,6 +88,19 @@ int      g_pendingPlaceDir = 0;
 string   g_signalTimeframe = "";
 double   g_lastAsk = 0.0;
 double   g_lastBid = 0.0;
+bool     g_cyclePendingActive = false;
+bool     g_cyclePendingSent = false;
+bool     g_cyclePendingIsCall = false;
+double   g_cyclePendingLevel = 0.0;
+datetime g_cyclePendingBarTime = 0;
+string   g_cyclePendingLevelId = "";
+string   g_cyclePendingSymbol = "";
+int      g_cyclePendingTf = 0;
+string   g_cycleLastResult = "";
+bool     g_cycleLastResultSent = false;
+datetime g_cycleLastResultAt = 0;
+string   g_cycleLastResultSymbol = "";
+bool     g_cycleLastResultManual = false;
 
 int OnInit()
 {
@@ -91,6 +114,8 @@ int OnInit()
          Print("Fonte de níveis=API url=", InpLevelsApiUrl, " robot_id=", InpLevelsApiRobotId);
    }
    g_signalTimeframe = _NormalizeTf(InpSignalTimeframeDefault);
+   _SkipCycleSyncLastResultFromGlobal();
+   _SkipCycleSyncPendingFromGlobal();
    string gvTf = _TfKey();
    if(GlobalVariableCheck(gvTf))
    {
@@ -100,14 +125,587 @@ int OnInit()
    if(StringLen(g_signalTimeframe) == 0) g_signalTimeframe = _GetTimeframeString();
    if(InpUseChartLevels && InpEnableChartPanel) _CreateChartPanel();
    _ReloadLevels();
+   _UpdateSkipCycleStatusVisual();
+   if(InpPanelSyncEnabled && InpPanelSyncOnInit) _PanelSyncSnapshot();
    return(INIT_SUCCEEDED);
 }
 
 void OnDeinit(const int reason)
 {
    EventKillTimer();
+   _SkipCycleSyncPendingFromGlobal();
+   if(g_cyclePendingActive && _NormalizeSymbol(g_cyclePendingSymbol) == _NormalizeSymbol(_Symbol))
+      _SetPendingLineVisual(false);
    _DeleteChartLevelLines();
    _DeleteChartPanel();
+}
+
+void _CreateLabel(string name, string text, int x, int y, color c, int fontSize)
+{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_CORNER, InpPanelCorner);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+}
+
+void _CreateRectLabel(string name, int x, int y, int w, int h, color bg)
+{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_CORNER, InpPanelCorner);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clrDimGray);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+}
+
+int _TfSeconds(int tf)
+{
+   switch(tf)
+   {
+      case PERIOD_M1: return(60);
+      case PERIOD_M5: return(300);
+      case PERIOD_M15: return(900);
+      case PERIOD_M30: return(1800);
+      case PERIOD_H1: return(3600);
+      case PERIOD_H4: return(14400);
+      case PERIOD_D1: return(86400);
+      case PERIOD_W1: return(604800);
+      case PERIOD_MN1: return(2592000);
+   }
+   return(60);
+}
+
+string _SkipCycleScope()
+{
+   string s = StringTrimLeft(StringTrimRight(InpLevelsApiRobotId));
+   if(StringLen(s) == 0) s = StringTrimLeft(StringTrimRight(InpSignalFonte));
+   if(StringLen(s) == 0) s = "default";
+   return(s);
+}
+
+string _SkipCycleStateKey()
+{
+   return("GC_SKIP_LOSS_STATE_" + _SkipCycleScope());
+}
+
+string _SkipCycleLockKey()
+{
+   return("GC_SKIP_LOSS_LOCK_" + _SkipCycleScope());
+}
+
+string _SkipCyclePendingActiveKey()
+{
+   return("GC_SKIP_LOSS_PENDING_ACTIVE_" + _SkipCycleScope());
+}
+
+string _SkipCyclePendingSentKey()
+{
+   return("GC_SKIP_LOSS_PENDING_SENT_" + _SkipCycleScope());
+}
+
+string _SkipCyclePendingIsCallKey()
+{
+   return("GC_SKIP_LOSS_PENDING_ISCALL_" + _SkipCycleScope());
+}
+
+string _SkipCyclePendingLevelKey()
+{
+   return("GC_SKIP_LOSS_PENDING_LEVEL_" + _SkipCycleScope());
+}
+
+string _SkipCyclePendingBarTimeKey()
+{
+   return("GC_SKIP_LOSS_PENDING_BARTIME_" + _SkipCycleScope());
+}
+
+string _SkipCyclePendingTfKey()
+{
+   return("GC_SKIP_LOSS_PENDING_TF_" + _SkipCycleScope());
+}
+
+string _SkipCycleLastResultKey()
+{
+   return("GC_SKIP_LOSS_LAST_RESULT_" + _SkipCycleScope());
+}
+
+string _SkipCycleLastResultSentKey()
+{
+   return("GC_SKIP_LOSS_LAST_SENT_" + _SkipCycleScope());
+}
+
+string _SkipCycleLastResultAtKey()
+{
+   return("GC_SKIP_LOSS_LAST_AT_" + _SkipCycleScope());
+}
+
+string _SkipCycleLastResultOriginKey()
+{
+   return("GC_SKIP_LOSS_LAST_ORIGIN_" + _SkipCycleScope());
+}
+
+string _SkipCycleStateLabel(int st)
+{
+   if(st == 1) return("SEND_NEXT");
+   return("WAIT_LOSS");
+}
+
+int _SkipCycleGetState()
+{
+   string k = _SkipCycleStateKey();
+   if(!GlobalVariableCheck(k))
+   {
+      GlobalVariableSet(k, 0.0);
+      return(0);
+   }
+   return((int)MathRound(GlobalVariableGet(k)));
+}
+
+void _SkipCycleSetState(int st)
+{
+   GlobalVariableSet(_SkipCycleStateKey(), double(st));
+}
+
+string _SkipCycleMetaFileName()
+{
+   string raw = _SkipCycleScope();
+   string safe = "";
+   for(int i=0; i<StringLen(raw); i++)
+   {
+      int c = StringGetCharacter(raw, i);
+      bool ok = ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45);
+      safe += (ok ? StringSubstr(raw, i, 1) : "_");
+   }
+   if(StringLen(safe) == 0) safe = "default";
+   return("gc_skip_loss_" + safe + ".csv");
+}
+
+void _SkipCycleLoadMetaStrings(string &lastSymbol, string &pendingSymbol)
+{
+   lastSymbol = "";
+   pendingSymbol = "";
+
+   int h = FileOpen(_SkipCycleMetaFileName(), FILE_COMMON|FILE_READ|FILE_CSV|FILE_ANSI, ';');
+   if(h == INVALID_HANDLE) return;
+
+   if(!FileIsEnding(h)) lastSymbol = StringTrimLeft(StringTrimRight(FileReadString(h)));
+   if(!FileIsEnding(h)) pendingSymbol = StringTrimLeft(StringTrimRight(FileReadString(h)));
+   FileClose(h);
+}
+
+void _SkipCyclePersistMetaStrings()
+{
+   int h = FileOpen(_SkipCycleMetaFileName(), FILE_COMMON|FILE_WRITE|FILE_CSV|FILE_ANSI, ';');
+   if(h == INVALID_HANDLE) return;
+   FileWrite(h, g_cycleLastResultSymbol, g_cyclePendingSymbol);
+   FileClose(h);
+}
+
+string _SkipCycleTfLabel(int tf)
+{
+   string out = _NormalizeTf(IntegerToString(tf));
+   if(StringLen(out) == 0) out = "M" + IntegerToString(tf);
+   return(out);
+}
+
+bool _SkipCyclePendingGlobalActive()
+{
+   string k = _SkipCyclePendingActiveKey();
+   if(!GlobalVariableCheck(k)) return(false);
+   return(MathRound(GlobalVariableGet(k)) != 0);
+}
+
+void _SkipCycleSyncLastResultFromGlobal()
+{
+   string lastSymbol = "";
+   string pendingSymbol = "";
+   _SkipCycleLoadMetaStrings(lastSymbol, pendingSymbol);
+
+   g_cycleLastResult = "";
+   g_cycleLastResultSent = false;
+   g_cycleLastResultAt = 0;
+   g_cycleLastResultSymbol = lastSymbol;
+   g_cycleLastResultManual = false;
+
+   string resultKey = _SkipCycleLastResultKey();
+   if(GlobalVariableCheck(resultKey))
+   {
+      int code = (int)MathRound(GlobalVariableGet(resultKey));
+      if(code > 0) g_cycleLastResult = "WIN";
+      else if(code < 0) g_cycleLastResult = "LOSS";
+   }
+
+   string sentKey = _SkipCycleLastResultSentKey();
+   if(GlobalVariableCheck(sentKey))
+      g_cycleLastResultSent = (MathRound(GlobalVariableGet(sentKey)) != 0);
+
+   string atKey = _SkipCycleLastResultAtKey();
+   if(GlobalVariableCheck(atKey))
+      g_cycleLastResultAt = (datetime)MathRound(GlobalVariableGet(atKey));
+
+   string originKey = _SkipCycleLastResultOriginKey();
+   if(GlobalVariableCheck(originKey))
+      g_cycleLastResultManual = (MathRound(GlobalVariableGet(originKey)) != 0);
+}
+
+void _SkipCycleClearLastResultGlobal()
+{
+   GlobalVariableDel(_SkipCycleLastResultKey());
+   GlobalVariableDel(_SkipCycleLastResultSentKey());
+   GlobalVariableDel(_SkipCycleLastResultAtKey());
+   GlobalVariableDel(_SkipCycleLastResultOriginKey());
+   g_cycleLastResult = "";
+   g_cycleLastResultSent = false;
+   g_cycleLastResultAt = 0;
+   g_cycleLastResultSymbol = "";
+   g_cycleLastResultManual = false;
+   _SkipCyclePersistMetaStrings();
+}
+
+void _SkipCyclePersistLastResult(string result, bool sent, datetime at, string symbol, bool manual)
+{
+   int code = 0;
+   string up = _ToUpper(StringTrimLeft(StringTrimRight(result)));
+   if(up == "WIN") code = 1;
+   else if(up == "LOSS") code = -1;
+
+   GlobalVariableSet(_SkipCycleLastResultKey(), double(code));
+   GlobalVariableSet(_SkipCycleLastResultSentKey(), (sent ? 1.0 : 0.0));
+   GlobalVariableSet(_SkipCycleLastResultAtKey(), double(at));
+   GlobalVariableSet(_SkipCycleLastResultOriginKey(), (manual ? 1.0 : 0.0));
+
+   g_cycleLastResult = up;
+   g_cycleLastResultSent = sent;
+   g_cycleLastResultAt = at;
+   g_cycleLastResultSymbol = StringTrimLeft(StringTrimRight(symbol));
+   g_cycleLastResultManual = manual;
+   _SkipCyclePersistMetaStrings();
+}
+
+void _SkipCycleClearLocalPending()
+{
+   g_cyclePendingActive = false;
+   g_cyclePendingSent = false;
+   g_cyclePendingIsCall = false;
+   g_cyclePendingLevel = 0.0;
+   g_cyclePendingBarTime = 0;
+   g_cyclePendingLevelId = "";
+   g_cyclePendingSymbol = "";
+   g_cyclePendingTf = 0;
+}
+
+void _SkipCycleClearPendingGlobal()
+{
+   GlobalVariableSet(_SkipCyclePendingActiveKey(), 0.0);
+   GlobalVariableDel(_SkipCyclePendingSentKey());
+   GlobalVariableDel(_SkipCyclePendingIsCallKey());
+   GlobalVariableDel(_SkipCyclePendingLevelKey());
+   GlobalVariableDel(_SkipCyclePendingBarTimeKey());
+   GlobalVariableDel(_SkipCyclePendingTfKey());
+   g_cyclePendingSymbol = "";
+   _SkipCyclePersistMetaStrings();
+}
+
+void _SkipCyclePersistPendingGlobal()
+{
+   GlobalVariableSet(_SkipCyclePendingActiveKey(), 1.0);
+   GlobalVariableSet(_SkipCyclePendingSentKey(), (g_cyclePendingSent ? 1.0 : 0.0));
+   GlobalVariableSet(_SkipCyclePendingIsCallKey(), (g_cyclePendingIsCall ? 1.0 : 0.0));
+   GlobalVariableSet(_SkipCyclePendingLevelKey(), g_cyclePendingLevel);
+   GlobalVariableSet(_SkipCyclePendingBarTimeKey(), double(g_cyclePendingBarTime));
+   GlobalVariableSet(_SkipCyclePendingTfKey(), double(g_cyclePendingTf));
+   _SkipCyclePersistMetaStrings();
+}
+
+void _SkipCycleSyncPendingFromGlobal()
+{
+   string lastSymbol = "";
+   string pendingSymbol = "";
+   _SkipCycleLoadMetaStrings(lastSymbol, pendingSymbol);
+
+   _SkipCycleClearLocalPending();
+   if(!_SkipCyclePendingGlobalActive()) return;
+
+   g_cyclePendingActive = true;
+   g_cyclePendingSent = (GlobalVariableCheck(_SkipCyclePendingSentKey()) && MathRound(GlobalVariableGet(_SkipCyclePendingSentKey())) != 0);
+   g_cyclePendingIsCall = (GlobalVariableCheck(_SkipCyclePendingIsCallKey()) && MathRound(GlobalVariableGet(_SkipCyclePendingIsCallKey())) != 0);
+   if(GlobalVariableCheck(_SkipCyclePendingLevelKey())) g_cyclePendingLevel = GlobalVariableGet(_SkipCyclePendingLevelKey());
+   if(GlobalVariableCheck(_SkipCyclePendingBarTimeKey())) g_cyclePendingBarTime = (datetime)MathRound(GlobalVariableGet(_SkipCyclePendingBarTimeKey()));
+   if(GlobalVariableCheck(_SkipCyclePendingTfKey())) g_cyclePendingTf = (int)MathRound(GlobalVariableGet(_SkipCyclePendingTfKey()));
+   g_cyclePendingSymbol = pendingSymbol;
+}
+
+void _SkipCycleManualSet(string result, string symbol)
+{
+   string sym = StringTrimLeft(StringTrimRight(symbol));
+   if(StringLen(sym) == 0) sym = _Symbol;
+
+   _SetPendingLineVisual(false);
+   _SkipCycleReleaseLock();
+   _SkipCycleClearPendingGlobal();
+   _SkipCycleClearLocalPending();
+
+   string up = _ToUpper(StringTrimLeft(StringTrimRight(result)));
+   if(up == "WIN")
+   {
+      _SkipCycleSetState(0);
+      _SkipCyclePersistLastResult("WIN", false, TimeCurrent(), sym, true);
+      _SkipCycleLog(StringFormat("ajuste manual: ultimo=WIN sym=%s next_state=%s", sym, _SkipCycleStateLabel(_SkipCycleGetState())));
+   }
+   else if(up == "LOSS")
+   {
+      _SkipCycleSetState(1);
+      _SkipCyclePersistLastResult("LOSS", false, TimeCurrent(), sym, true);
+      _SkipCycleLog(StringFormat("ajuste manual: ultimo=LOSS sym=%s next_state=%s", sym, _SkipCycleStateLabel(_SkipCycleGetState())));
+   }
+   else
+   {
+      _SkipCycleSetState(0);
+      _SkipCycleClearLastResultGlobal();
+      _SkipCycleLog("ajuste manual: ciclo limpo; proximo toque sera avaliado automaticamente");
+   }
+
+   _UpdateSkipCycleStatusVisual();
+}
+
+bool _SkipCycleLockActive()
+{
+   if(_SkipCyclePendingGlobalActive()) return(true);
+   string k = _SkipCycleLockKey();
+   if(!GlobalVariableCheck(k)) return(false);
+   double v = GlobalVariableGet(k);
+   if(v <= 0.0)
+   {
+      GlobalVariableDel(k);
+      return(false);
+   }
+   if(TimeCurrent() > (datetime)MathRound(v))
+   {
+      GlobalVariableDel(k);
+      return(false);
+   }
+   return(true);
+}
+
+void _SkipCycleAcquireLock()
+{
+   int secs = _TfSeconds(Period());
+   datetime exp = TimeCurrent() + MathMax(120, secs * 2);
+   GlobalVariableSet(_SkipCycleLockKey(), double(exp));
+}
+
+void _SkipCycleReleaseLock()
+{
+   GlobalVariableDel(_SkipCycleLockKey());
+}
+
+void _SkipCycleLog(string msg)
+{
+   if(!InpEnableLog || !InpSkipUntilLossVerbose) return;
+   Print("SkipUntilLoss: ", msg);
+}
+
+void _SkipCycleStartPending(bool isCall, double level, datetime barTime, bool sent, string levelId)
+{
+   g_cyclePendingActive = true;
+   g_cyclePendingSent = sent;
+   g_cyclePendingIsCall = isCall;
+   g_cyclePendingLevel = level;
+   g_cyclePendingBarTime = barTime;
+   g_cyclePendingLevelId = levelId;
+   g_cyclePendingSymbol = _Symbol;
+   g_cyclePendingTf = Period();
+   _SkipCyclePersistPendingGlobal();
+   _SkipCycleAcquireLock();
+   _SkipCycleLog(StringFormat("pending iniciado sym=%s dir=%s level=%s mode=%s state=%s",
+      _Symbol,
+      (isCall ? "CALL" : "PUT"),
+      DoubleToString(level, Digits),
+      (sent ? "sent" : "virtual"),
+      _SkipCycleStateLabel(_SkipCycleGetState())));
+   _SetPendingLineVisual(true);
+   _UpdateSkipCycleStatusVisual();
+}
+
+void _SkipCycleClearPending()
+{
+   _SkipCycleClearPendingGlobal();
+   _SkipCycleClearLocalPending();
+}
+
+string _FmtMMSS(int totalSeconds)
+{
+   if(totalSeconds < 0) totalSeconds = 0;
+   int mm = totalSeconds / 60;
+   int ss = totalSeconds % 60;
+   return(StringFormat("%02d:%02d", mm, ss));
+}
+
+void _SetPendingLineVisual(bool active)
+{
+   if(!InpUseChartLevels) return;
+   if(StringLen(g_cyclePendingLevelId) == 0) return;
+   if(ObjectFind(0, g_cyclePendingLevelId) < 0) return;
+   if(active)
+   {
+      ObjectSetInteger(0, g_cyclePendingLevelId, OBJPROP_COLOR, C'160,32,240');
+      ObjectSetInteger(0, g_cyclePendingLevelId, OBJPROP_WIDTH, InpLevelsLineWidth + 1);
+      return;
+   }
+   _SetChartLineArmedColor(g_cyclePendingLevelId, g_cyclePendingIsCall, false);
+}
+
+void _UpdateSkipCycleStatusVisual()
+{
+   _SkipCycleSyncLastResultFromGlobal();
+   _SkipCycleSyncPendingFromGlobal();
+   string box = "GC_UI_SKIP_BOX";
+   string h1  = "GC_UI_SKIP_H1";
+   string h2  = "GC_UI_SKIP_H2";
+   string h3  = "GC_UI_SKIP_H3";
+   string h4  = "GC_UI_SKIP_H4";
+   string h5  = "GC_UI_SKIP_H5";
+
+   if(!InpShowSkipUntilLossStatus)
+   {
+      ObjectDelete(0, box);
+      ObjectDelete(0, h1);
+      ObjectDelete(0, h2);
+      ObjectDelete(0, h3);
+      ObjectDelete(0, h4);
+      ObjectDelete(0, h5);
+      return;
+   }
+
+   int x = InpPanelX + InpPanelButtonW + 12;
+   int y = InpPanelY;
+   if(!InpEnableChartPanel)
+   {
+      x = InpPanelX;
+      y = InpPanelY;
+   }
+
+   int st = _SkipCycleGetState();
+   bool lockActive = _SkipCycleLockActive();
+   color stateColor = (st == 1 ? clrLime : clrTomato);
+   string line1 = "SkipUntilLoss: " + (InpSkipUntilLossCycleEnabled ? "ON" : "OFF");
+   string line2 = "Estado: " + _SkipCycleStateLabel(st);
+   string line3 = "Avaliando: " + (lockActive ? "SIM" : "NAO");
+   if(g_cyclePendingActive)
+   {
+      int tfSecs = _TfSeconds(g_cyclePendingTf > 0 ? g_cyclePendingTf : Period());
+      int rem = (int)((g_cyclePendingBarTime + tfSecs) - TimeCurrent());
+      line3 += "  Fecha em " + _FmtMMSS(rem);
+   }
+   string line4 = "Em analise: ";
+   if(g_cyclePendingActive)
+   {
+      int pd = (int)MarketInfo(g_cyclePendingSymbol, MODE_DIGITS);
+      if(pd <= 0) pd = Digits;
+      line4 += g_cyclePendingSymbol + " " + _SkipCycleTfLabel(g_cyclePendingTf) + " ";
+      line4 += (g_cyclePendingIsCall ? "CALL " : "PUT ") + DoubleToString(g_cyclePendingLevel, pd) + " [" + (g_cyclePendingSent ? "sent" : "virtual") + "]";
+   }
+   else if(lockActive)
+      line4 += "outro grafico";
+   else
+      line4 += "nenhum";
+
+   string line5 = "Ultimo: -";
+   if(StringLen(g_cycleLastResult) > 0)
+   {
+      string mode = (g_cycleLastResultManual ? "manual" : (g_cycleLastResultSent ? "sent" : "virtual"));
+      string sym = (StringLen(g_cycleLastResultSymbol) > 0 ? " " + g_cycleLastResultSymbol : "");
+      line5 = "Ultimo: " + g_cycleLastResult + sym + " [" + mode + "]";
+   }
+
+   _CreateRectLabel(box, x, y, 215, 84, C'35,35,35');
+   _CreateLabel(h1, line1, x + 8, y + 6, clrWhite, 9);
+   _CreateLabel(h2, line2, x + 8, y + 23, stateColor, 9);
+   _CreateLabel(h3, line3, x + 8, y + 40, (lockActive ? clrGold : clrSilver), 8);
+   _CreateLabel(h4, line4, x + 8, y + 56, clrWhite, 8);
+   _CreateLabel(h5, line5, x + 8, y + 70, clrSilver, 8);
+}
+
+void _SkipCycleProcessPending()
+{
+   if(!InpSkipUntilLossCycleEnabled) return;
+   _SkipCycleSyncPendingFromGlobal();
+   if(!g_cyclePendingActive) return;
+   if(StringLen(g_cyclePendingSymbol) == 0 || g_cyclePendingTf <= 0 || g_cyclePendingBarTime <= 0) return;
+
+   SymbolSelect(g_cyclePendingSymbol, true);
+   int shift = iBarShift(g_cyclePendingSymbol, g_cyclePendingTf, g_cyclePendingBarTime, true);
+   if(shift < 0 || shift == 0) return;
+
+   double closePrice = iClose(g_cyclePendingSymbol, g_cyclePendingTf, shift);
+   if(closePrice <= 0.0) return;
+
+   double tol = InpTouchTolerancePoints * Point;
+   if(tol < 0.0) tol = 0.0;
+   double winThreshold = (g_cyclePendingIsCall ? (g_cyclePendingLevel + tol) : (g_cyclePendingLevel - tol));
+   bool win = (g_cyclePendingIsCall ? (closePrice > winThreshold) : (closePrice < winThreshold));
+   int newState = (win ? 0 : 1);
+   int pd = (int)MarketInfo(g_cyclePendingSymbol, MODE_DIGITS);
+   if(pd <= 0) pd = Digits;
+   _SkipCycleSetState(newState);
+   _SkipCyclePersistLastResult((win ? "WIN" : "LOSS"), g_cyclePendingSent, TimeCurrent(), g_cyclePendingSymbol, false);
+   _SkipCycleLog(StringFormat("pending fechado sym=%s dir=%s level=%s tol=%s win_threshold=%s close=%s result=%s mode=%s next_state=%s",
+      g_cyclePendingSymbol,
+      (g_cyclePendingIsCall ? "CALL" : "PUT"),
+      DoubleToString(g_cyclePendingLevel, pd),
+      DoubleToString(tol, pd),
+      DoubleToString(winThreshold, pd),
+      DoubleToString(closePrice, pd),
+      (win ? "WIN" : "LOSS"),
+      (g_cyclePendingSent ? "sent" : "virtual"),
+      _SkipCycleStateLabel(newState)));
+
+   _SkipCycleReleaseLock();
+   if(_NormalizeSymbol(g_cyclePendingSymbol) == _NormalizeSymbol(_Symbol))
+      _SetPendingLineVisual(false);
+   _SkipCycleClearPending();
+   _UpdateSkipCycleStatusVisual();
+}
+
+void _ConsumeCallTouch(int idx, double level, datetime barTime, string lvlId)
+{
+   if(idx < ArraySize(g_callTriggered)) g_callTriggered[idx] = true;
+   g_callLastSent[idx] = TimeCurrent();
+   if(idx < ArraySize(g_callLastBarSent)) g_callLastBarSent[idx] = barTime;
+   if(idx < ArraySize(g_callArmed)) g_callArmed[idx] = false;
+   string k = _ArmingKey(_Symbol, "CALL", lvlId, level);
+   if(InpAutoRearmEnabled && InpAutoRearmSeconds > 0)
+      GlobalVariableSet(k, -double(TimeCurrent() + InpAutoRearmSeconds));
+   else
+      GlobalVariableSet(k, 0.0);
+   if(InpUseChartLevels) _SetChartLineArmedColor(lvlId, true, false);
+   if(StringLen(lvlId) > 0) _PanelSyncUpsert(lvlId, true, level, false);
+}
+
+void _ConsumePutTouch(int idx, double level, datetime barTime, string lvlId)
+{
+   if(idx < ArraySize(g_putTriggered)) g_putTriggered[idx] = true;
+   g_putLastSent[idx] = TimeCurrent();
+   if(idx < ArraySize(g_putLastBarSent)) g_putLastBarSent[idx] = barTime;
+   if(idx < ArraySize(g_putArmed)) g_putArmed[idx] = false;
+   string k = _ArmingKey(_Symbol, "PUT", lvlId, level);
+   if(InpAutoRearmEnabled && InpAutoRearmSeconds > 0)
+      GlobalVariableSet(k, -double(TimeCurrent() + InpAutoRearmSeconds));
+   else
+      GlobalVariableSet(k, 0.0);
+   if(InpUseChartLevels) _SetChartLineArmedColor(lvlId, false, false);
+   if(StringLen(lvlId) > 0) _PanelSyncUpsert(lvlId, false, level, false);
 }
 
 void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
@@ -126,9 +724,11 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       bool ok = ChartXYToTimePrice(0, x, y, sub, t, price);
       if(ok && price > 0.0)
       {
-         _CreateChartLevelLineAtPrice(g_pendingPlaceDir > 0, price);
+         bool isCall = (g_pendingPlaceDir > 0);
+         string lid = _CreateChartLevelLineAtPriceId(isCall, price);
          g_pendingPlaceDir = 0;
          _ReloadLevels();
+         if(StringLen(lid) > 0) _PanelSyncUpsert(lid, isCall, price, true);
       }
       return;
    }
@@ -150,9 +750,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          double p = StrToDouble(_NormalizeDecimal(txt));
          if(p > 0.0)
          {
-            _CreateChartLevelLineAtPrice(true, p);
+            string lid = _CreateChartLevelLineAtPriceId(true, p);
             ObjectSetString(0, "GC_UI_PRICE_INPUT", OBJPROP_TEXT, "");
             _ReloadLevels();
+            if(StringLen(lid) > 0) _PanelSyncUpsert(lid, true, p, true);
             g_pendingPlaceDir = 0;
          }
          else
@@ -168,9 +769,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          double p2 = StrToDouble(_NormalizeDecimal(txt2));
          if(p2 > 0.0)
          {
-            _CreateChartLevelLineAtPrice(false, p2);
+            string lid2 = _CreateChartLevelLineAtPriceId(false, p2);
             ObjectSetString(0, "GC_UI_PRICE_INPUT", OBJPROP_TEXT, "");
             _ReloadLevels();
+            if(StringLen(lid2) > 0) _PanelSyncUpsert(lid2, false, p2, true);
             g_pendingPlaceDir = 0;
          }
          else
@@ -198,6 +800,29 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          _ReloadLevels();
          return;
       }
+      if(sparam == "GC_UI_SKIP_LOSS")
+      {
+         string symLoss = ObjectGetString(0, "GC_UI_SKIP_SYMBOL", OBJPROP_TEXT);
+         _SkipCycleManualSet("LOSS", symLoss);
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         return;
+      }
+      if(sparam == "GC_UI_SKIP_WIN")
+      {
+         string symWin = ObjectGetString(0, "GC_UI_SKIP_SYMBOL", OBJPROP_TEXT);
+         _SkipCycleManualSet("WIN", symWin);
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         return;
+      }
+      if(sparam == "GC_UI_SKIP_AUTO")
+      {
+         string symAuto = ObjectGetString(0, "GC_UI_SKIP_SYMBOL", OBJPROP_TEXT);
+         if(StringLen(StringTrimLeft(StringTrimRight(symAuto))) == 0)
+            ObjectSetString(0, "GC_UI_SKIP_SYMBOL", OBJPROP_TEXT, _Symbol);
+         _SkipCycleManualSet("AUTO", symAuto);
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         return;
+      }
       return;
    }
 
@@ -208,11 +833,26 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       {
          if(id == CHARTEVENT_OBJECT_DELETE)
          {
+            bool isCallDel = _IsChartCallLine(sparam);
+            double pDel = 0.0;
+            bool armedDel = false;
+            if(_TryGetLevelStateById(sparam, isCallDel, pDel, armedDel))
+               _PanelSyncDelete(sparam, isCallDel, pDel);
+            else
+               _PanelSyncDelete(sparam, isCallDel, 0.0);
             _UnmarkChartLine(sparam);
             if(_IsChartCallLine(sparam)) GlobalVariableDel(_ArmingKey(_Symbol, "CALL", sparam, 0.0));
             if(_IsChartPutLine(sparam))  GlobalVariableDel(_ArmingKey(_Symbol, "PUT",  sparam, 0.0));
          }
          _ReloadLevels();
+         if(id != CHARTEVENT_OBJECT_DELETE)
+         {
+            bool isCallUp = _IsChartCallLine(sparam);
+            double pUp = ObjectGetDouble(0, sparam, OBJPROP_PRICE1);
+            bool armedUp = true;
+            _TryGetLevelStateById(sparam, isCallUp, pUp, armedUp);
+            _PanelSyncUpsert(sparam, isCallUp, pUp, armedUp);
+         }
          return;
       }
       return;
@@ -228,7 +868,7 @@ bool _IsPointInPanel(int x, int y)
 {
    int w = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS, 0);
    int h = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS, 0);
-   int btnCount = 7;
+   int btnCount = 11;
    int panelW = InpPanelButtonW;
    int panelH = (InpPanelButtonH + 4) * btnCount - 4;
 
@@ -279,6 +919,29 @@ bool _IsManagedChartLine(string name)
 {
    if(!_IsChartCallLine(name) && !_IsChartPutLine(name)) return(false);
    return(GlobalVariableCheck(_ChartLineKey(name)));
+}
+
+bool _TryGetLevelStateById(string levelId, bool &isCall, double &price, bool &armed)
+{
+   for(int i=0; i<ArraySize(g_callLevelIds); i++)
+   {
+      if(g_callLevelIds[i] != levelId) continue;
+      isCall = true;
+      if(i < ArraySize(g_callLevels)) price = g_callLevels[i];
+      armed = true;
+      if(i < ArraySize(g_callArmed)) armed = g_callArmed[i];
+      return(true);
+   }
+   for(int j=0; j<ArraySize(g_putLevelIds); j++)
+   {
+      if(g_putLevelIds[j] != levelId) continue;
+      isCall = false;
+      if(j < ArraySize(g_putLevels)) price = g_putLevels[j];
+      armed = true;
+      if(j < ArraySize(g_putArmed)) armed = g_putArmed[j];
+      return(true);
+   }
+   return(false);
 }
 
 void _SetChartLineArmedColor(string name, bool isCall, bool armed)
@@ -363,6 +1026,10 @@ void _CreateChartPanel()
    _CreateButton("GC_UI_DEL_SEL", "Remover selec.", x, y + (InpPanelButtonH + 4) * 4);
    _CreateButton("GC_UI_DEL_ALL", "Apagar todas", x, y + (InpPanelButtonH + 4) * 5);
    _CreateButton("GC_UI_REARM_SEL", "Rearmar selec.", x, y + (InpPanelButtonH + 4) * 6);
+   _CreateEdit("GC_UI_SKIP_SYMBOL", _Symbol, x, y + (InpPanelButtonH + 4) * 7);
+   _CreateButton("GC_UI_SKIP_LOSS", "Ciclo = LOSS", x, y + (InpPanelButtonH + 4) * 8);
+   _CreateButton("GC_UI_SKIP_WIN", "Ciclo = WIN", x, y + (InpPanelButtonH + 4) * 9);
+   _CreateButton("GC_UI_SKIP_AUTO", "Ciclo = AUTO", x, y + (InpPanelButtonH + 4) * 10);
    ChartRedraw(0);
 }
 
@@ -387,7 +1054,12 @@ void _CreateChartLevelLine(bool isCall)
 
 void _CreateChartLevelLineAtPrice(bool isCall, double price)
 {
-   if(price <= 0.0) return;
+   _CreateChartLevelLineAtPriceId(isCall, price);
+}
+
+string _CreateChartLevelLineAtPriceId(bool isCall, double price)
+{
+   if(price <= 0.0) return("");
    string name = _NewChartLineName(isCall);
    ObjectCreate(0, name, OBJ_HLINE, 0, 0, price);
    ObjectSetInteger(0, name, OBJPROP_COLOR, (isCall ? clrLime : clrRed));
@@ -395,6 +1067,7 @@ void _CreateChartLevelLineAtPrice(bool isCall, double price)
    ObjectSetInteger(0, name, OBJPROP_SELECTABLE, true);
    ObjectSetInteger(0, name, OBJPROP_SELECTED, true);
    _MarkChartLine(name);
+   return(name);
 }
 
 void _DeleteSelectedChartLevelLine()
@@ -409,6 +1082,9 @@ void _DeleteSelectedChartLevelLine()
       bool sel = (bool)ObjectGetInteger(0, name, OBJPROP_SELECTED);
       if(!sel) continue;
       if(!_IsManagedChartLine(name)) continue;
+      bool isCall = _IsChartCallLine(name);
+      double price = ObjectGetDouble(0, name, OBJPROP_PRICE1);
+      _PanelSyncDelete(name, isCall, price);
       ObjectDelete(0, name);
       _UnmarkChartLine(name);
       if(_IsChartCallLine(name)) GlobalVariableDel(_ArmingKey(_Symbol, "CALL", name, 0.0));
@@ -424,6 +1100,9 @@ void _DeleteAllChartLevelLines()
    {
       string name = ObjectName(0, i, 0, -1);
       if(!_IsManagedChartLine(name)) continue;
+      bool isCall = _IsChartCallLine(name);
+      double price = ObjectGetDouble(0, name, OBJPROP_PRICE1);
+      _PanelSyncDelete(name, isCall, price);
       ObjectDelete(0, name);
       _UnmarkChartLine(name);
       if(_IsChartCallLine(name)) GlobalVariableDel(_ArmingKey(_Symbol, "CALL", name, 0.0));
@@ -460,6 +1139,7 @@ void _RearmSelectedChartLevelLine()
             break;
          }
          _SetChartLineArmedColor(name, true, true);
+         _PanelSyncUpsert(name, true, price, true);
       }
       if(isPut)
       {
@@ -474,6 +1154,7 @@ void _RearmSelectedChartLevelLine()
             break;
          }
          _SetChartLineArmedColor(name, false, true);
+         _PanelSyncUpsert(name, false, price, true);
       }
       return;
    }
@@ -481,8 +1162,10 @@ void _RearmSelectedChartLevelLine()
 
 void OnTimer()
 {
+   _SkipCycleProcessPending();
    _ReloadLevels();
    _ProcessAutoRearm();
+   _UpdateSkipCycleStatusVisual();
 }
 
 void OnTick()
@@ -515,6 +1198,7 @@ void OnTick()
       if(touching)
       {
          bool canSend = true;
+         bool blockedSkipCycle = false;
          bool blockedArmed = (i < ArraySize(g_callArmed) && !g_callArmed[i]);
          bool blockedSameBar = (i < ArraySize(g_callLastBarSent) && g_callLastBarSent[i] == barTime);
          bool blockedCooldown = (i < ArraySize(g_callLastSent) && InpCooldownSeconds > 0 && (TimeCurrent() - g_callLastSent[i]) < InpCooldownSeconds);
@@ -525,17 +1209,36 @@ void OnTick()
          {
             string tf = _GetSignalTimeframe();
             string lvlId = (i < ArraySize(g_callLevelIds) ? g_callLevelIds[i] : "");
-            SendCloudSignalWithLevelId(_Symbol, "call", tf, level, i, lvlId);
-            if(i < ArraySize(g_callTriggered)) g_callTriggered[i] = true;
-            g_callLastSent[i] = TimeCurrent();
-            if(i < ArraySize(g_callLastBarSent)) g_callLastBarSent[i] = barTime;
-            if(i < ArraySize(g_callArmed)) g_callArmed[i] = false;
-            string k = _ArmingKey(_Symbol, "CALL", lvlId, level);
-            if(InpAutoRearmEnabled && InpAutoRearmSeconds > 0)
-               GlobalVariableSet(k, -double(TimeCurrent() + InpAutoRearmSeconds));
+            bool handledBySkipCycle = false;
+            bool sendNow = true;
+            if(InpSkipUntilLossCycleEnabled)
+            {
+               if(_SkipCycleLockActive())
+               {
+                  blockedSkipCycle = true;
+                  _ConsumeCallTouch(i, level, barTime, lvlId);
+                  _SkipCycleLog(StringFormat("toque CALL consumido durante avaliacao sym=%s level=%s; nao entra como proximo toque", _Symbol, DoubleToString(level, Digits)));
+               }
+               else
+               {
+                  sendNow = (_SkipCycleGetState() == 1);
+                  handledBySkipCycle = true;
+                  if(sendNow)
+                     SendCloudSignalWithLevelId(_Symbol, "call", tf, level, i, lvlId);
+                  _ConsumeCallTouch(i, level, barTime, lvlId);
+               }
+            }
             else
-               GlobalVariableSet(k, 0.0);
-            if(InpUseChartLevels) _SetChartLineArmedColor(lvlId, true, false);
+            {
+               SendCloudSignalWithLevelId(_Symbol, "call", tf, level, i, lvlId);
+               _ConsumeCallTouch(i, level, barTime, lvlId);
+            }
+            if(handledBySkipCycle)
+            {
+               _SkipCycleStartPending(true, level, barTime, sendNow, lvlId);
+               if(!sendNow)
+                  _SkipCycleLog(StringFormat("toque virtual CALL ignorado sym=%s level=%s aguardando LOSS para liberar envio", _Symbol, DoubleToString(level, Digits)));
+            }
          }
          else if(_TouchDebugDue())
          {
@@ -544,6 +1247,7 @@ void OnTick()
             if(blockedArmed) reason += "disarmed;";
             if(blockedSameBar) reason += "same_bar;";
             if(blockedCooldown) reason += "cooldown;";
+            if(blockedSkipCycle) reason += "skip_cycle_pending;";
             Print("Touch bloqueado CALL sym=", _Symbol, " lvl=", DoubleToString(level, Digits), " id=", lvlId2, " ask=", DoubleToString(callPriceNow, Digits), " tolPts=", DoubleToString(InpTouchTolerancePoints, 0), " reason=", reason);
             g_lastTouchDebugLogAt = TimeCurrent();
          }
@@ -557,6 +1261,7 @@ void OnTick()
       if(touching)
       {
          bool canSend = true;
+         bool blockedSkipCycle = false;
          bool blockedArmed = (j < ArraySize(g_putArmed) && !g_putArmed[j]);
          bool blockedSameBar = (j < ArraySize(g_putLastBarSent) && g_putLastBarSent[j] == barTime);
          bool blockedCooldown = (j < ArraySize(g_putLastSent) && InpCooldownSeconds > 0 && (TimeCurrent() - g_putLastSent[j]) < InpCooldownSeconds);
@@ -567,17 +1272,36 @@ void OnTick()
          {
             string tf = _GetSignalTimeframe();
             string lvlId = (j < ArraySize(g_putLevelIds) ? g_putLevelIds[j] : "");
-            SendCloudSignalWithLevelId(_Symbol, "put", tf, level, j, lvlId);
-            if(j < ArraySize(g_putTriggered)) g_putTriggered[j] = true;
-            g_putLastSent[j] = TimeCurrent();
-            if(j < ArraySize(g_putLastBarSent)) g_putLastBarSent[j] = barTime;
-            if(j < ArraySize(g_putArmed)) g_putArmed[j] = false;
-            string k = _ArmingKey(_Symbol, "PUT", lvlId, level);
-            if(InpAutoRearmEnabled && InpAutoRearmSeconds > 0)
-               GlobalVariableSet(k, -double(TimeCurrent() + InpAutoRearmSeconds));
+            bool handledBySkipCycle = false;
+            bool sendNow = true;
+            if(InpSkipUntilLossCycleEnabled)
+            {
+               if(_SkipCycleLockActive())
+               {
+                  blockedSkipCycle = true;
+                  _ConsumePutTouch(j, level, barTime, lvlId);
+                  _SkipCycleLog(StringFormat("toque PUT consumido durante avaliacao sym=%s level=%s; nao entra como proximo toque", _Symbol, DoubleToString(level, Digits)));
+               }
+               else
+               {
+                  sendNow = (_SkipCycleGetState() == 1);
+                  handledBySkipCycle = true;
+                  if(sendNow)
+                     SendCloudSignalWithLevelId(_Symbol, "put", tf, level, j, lvlId);
+                  _ConsumePutTouch(j, level, barTime, lvlId);
+               }
+            }
             else
-               GlobalVariableSet(k, 0.0);
-            if(InpUseChartLevels) _SetChartLineArmedColor(lvlId, false, false);
+            {
+               SendCloudSignalWithLevelId(_Symbol, "put", tf, level, j, lvlId);
+               _ConsumePutTouch(j, level, barTime, lvlId);
+            }
+            if(handledBySkipCycle)
+            {
+               _SkipCycleStartPending(false, level, barTime, sendNow, lvlId);
+               if(!sendNow)
+                  _SkipCycleLog(StringFormat("toque virtual PUT ignorado sym=%s level=%s aguardando LOSS para liberar envio", _Symbol, DoubleToString(level, Digits)));
+            }
          }
          else if(_TouchDebugDue())
          {
@@ -586,6 +1310,7 @@ void OnTick()
             if(blockedArmed) reason += "disarmed;";
             if(blockedSameBar) reason += "same_bar;";
             if(blockedCooldown) reason += "cooldown;";
+            if(blockedSkipCycle) reason += "skip_cycle_pending;";
             Print("Touch bloqueado PUT sym=", _Symbol, " lvl=", DoubleToString(level, Digits), " id=", lvlId2, " bid=", DoubleToString(putPriceNow, Digits), " tolPts=", DoubleToString(InpTouchTolerancePoints, 0), " reason=", reason);
             g_lastTouchDebugLogAt = TimeCurrent();
          }
@@ -660,6 +1385,7 @@ void _ProcessAutoRearm()
          if(i < ArraySize(g_callLastBarSent)) g_callLastBarSent[i] = 0;
          GlobalVariableSet(k, 1.0);
          if(InpUseChartLevels) _SetChartLineArmedColor(lvlId, true, true);
+         if(StringLen(lvlId) > 0) _PanelSyncUpsert(lvlId, true, lvlPrice, true);
       }
    }
 
@@ -679,6 +1405,7 @@ void _ProcessAutoRearm()
          if(j < ArraySize(g_putLastBarSent)) g_putLastBarSent[j] = 0;
          GlobalVariableSet(k, 1.0);
          if(InpUseChartLevels) _SetChartLineArmedColor(lvlId, false, true);
+         if(StringLen(lvlId) > 0) _PanelSyncUpsert(lvlId, false, lvlPrice, true);
       }
    }
 }
@@ -2112,6 +2839,129 @@ string _GetSignalTimeframe()
    return(tf);
 }
 
+string _PanelSyncBearer()
+{
+   string b = StringTrimLeft(StringTrimRight(InpPanelSyncBearerToken));
+   if(StringLen(b) > 0) return(b);
+   b = StringTrimLeft(StringTrimRight(InpLevelsApiBearerToken));
+   if(StringLen(b) > 0) return(b);
+   return(StringTrimLeft(StringTrimRight(InpBearerToken)));
+}
+
+bool _PanelSyncPost(string url, string json)
+{
+   if(!InpPanelSyncEnabled) return(false);
+   string u = StringTrimLeft(StringTrimRight(url));
+   if(StringLen(u) == 0) return(false);
+
+   char data[];
+   char result[];
+   string result_headers;
+
+   int len = StringLen(json);
+   ArrayResize(data, len);
+   for(int i=0; i<len; i++) data[i] = (char)StringGetCharacter(json, i);
+
+   string headers = "Content-Type: application/json\r\n";
+   headers += "Accept: application/json\r\n";
+   string bearer = _PanelSyncBearer();
+   if(StringLen(bearer) > 0) headers += "Authorization: Bearer " + bearer + "\r\n";
+   string rid = StringTrimLeft(StringTrimRight(InpLevelsApiRobotId));
+   if(StringLen(rid) > 0) headers += "X-Robot-Id: " + rid + "\r\n";
+   headers += "X-Client: mt4-expert-bridge\r\n";
+
+   if(InpPanelSyncVerbose) Print("PanelSync HTTP req: url=", u, " json=", json);
+   ResetLastError();
+   int res = WebRequest("POST", u, headers, 3000, data, result, result_headers);
+   if(res == -1)
+   {
+      int err = GetLastError();
+      if(InpEnableLog)
+      {
+         if(err == 4060)
+            Print("Falha WebRequest panel-sync: URL não autorizada. Adicione 'https://gcsoftwares.com' em Ferramentas -> Opções -> Experts -> Permitir WebRequest.");
+         else
+            Print("Falha WebRequest panel-sync. URL=", u, " Erro=", err);
+      }
+      return(false);
+   }
+   if(res < 200 || res >= 300)
+   {
+      if(InpEnableLog && InpPanelSyncVerbose) Print("PanelSync HTTP FAIL ", res, " resp=", CharArrayToString(result));
+      return(false);
+   }
+   if(InpPanelSyncVerbose) Print("PanelSync HTTP OK ", res);
+   return(true);
+}
+
+void _PanelSyncUpsert(string levelId, bool isCall, double price, bool armed)
+{
+   if(!InpPanelSyncEnabled) return;
+   string rid = StringTrimLeft(StringTrimRight(InpLevelsApiRobotId));
+   if(StringLen(rid) == 0) rid = "robot";
+   string tf = _GetSignalTimeframe();
+   string dir = (isCall ? "call" : "put");
+   int d = (int)MarketInfo(_Symbol, MODE_DIGITS);
+   if(d <= 0) d = Digits;
+   string json = "{\"robot_id\":\"" + rid + "\",\"source\":\"mt4\",\"symbol\":\"" + _Symbol + "\",\"event\":\"upsert\",\"level\":{";
+   json += "\"level_id\":\"" + levelId + "\",\"direction\":\"" + dir + "\",\"price\":" + DoubleToString(price, d);
+   json += ",\"armed\":" + (armed ? "true" : "false") + ",\"enabled\":true,\"timeframe\":\"" + tf + "\"";
+   json += "}}";
+   _PanelSyncPost(InpPanelSyncEventsUrl, json);
+}
+
+void _PanelSyncDelete(string levelId, bool isCall, double price)
+{
+   if(!InpPanelSyncEnabled) return;
+   string rid = StringTrimLeft(StringTrimRight(InpLevelsApiRobotId));
+   if(StringLen(rid) == 0) rid = "robot";
+   string dir = (isCall ? "call" : "put");
+   int d = (int)MarketInfo(_Symbol, MODE_DIGITS);
+   if(d <= 0) d = Digits;
+   string json = "{\"robot_id\":\"" + rid + "\",\"source\":\"mt4\",\"symbol\":\"" + _Symbol + "\",\"event\":\"delete\",\"level\":{";
+   json += "\"level_id\":\"" + levelId + "\",\"direction\":\"" + dir + "\"";
+   if(price > 0.0) json += ",\"price\":" + DoubleToString(price, d);
+   json += "}}";
+   _PanelSyncPost(InpPanelSyncEventsUrl, json);
+}
+
+void _PanelSyncSnapshot()
+{
+   if(!InpPanelSyncEnabled) return;
+   string rid = StringTrimLeft(StringTrimRight(InpLevelsApiRobotId));
+   if(StringLen(rid) == 0) rid = "robot";
+   string tf = _GetSignalTimeframe();
+   int d = (int)MarketInfo(_Symbol, MODE_DIGITS);
+   if(d <= 0) d = Digits;
+
+   string json = "{\"robot_id\":\"" + rid + "\",\"source\":\"mt4\",\"symbol\":\"" + _Symbol + "\",\"timeframe\":\"" + tf + "\",\"levels\":[";
+   bool first = true;
+   for(int i=0; i<ArraySize(g_callLevels); i++)
+   {
+      string lid = (i < ArraySize(g_callLevelIds) ? g_callLevelIds[i] : "");
+      if(StringLen(lid) == 0) continue;
+      if(!first) json += ",";
+      first = false;
+      bool armed = true;
+      if(i < ArraySize(g_callArmed)) armed = g_callArmed[i];
+      json += "{\"level_id\":\"" + lid + "\",\"direction\":\"call\",\"price\":" + DoubleToString(g_callLevels[i], d);
+      json += ",\"armed\":" + (armed ? "true" : "false") + ",\"enabled\":true}";
+   }
+   for(int j=0; j<ArraySize(g_putLevels); j++)
+   {
+      string lid2 = (j < ArraySize(g_putLevelIds) ? g_putLevelIds[j] : "");
+      if(StringLen(lid2) == 0) continue;
+      if(!first) json += ",";
+      first = false;
+      bool armed2 = true;
+      if(j < ArraySize(g_putArmed)) armed2 = g_putArmed[j];
+      json += "{\"level_id\":\"" + lid2 + "\",\"direction\":\"put\",\"price\":" + DoubleToString(g_putLevels[j], d);
+      json += ",\"armed\":" + (armed2 ? "true" : "false") + ",\"enabled\":true}";
+   }
+   json += "]}";
+   _PanelSyncPost(InpPanelSyncSnapshotUrl, json);
+}
+
 void _NotifySignal(string symbol, string direction, string timeframe)
 {
    string dirUp = _ToUpper(StringTrimLeft(StringTrimRight(direction)));
@@ -2160,6 +3010,9 @@ void _SendCloudSignalImplId(string symbol, string direction, string timeframe, d
       json += ",\"level_id\":\"" + levelId + "\"";
    if(StringLen(StringTrimLeft(StringTrimRight(InpLevelsApiRobotId))) > 0)
       json += ",\"robot_id\":\"" + InpLevelsApiRobotId + "\"";
+   string fonte = StringTrimLeft(StringTrimRight(InpSignalFonte));
+   if(StringLen(fonte) == 0) fonte = "suporte_resistencia";
+   json += ",\"fonte\":\"" + fonte + "\"";
    json += ",\"event\":\"level_fired\",\"level_disarmed\":true";
    json += "}";
    int len = StringLen(json);
