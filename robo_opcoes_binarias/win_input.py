@@ -29,7 +29,11 @@ VK_Q = 0x51
 VK_RETURN = 0x0D
 VK_DOWN = 0x28
 VK_ESCAPE = 0x1B
+VK_DELETE = 0x2E
+VK_F5 = 0x74
 VK_F12 = 0x7B
+VK_HOME = 0x24
+VK_END = 0x23
 
 try:
     user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -231,6 +235,11 @@ def send_backspace() -> None:
     key_up(0x08)
 
 
+def send_delete() -> None:
+    key_down(VK_DELETE)
+    key_up(VK_DELETE)
+
+
 def send_ctrl_a() -> None:
     key_down(VK_CONTROL)
     key_down(VK_A)
@@ -251,6 +260,21 @@ def send_down() -> None:
 def send_escape() -> None:
     key_down(VK_ESCAPE)
     key_up(VK_ESCAPE)
+
+
+def send_f5() -> None:
+    key_down(VK_F5)
+    key_up(VK_F5)
+
+
+def send_end() -> None:
+    key_down(VK_END)
+    key_up(VK_END)
+
+
+def send_home() -> None:
+    key_down(VK_HOME)
+    key_up(VK_HOME)
 
 
 def type_text(text: str) -> None:

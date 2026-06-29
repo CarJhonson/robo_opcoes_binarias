@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ctypes
+import dataclasses
+import json
 import os
 import re
 import subprocess
@@ -10,6 +12,7 @@ import time
 import urllib.parse
 import urllib.request
 import logging
+from decimal import Decimal, ROUND_HALF_UP
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +44,67 @@ from .icon_gen import default_icon_path, ensure_app_icon
 from .win_input import get_cursor_pos
 
 logger = logging.getLogger(__name__)
+
+
+def _merge_named_singleton_section(doc: str, section_name: str) -> str:
+    hdr = f"[{str(section_name or '').strip()}]"
+    if hdr == "[]":
+        return doc
+    lines = doc.splitlines()
+    ranges: list[tuple[int, int]] = []
+    for i, ln in enumerate(lines):
+        if ln.strip() != hdr:
+            continue
+        end = len(lines)
+        for j in range(i + 1, len(lines)):
+            s = lines[j].strip()
+            if s.startswith("[") and s.endswith("]"):
+                end = j
+                break
+        ranges.append((i, end))
+    if len(ranges) <= 1:
+        return doc
+
+    merged_kv: dict[str, str] = {}
+    for start, end in ranges:
+        for ln in lines[start + 1 : end]:
+            s = ln.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            key = s.split("=", 1)[0].strip()
+            if key:
+                merged_kv[key] = s
+
+    skip_lines: set[int] = set()
+    for start, end in ranges:
+        skip_lines.update(range(start, end))
+    kept = [ln for idx, ln in enumerate(lines) if idx not in skip_lines]
+    while kept and not kept[-1].strip():
+        kept.pop()
+    if kept:
+        kept.append("")
+    kept.append(hdr)
+    kept.extend(merged_kv.values())
+    out = "\n".join(kept)
+    if doc.endswith("\n") or out:
+        out += "\n"
+    return out
+
+
+def _safe_toml_loads(doc: str) -> dict[str, Any]:
+    try:
+        raw = tomllib.loads(doc)
+        return raw if isinstance(raw, dict) else {}
+    except tomllib.TOMLDecodeError as e:
+        msg = str(e)
+        if "strategy_state" not in msg.lower():
+            raise
+        sanitized = _merge_named_singleton_section(doc, "strategy_state")
+        if sanitized == doc:
+            raise
+        logger.warning("TOML com [strategy_state] duplicado detectado; usando leitura consolidada.")
+        raw = tomllib.loads(sanitized)
+        return raw if isinstance(raw, dict) else {}
 
 
 def _parse_bool(v: object, default: bool = False) -> bool:
@@ -81,7 +145,7 @@ class ConfigTomlEditor:
         self.path.write_text(txt, encoding="utf-8")
 
     def load_levels(self) -> list[LevelRow]:
-        raw = tomllib.loads(self._read_text())
+        raw = _safe_toml_loads(self._read_text())
         api = raw.get("api") if isinstance(raw, dict) else None
         levels = (api.get("levels") if isinstance(api, dict) else None) or []
         out: list[LevelRow] = []
@@ -202,7 +266,7 @@ class ConfigTomlEditor:
         return txt
 
     def _extract_api_section_with_levels(self, new_levels_lines: list[str]) -> list[str]:
-        raw = tomllib.loads(self._read_text())
+        raw = _safe_toml_loads(self._read_text())
         api = raw.get("api") if isinstance(raw, dict) else {}
         if not isinstance(api, dict):
             api = {}
@@ -222,12 +286,12 @@ class ConfigTomlEditor:
         return lines
 
     def load_gui_points(self) -> dict[str, Any]:
-        raw = tomllib.loads(self._read_text())
+        raw = _safe_toml_loads(self._read_text())
         gui = raw.get("gui") if isinstance(raw, dict) else {}
         return gui if isinstance(gui, dict) else {}
 
     def load_api_price(self) -> dict[str, Any]:
-        raw = tomllib.loads(self._read_text())
+        raw = _safe_toml_loads(self._read_text())
         api = raw.get("api") if isinstance(raw, dict) else {}
         if not isinstance(api, dict):
             return {}
@@ -238,6 +302,51 @@ class ConfigTomlEditor:
         doc = self._read_text()
         src = doc.splitlines()
         hdr = "[gui]"
+        start = None
+        for i, ln in enumerate(src):
+            if ln.strip() == hdr:
+                start = i
+                break
+        if start is None:
+            out_lines = src + ["", hdr]
+            for k, v in kv.items():
+                out_lines.append(_toml_kv(k, v))
+            out = "\n".join(out_lines)
+            if not out.endswith("\n"):
+                out += "\n"
+            self._write_text(out)
+            return
+
+        end = len(src)
+        for j in range(start + 1, len(src)):
+            if src[j].startswith("[") and src[j].endswith("]"):
+                end = j
+                break
+
+        section = src[start + 1 : end]
+        keep: list[str] = []
+        for ln in section:
+            s = ln.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                keep.append(ln)
+                continue
+            key = s.split("=", 1)[0].strip()
+            if key in kv:
+                continue
+            keep.append(ln)
+        for k, v in kv.items():
+            keep.append(_toml_kv(k, v))
+
+        out_lines = src[: start + 1] + keep + src[end:]
+        out = "\n".join(out_lines)
+        if not out.endswith("\n"):
+            out += "\n"
+        self._write_text(out)
+
+    def save_bot_kv(self, kv: dict[str, Any]) -> None:
+        doc = self._read_text()
+        src = doc.splitlines()
+        hdr = "[bot]"
         start = None
         for i, ln in enumerate(src):
             if ln.strip() == hdr:
@@ -415,7 +524,7 @@ class ConfigTomlEditor:
         self._write_text(out)
 
     def save_strategy_state_kv(self, kv: dict[str, Any]) -> None:
-        doc = self._read_text()
+        doc = _merge_named_singleton_section(self._read_text(), "strategy_state")
         src = doc.splitlines()
         hdr = "[strategy_state]"
         start = None
@@ -457,7 +566,7 @@ class ConfigTomlEditor:
         out = "\n".join(out_lines)
         if not out.endswith("\n"):
             out += "\n"
-        self._write_text(out)
+        self._write_text(_merge_named_singleton_section(out, "strategy_state"))
 
 
 def _toml_kv(k: str, v: Any) -> str:
@@ -580,21 +689,40 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._roi_stage = 0
         self._grid_roi_stage = 0
         self._timer_roi_stage = 0
+        self._history_roi_stage = 0
+        self._asset_closed_header_roi_stage = 0
+        self._asset_first_result_roi_stage = 0
+        self._asset_second_result_roi_stage = 0
+        self._expiry_menu_binary_roi_stage = 0
+        self._expiry_menu_binary_small_roi_stage = 0
+        self._puma_asset_closed_roi_stage = 0
+        self._quotex_name_roi_stage = 0
+        self._quotex_payout_roi_stage = 0
+        self._quotex_history_roi_stage = 0
+        self._quotex_timer_roi_stage = 0
         self._ctrl_hook: _WinCtrlHook | None = None
         self._f8_hotkey_id = 1008
         self._f8_hotkey_registered = False
 
         self.setWindowTitle("Robô Opções Binárias - Manager")
         self.resize(1100, 720)
+        self.setMinimumSize(820, 520)
 
         self._tabs = QtWidgets.QTabWidget()
+        self._tabs.setUsesScrollButtons(True)
+        self._tabs.tabBar().setExpanding(False)
+        self._tabs.tabBar().setElideMode(QtCore.Qt.TextElideMode.ElideRight)
+        self._tabs.setDocumentMode(True)
         self.setCentralWidget(self._tabs)
 
         self._build_tab_control()
         self._build_tab_levels()
         self._build_tab_mt5()
         self._build_tab_strategies()
+        self._build_tab_strategy_credentials()
         self._build_tab_config()
+        self._build_tab_puma_config()
+        self._build_tab_quotex_config()
         self._build_tab_tests()
         self._build_tab_logs()
 
@@ -605,6 +733,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._refresh_strategy_state()
         self._refresh_sidebar_roi()
         self._refresh_mt5_config()
+        self._refresh_puma_config()
+        self._refresh_quotex_config()
         self._refresh_timer_roi()
         self._refresh_history_roi()
         self._refresh_expiry_menu_roi()
@@ -846,6 +976,41 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_initial_stake.setValue(2.0)
         self._strat_initial_stake.setPrefix("$ ")
         form.addRow("Valor Inicial da Entrada:", self._strat_initial_stake)
+
+        self._strat_management_mode = QtWidgets.QComboBox()
+        self._strat_management_mode.addItem("Clássica", "classic")
+        self._strat_management_mode.addItem("Soros Gale", "soros_gale")
+        self._strat_management_mode.addItem("Soros 100%", "soros_100")
+        self._strat_management_mode.setToolTip(
+            "Seleciona qual gestão automática o robô vai usar sem apagar as regras já existentes."
+        )
+        form.addRow("Tipo de Gestão:", self._strat_management_mode)
+
+        self._strat_soros_gale_enabled = QtWidgets.QCheckBox("Usar gestão Soros Gale automática")
+        self._strat_soros_gale_enabled.setToolTip(
+            "Quando ativado, substitui a estratégia atual por uma progressão Soros Gale."
+        )
+        form.addRow("", self._strat_soros_gale_enabled)
+        self._strat_soros_gale_enabled.setVisible(False)
+
+        self._strat_soros_gale_levels = QtWidgets.QSpinBox()
+        self._strat_soros_gale_levels.setRange(1, 10)
+        self._strat_soros_gale_levels.setValue(1)
+        self._strat_soros_gale_levels.setToolTip(
+            "Quantidade máxima de níveis do Soros Gale. Ao perder no último nível, o ciclo reinicia."
+        )
+        form.addRow("Níveis do Soros Gale:", self._strat_soros_gale_levels)
+
+        self._strat_payout_percent = QtWidgets.QDoubleSpinBox()
+        self._strat_payout_percent.setRange(0.0, 1000.0)
+        self._strat_payout_percent.setDecimals(2)
+        self._strat_payout_percent.setSingleStep(0.5)
+        self._strat_payout_percent.setValue(85.0)
+        self._strat_payout_percent.setSuffix(" %")
+        self._strat_payout_percent.setToolTip(
+            "Payout usado nos cálculos da Soros Gale. Ex.: 85 = 85%."
+        )
+        form.addRow("Payout Soros Gale:", self._strat_payout_percent)
         
         self._strat_status_label = QtWidgets.QLabel("Status: Estratégia Desativada")
         self._strat_status_label.setStyleSheet("font-weight: bold; color: #666;")
@@ -857,6 +1022,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_restart_after = QtWidgets.QCheckBox("Reiniciar IQ Option após cada trade (Limpeza)")
         self._strat_restart_after.setToolTip("Encerra e abre o IQ Option automaticamente após o clique para limpar o cache da plataforma.")
         form.addRow("", self._strat_restart_after)
+
+        self._strat_allow_overlap_trades = QtWidgets.QCheckBox("Permitir sobreposição de operações")
+        self._strat_allow_overlap_trades.setToolTip(
+            "Se ativado, o robô pode abrir uma nova operação antes do resultado da anterior. "
+            "Nesse modo, a apuração do resultado passa a priorizar o painel após o vencimento do trade."
+        )
+        form.addRow("", self._strat_allow_overlap_trades)
 
         self._strat_gale1_enabled = QtWidgets.QCheckBox("Ativar Reentrada (Gale 1) no Copy Trader")
         self._strat_gale1_enabled.setToolTip("Se desativado, após LOSS o robô não faz Re-entrada (Gale 1) automaticamente.")
@@ -870,9 +1042,22 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_accept_otc.setToolTip("Se ativado, o robô pode operar sinais OTC. Se desativado, tenta evitar OTC quando o sinal não pedir OTC.")
         form.addRow("", self._strat_accept_otc)
 
+        self._strat_asset_name_ocr_confirm = QtWidgets.QCheckBox("Confirmar ativo via OCR do ROI Nome Ativo")
+        self._strat_asset_name_ocr_confirm.setToolTip(
+            "Se ativado, após selecionar o ativo o robô valida o nome no topo via OCR. "
+            "Se desativado, prossegue mais rápido para o trade."
+        )
+        form.addRow("", self._strat_asset_name_ocr_confirm)
+
         self._strat_first_half_hour_only = QtWidgets.QCheckBox("Operar apenas nos primeiros 30 min de cada hora")
         self._strat_first_half_hour_only.setToolTip("Se ativado: minuto 00-29 opera, minuto 30-59 ignora todos os sinais.")
         form.addRow("", self._strat_first_half_hour_only)
+
+        self._strat_single_active_mode = QtWidgets.QCheckBox("Modo ativo unico")
+        self._strat_single_active_mode.setToolTip(
+            "Otimiza a PUMA: no mesmo ativo, reaproveita ativo/tempo ja preparados e evita selecionar tudo de novo."
+        )
+        form.addRow("", self._strat_single_active_mode)
 
         self._strat_tf_pref = QtWidgets.QComboBox()
         self._strat_tf_pref.addItems(["Automático", "M1", "M5", "M15"])
@@ -903,6 +1088,24 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_session_profit_label.setStyleSheet("font-weight: bold;")
         form.addRow("Resultado Atual:", self._strat_session_profit_label)
 
+        self._strat_cycle_status_label = QtWidgets.QLabel("Ciclo Soros Gale: nível 1/1 | mão 1/2 | zerado")
+        self._strat_cycle_status_label.setWordWrap(True)
+        self._strat_cycle_status_label.setStyleSheet("font-weight: bold; color: #666;")
+        form.addRow("Ciclo Atual:", self._strat_cycle_status_label)
+
+        self._strat_cycle_table = QtWidgets.QPlainTextEdit()
+        self._strat_cycle_table.setReadOnly(True)
+        self._strat_cycle_table.setMaximumHeight(150)
+        self._strat_cycle_table.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        self._strat_cycle_table.setStyleSheet("font-family: Consolas, 'Courier New', monospace; color: #444;")
+        self._strat_cycle_table.setPlainText(">> = nível atual\nSoros Gale desativado")
+        form.addRow("Tabela Ciclo:", self._strat_cycle_table)
+
+        self._strat_whatsapp_status_label = QtWidgets.QLabel("WhatsApp Soros Gale: nenhum envio ainda")
+        self._strat_whatsapp_status_label.setWordWrap(True)
+        self._strat_whatsapp_status_label.setStyleSheet("color: #666;")
+        form.addRow("Último WhatsApp:", self._strat_whatsapp_status_label)
+
         lay.addLayout(form)
 
         row_btns = QtWidgets.QHBoxLayout()
@@ -928,17 +1131,84 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_strat_toggle.clicked.connect(self._toggle_strategy)
         self._btn_strat_reset.clicked.connect(self._reset_strategy_cycle)
         self._strat_initial_stake.valueChanged.connect(self._save_strategy_initial_stake)
+        self._strat_management_mode.currentIndexChanged.connect(self._save_strategy_management_mode)
+        self._strat_soros_gale_enabled.toggled.connect(self._save_strategy_soros_gale_enabled)
+        self._strat_soros_gale_levels.valueChanged.connect(self._save_strategy_soros_gale_levels)
         self._strat_restart_after.toggled.connect(self._save_strategy_restart_after)
+        self._strat_allow_overlap_trades.toggled.connect(self._save_strategy_allow_overlap_trades)
         self._strat_gale1_enabled.toggled.connect(self._save_strategy_gale1_enabled)
         self._strat_recovery_enabled.toggled.connect(self._save_strategy_recovery_enabled)
         self._strat_accept_otc.toggled.connect(self._save_strategy_accept_otc)
+        self._strat_asset_name_ocr_confirm.toggled.connect(self._save_strategy_asset_name_ocr_confirm)
         self._strat_first_half_hour_only.toggled.connect(self._save_strategy_first_half_hour_only)
+        self._strat_single_active_mode.toggled.connect(self._save_strategy_single_active_mode)
         self._strat_tf_pref.currentIndexChanged.connect(self._save_strategy_tf_pref)
         self._strat_signal_source_filter.currentIndexChanged.connect(self._save_strategy_signal_source_filter)
         if self._strat_signal_source_filter.lineEdit() is not None:
             self._strat_signal_source_filter.lineEdit().editingFinished.connect(self._save_strategy_signal_source_filter)
         self._strat_stop_win.valueChanged.connect(self._save_strategy_targets)
         self._strat_stop_loss.valueChanged.connect(self._save_strategy_targets)
+        self._strat_payout_percent.valueChanged.connect(self._save_strategy_payout_percent)
+
+    def _build_tab_strategy_credentials(self) -> None:
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+
+        header = QtWidgets.QLabel("Credenciais WhatsApp do Soros Gale")
+        header.setStyleSheet("font-size: 16px; font-weight: bold; color: #3F51B5; margin-bottom: 10px;")
+        lay.addWidget(header)
+
+        info = QtWidgets.QLabel(
+            "Estas credenciais ficam salvas no próprio robô e são usadas para enviar o status do ciclo "
+            "Soros Gale sem depender do MT5 Log Publisher."
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #555;")
+        lay.addWidget(info)
+
+        form = QtWidgets.QFormLayout()
+
+        self._strat_whatsapp_numbers = QtWidgets.QLineEdit()
+        self._strat_whatsapp_numbers.setPlaceholderText("5599999999999,5511999999999")
+        form.addRow("Números WhatsApp:", self._strat_whatsapp_numbers)
+
+        self._strat_zapi_base_url = QtWidgets.QLineEdit()
+        self._strat_zapi_base_url.setPlaceholderText("https://gcsoftwares.com/api/zapi/send")
+        form.addRow("ZAPI Base URL:", self._strat_zapi_base_url)
+
+        self._strat_zapi_verify_ssl = QtWidgets.QCheckBox("Validar SSL no envio do WhatsApp")
+        form.addRow("", self._strat_zapi_verify_ssl)
+
+        self._strat_zapi_instance_id = QtWidgets.QLineEdit()
+        form.addRow("ZAPI Instance ID:", self._strat_zapi_instance_id)
+
+        self._strat_zapi_instance_token = QtWidgets.QLineEdit()
+        self._strat_zapi_instance_token.setEchoMode(QtWidgets.QLineEdit.Password)
+        form.addRow("ZAPI Instance Token:", self._strat_zapi_instance_token)
+
+        self._strat_zapi_client_token = QtWidgets.QLineEdit()
+        self._strat_zapi_client_token.setEchoMode(QtWidgets.QLineEdit.Password)
+        form.addRow("ZAPI Client Token:", self._strat_zapi_client_token)
+
+        lay.addLayout(form)
+        credentials_buttons = QtWidgets.QHBoxLayout()
+        self._btn_import_strategy_credentials = QtWidgets.QPushButton("Importar Credenciais")
+        self._btn_export_strategy_credentials = QtWidgets.QPushButton("Exportar Credenciais")
+        credentials_buttons.addWidget(self._btn_import_strategy_credentials)
+        credentials_buttons.addWidget(self._btn_export_strategy_credentials)
+        credentials_buttons.addStretch(1)
+        lay.addLayout(credentials_buttons)
+        lay.addStretch(1)
+        self._tabs.addTab(w, "Credenciais WhatsApp")
+
+        self._strat_whatsapp_numbers.editingFinished.connect(self._save_strategy_whatsapp_settings)
+        self._strat_zapi_base_url.editingFinished.connect(self._save_strategy_whatsapp_settings)
+        self._strat_zapi_verify_ssl.toggled.connect(self._save_strategy_whatsapp_settings)
+        self._strat_zapi_instance_id.editingFinished.connect(self._save_strategy_whatsapp_settings)
+        self._strat_zapi_instance_token.editingFinished.connect(self._save_strategy_whatsapp_settings)
+        self._strat_zapi_client_token.editingFinished.connect(self._save_strategy_whatsapp_settings)
+        self._btn_import_strategy_credentials.clicked.connect(self._import_strategy_whatsapp_credentials)
+        self._btn_export_strategy_credentials.clicked.connect(self._export_strategy_whatsapp_credentials)
 
     def _save_strategy_gale1_enabled(self) -> None:
         try:
@@ -989,6 +1259,23 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         except Exception as e:
             logger.error("Erro ao salvar asset_avoid_otc via UI da estratégia: %s", e)
 
+    def _save_strategy_asset_name_ocr_confirm(self) -> None:
+        try:
+            val = bool(self._strat_asset_name_ocr_confirm.isChecked())
+            self._editor.save_gui_kv({"asset_name_ocr_confirm_enabled": val})
+            if hasattr(self, "_asset_name_ocr_confirm_enabled"):
+                try:
+                    self._asset_name_ocr_confirm_enabled.blockSignals(True)
+                    self._asset_name_ocr_confirm_enabled.setChecked(val)
+                    self._asset_name_ocr_confirm_enabled.blockSignals(False)
+                except Exception:
+                    pass
+            self._append_ui_log(
+                f"[ui] confirmação OCR do nome do ativo {'ativada' if val else 'desativada'}"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar asset_name_ocr_confirm_enabled via UI da estratégia: %s", e)
+
     def _save_strategy_first_half_hour_only(self) -> None:
         try:
             val = bool(self._strat_first_half_hour_only.isChecked())
@@ -998,6 +1285,16 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             )
         except Exception as e:
             logger.error("Erro ao salvar first_half_hour_only via UI: %s", e)
+
+    def _save_strategy_single_active_mode(self) -> None:
+        try:
+            val = bool(self._strat_single_active_mode.isChecked())
+            self._editor.save_strategy_state_kv({"single_active_mode": val})
+            self._append_ui_log(
+                f"[ui] modo ativo unico {'ativado' if val else 'desativado'}"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar single_active_mode via UI: %s", e)
 
     def _save_strategy_tf_pref(self) -> None:
         try:
@@ -1009,6 +1306,32 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         except Exception as e:
             logger.error("Erro ao salvar timeframe_preference via UI: %s", e)
 
+    def _save_copy_trader_broker(self) -> None:
+        try:
+            broker = str(self._copy_trader_broker.currentData() or "iq_option").strip().lower()
+            if broker not in {"iq_option", "puma", "quotex"}:
+                broker = "iq_option"
+            self._editor.save_gui_kv({"copy_trader_broker": broker})
+            broker_label = "IQ OPTION"
+            if broker == "puma":
+                broker_label = "PUMA"
+            elif broker == "quotex":
+                broker_label = "QUOTEX"
+            self._append_ui_log(f"[ui] corretora do copy trader salva: {broker_label}")
+        except Exception as e:
+            logger.error("Erro ao salvar copy_trader_broker via UI: %s", e)
+
+    def _save_asset_use_options_flow_toggle(self) -> None:
+        try:
+            enabled = bool(self._asset_use_options_flow.isChecked())
+            self._editor.save_gui_kv({"asset_use_options_flow": enabled})
+            self._append_ui_log(
+                "[ui] fluxo Opções > Digital/Binárias "
+                + ("ativado" if enabled else "desativado")
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar asset_use_options_flow via UI: %s", e)
+
     def _save_strategy_signal_source_filter(self) -> None:
         try:
             val = str(self._strat_signal_source_filter.currentText() or "").strip()
@@ -1019,12 +1342,199 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         except Exception as e:
             logger.error("Erro ao salvar signal_source_filter via UI: %s", e)
 
+    def _build_strategy_cycle_defaults(
+        self,
+        initial_val: float,
+        strategy_mode: str | None = None,
+        soros_gale_enabled: bool | None = None,
+        soros_gale_levels: int | None = None,
+    ) -> dict[str, Any]:
+        mode = (
+            self._get_strategy_management_mode()
+            if strategy_mode is None
+            else str(strategy_mode or "").strip().lower()
+        )
+        if mode not in {"classic", "soros_gale", "soros_100"}:
+            mode = "soros_gale" if bool(soros_gale_enabled) else "classic"
+        sg_enabled = mode == "soros_gale"
+        sg_levels = max(
+            1,
+            int(
+                self._strat_soros_gale_levels.value()
+                if soros_gale_levels is None
+                else soros_gale_levels
+            ),
+        )
+        kv: dict[str, Any] = {
+            "strategy_mode": mode,
+            "soros_gale_enabled": bool(sg_enabled),
+            "current_stake": float(initial_val),
+            "consecutive_losses": 0,
+            "consecutive_wins": 0,
+            "soros_pending": False,
+            "soros100_negative_cycles": 0,
+            "soros100_pending": False,
+            "recovery_mode": False,
+            "recovery_step": 0,
+            "total_loss_sum": 0.0,
+            "last_result": "",
+            "soros_gale_current_level": 1,
+            "soros_gale_current_hand": 1,
+        }
+        if sg_enabled:
+            kv["next_step_description"] = f"Soros Gale: Nível 1/{sg_levels} - aguardando 1a mão"
+        elif mode == "soros_100":
+            kv["next_step_description"] = "Soros 100%: aguardando mão base"
+        else:
+            kv["next_step_description"] = "Ciclo resetado - Primeira entrada"
+        return kv
+
+    def _get_strategy_management_mode(self) -> str:
+        try:
+            value = str(self._strat_management_mode.currentData() or "").strip().lower()
+        except Exception:
+            value = ""
+        if value not in {"classic", "soros_gale", "soros_100"}:
+            value = "classic"
+        return value
+
+    def _save_strategy_management_mode(self) -> None:
+        try:
+            mode = self._get_strategy_management_mode()
+            initial_val = float(self._strat_initial_stake.value())
+            levels_val = max(1, int(self._strat_soros_gale_levels.value()))
+            kv = {
+                "strategy_mode": mode,
+                "soros_gale_enabled": mode == "soros_gale",
+                "session_profit": 0.0,
+            }
+            kv.update(
+                self._build_strategy_cycle_defaults(
+                    initial_val,
+                    strategy_mode=mode,
+                    soros_gale_levels=levels_val,
+                )
+            )
+            self._editor.save_strategy_state_kv(kv)
+            self._update_strategy_rules_text()
+            self._refresh_strategy_state()
+            mode_label = "Clássica"
+            if mode == "soros_gale":
+                mode_label = "Soros Gale"
+            elif mode == "soros_100":
+                mode_label = "Soros 100%"
+            self._append_ui_log(f"[ui] gestão selecionada: {mode_label}")
+        except Exception as e:
+            logger.error("Erro ao salvar strategy_mode via UI: %s", e)
+
+    def _save_strategy_soros_gale_enabled(self) -> None:
+        try:
+            val = bool(self._strat_soros_gale_enabled.isChecked())
+            initial_val = float(self._strat_initial_stake.value())
+            levels_val = int(self._strat_soros_gale_levels.value())
+            kv = {
+                "strategy_mode": "soros_gale" if val else "classic",
+                "soros_gale_enabled": val,
+                "soros_gale_levels": max(1, levels_val),
+            }
+            kv.update(
+                self._build_strategy_cycle_defaults(
+                    initial_val,
+                    strategy_mode=("soros_gale" if val else "classic"),
+                    soros_gale_enabled=val,
+                    soros_gale_levels=levels_val,
+                )
+            )
+            self._editor.save_strategy_state_kv(kv)
+            self._update_strategy_rules_text()
+            self._refresh_strategy_state()
+            self._append_ui_log(
+                f"[ui] Soros Gale {'ativado' if val else 'desativado'}"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar soros_gale_enabled via UI: %s", e)
+
+    def _save_strategy_soros_gale_levels(self) -> None:
+        try:
+            val = max(1, int(self._strat_soros_gale_levels.value()))
+            kv = {"soros_gale_levels": val}
+            if self._get_strategy_management_mode() == "soros_gale":
+                kv.update(
+                    self._build_strategy_cycle_defaults(
+                        float(self._strat_initial_stake.value()),
+                        strategy_mode="soros_gale",
+                        soros_gale_enabled=True,
+                        soros_gale_levels=val,
+                    )
+                )
+            self._editor.save_strategy_state_kv(kv)
+            self._update_strategy_rules_text()
+            self._refresh_strategy_state()
+            self._append_ui_log(f"[ui] níveis do Soros Gale: {val}")
+        except Exception as e:
+            logger.error("Erro ao salvar soros_gale_levels via UI: %s", e)
+
+    def _save_strategy_payout_percent(self) -> None:
+        try:
+            payout_percent = max(0.0, float(self._strat_payout_percent.value()))
+            payout_rate = float(payout_percent / 100.0)
+            self._editor.save_bot_kv({"payout": payout_rate})
+            self._update_strategy_rules_text()
+            self._refresh_strategy_state()
+            self._append_ui_log(
+                f"[ui] payout da Soros Gale atualizado para {payout_percent:.2f}%"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar payout da Soros Gale via UI: %s", e)
+
     def _update_strategy_rules_text(self) -> None:
+        strategy_mode = self._get_strategy_management_mode()
         recovery_enabled = False
+        soros_gale_levels = 1
+        payout_percent = 85.0
         try:
             recovery_enabled = bool(self._strat_recovery_enabled.isChecked())
         except Exception:
             recovery_enabled = False
+        try:
+            soros_gale_levels = max(1, int(self._strat_soros_gale_levels.value()))
+        except Exception:
+            soros_gale_levels = 1
+        try:
+            payout_percent = float(self._strat_payout_percent.value())
+        except Exception:
+            payout_percent = 85.0
+
+        if strategy_mode == "soros_gale":
+            self._strat_rules_info.setText(
+                "Regras da Estratégia Soros Gale:\n"
+                "1. A 1a mão do nível 1 usa o valor inicial configurado.\n"
+                f"2. Se WIN na 1a mão, a 2a mão do mesmo nível usa valor + lucro do payout configurado ({payout_percent:.2f}%).\n"
+                f"3. Se houver LOSS em qualquer mão, o robô sobe para o próximo nível até o máximo de {soros_gale_levels} nível(is).\n"
+                "4. Se houver LOSS na 2a mão, a perda líquida do nível continua sendo a 1a mão daquele nível.\n"
+                "5. A 1a mão do próximo nível é calculada como metade do prejuízo acumulado das 1as mãos perdidas.\n"
+                "6. Se vencer a 2a mão, fecha um nível completo no gain, volta para o nível 1 e continua operando.\n"
+                "7. Se perder no último nível configurado, aceita o stop dos níveis, reinicia do nível 1 e continua operando.\n"
+                "8. O Gale é sempre no próximo sinal, nunca duas entradas no mesmo sinal.\n"
+                "9. O robô só para se atingir a Meta de Win/Loss da sessão, quando essas metas estiverem configuradas.\n"
+                "10. Quando este modo está ativo, a mão de Soros/Recuperação antiga não é usada."
+            )
+            return
+
+        if strategy_mode == "soros_100":
+            self._strat_rules_info.setText(
+                "Regras da Estratégia Soros 100%:\n"
+                "1. A mão base começa com o valor inicial configurado.\n"
+                f"2. Se WIN na mão base, a próxima entrada usa o retorno completo da operação (valor + payout de {payout_percent:.2f}%).\n"
+                "3. Se WIN na mão Soros, o robô volta para a mão base.\n"
+                "4. Se LOSS na mão base ou na mão Soros, conta 1 ciclo negativo.\n"
+                "5. Do 1o ao 4o ciclo negativo a mão base fica no valor inicial.\n"
+                "6. Do 5o ao 6o ciclo negativo a mão base sobe para 150% do valor inicial.\n"
+                "7. Do 7o ao 8o ciclo negativo a mão base sobe para 200% do valor inicial.\n"
+                "8. Ao atingir 8 ciclos negativos, a gestão para e o robô desliga a estratégia.\n"
+                "9. Quando este modo está ativo, Recuperação, Soros antigo e Soros Gale não são usados."
+            )
+            return
 
         if recovery_enabled:
             item4 = "4. Se a Recuperação estiver ativada e houver 4 LOSS seguidos: Entra em Recuperação."
@@ -1047,6 +1557,41 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             f"{item6}\n"
             f"{item7}"
         )
+
+    def _round_money(self, value: float) -> float:
+        return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    def _build_soros_gale_cycle_preview(
+        self,
+        *,
+        initial_stake: float,
+        payout_rate: float,
+        max_levels: int,
+        current_level: int,
+        current_hand: int,
+    ) -> str:
+        safe_initial = max(0.01, float(initial_stake))
+        safe_payout = max(0.0, float(payout_rate))
+        safe_levels = max(1, int(max_levels))
+        safe_level = max(1, min(safe_levels, int(current_level)))
+        safe_hand = 2 if int(current_hand) >= 2 else 1
+
+        lines = [">> = nível atual"]
+        accumulated_failed_first_hands = 0.0
+        for level in range(1, safe_levels + 1):
+            if level == 1:
+                m1 = self._round_money(safe_initial)
+            else:
+                m1 = self._round_money(accumulated_failed_first_hands / 2.0)
+            lucro1 = self._round_money(m1 * safe_payout)
+            m2 = self._round_money(m1 + lucro1)
+            marker = ">>" if level == safe_level else "  "
+            hand_tag = f" <mão {safe_hand}>" if level == safe_level else ""
+            lines.append(
+                f"{marker} N{level:02d}: M1 $ {m1:>7.2f} | M2 $ {m2:>7.2f} | risco $ {m1:>7.2f}{hand_tag}"
+            )
+            accumulated_failed_first_hands += m1
+        return "\n".join(lines)
 
     def _save_strategy_targets(self) -> None:
         """Salva as metas de stop win/loss no config.toml."""
@@ -1073,6 +1618,16 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         except Exception as e:
             logger.error("Erro ao salvar restart_after_trade via UI: %s", e)
 
+    def _save_strategy_allow_overlap_trades(self) -> None:
+        try:
+            allow_overlap = bool(self._strat_allow_overlap_trades.isChecked())
+            self._editor.save_gui_kv({"prevent_overlapping_trades": not allow_overlap})
+            self._append_ui_log(
+                f"[ui] sobreposição de operações {'ativada' if allow_overlap else 'desativada'}"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar prevent_overlapping_trades via UI: %s", e)
+
     def _save_strategy_initial_stake(self) -> None:
         """Salva o valor inicial da entrada no config.toml sempre que for alterado."""
         try:
@@ -1085,8 +1640,35 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             # Isso garante que se o usuário esquecer de ligar a estratégia, 
             # o robô use o valor que ele está vendo na tela.
             kv_strat = {"initial_stake": val}
-            
-            if float(state.current_stake) == float(state.initial_stake) or state.current_stake <= 0:
+            strategy_mode = str(getattr(state, "strategy_mode", "") or "").strip().lower()
+            if strategy_mode not in {"classic", "soros_gale", "soros_100"}:
+                strategy_mode = "soros_gale" if bool(getattr(state, "soros_gale_enabled", False)) else "classic"
+
+            if strategy_mode == "soros_gale":
+                kv_strat.update(
+                    self._build_strategy_cycle_defaults(
+                        val,
+                        strategy_mode="soros_gale",
+                        soros_gale_enabled=True,
+                        soros_gale_levels=int(getattr(state, "soros_gale_levels", 1)),
+                    )
+                )
+            elif strategy_mode == "soros_100":
+                current_negative_cycles = max(0, int(getattr(state, "soros100_negative_cycles", 0)))
+                if current_negative_cycles >= 6:
+                    current_base = val * 2.0
+                elif current_negative_cycles >= 4:
+                    current_base = val * 1.5
+                else:
+                    current_base = val
+                if bool(getattr(state, "soros100_pending", False)):
+                    payout_rate = float(getattr(cfg, "payout", 0.85) or 0.85)
+                    kv_strat["current_stake"] = self._round_money(current_base * (1.0 + payout_rate))
+                    kv_strat["next_step_description"] = "Soros 100%: valor base atualizado e mão Soros recalculada"
+                else:
+                    kv_strat["current_stake"] = self._round_money(current_base)
+                    kv_strat["next_step_description"] = "Soros 100%: valor base atualizado"
+            elif float(state.current_stake) == float(state.initial_stake) or state.current_stake <= 0:
                 kv_strat["current_stake"] = val
                 kv_strat["next_step_description"] = "Primeira entrada (Valor atualizado)"
                 
@@ -1101,16 +1683,134 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         except Exception as e:
             logger.error("Erro ao salvar initial_stake via UI: %s", e)
 
+    def _save_strategy_whatsapp_settings(self) -> None:
+        try:
+            self._editor.save_gui_kv(
+                {
+                    "soros_gale_whatsapp_numbers_csv": self._strat_whatsapp_numbers.text().strip(),
+                    "soros_gale_zapi_base_url": self._strat_zapi_base_url.text().strip(),
+                    "soros_gale_zapi_verify_ssl": bool(self._strat_zapi_verify_ssl.isChecked()),
+                    "soros_gale_zapi_instance_id": self._strat_zapi_instance_id.text().strip(),
+                    "soros_gale_zapi_instance_token": self._strat_zapi_instance_token.text().strip(),
+                    "soros_gale_zapi_client_token": self._strat_zapi_client_token.text().strip(),
+                }
+            )
+            self._append_ui_log("[ui] configurações locais do WhatsApp Soros Gale salvas")
+        except Exception as e:
+            logger.error("Erro ao salvar configurações locais do WhatsApp Soros Gale: %s", e)
+
+    def _strategy_whatsapp_credentials_payload(self) -> dict[str, object]:
+        return {
+            "whatsapp_numbers": self._strat_whatsapp_numbers.text().strip(),
+            "zapi_base_url": self._strat_zapi_base_url.text().strip(),
+            "zapi_verify_ssl": bool(self._strat_zapi_verify_ssl.isChecked()),
+            "zapi_instance_id": self._strat_zapi_instance_id.text().strip(),
+            "zapi_instance_token": self._strat_zapi_instance_token.text().strip(),
+            "zapi_client_token": self._strat_zapi_client_token.text().strip(),
+        }
+
+    def _export_strategy_whatsapp_credentials(self) -> None:
+        target_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Exportar Credenciais WhatsApp",
+            "soros_gale_whatsapp_credentials.json",
+            "JSON Files (*.json)",
+        )
+        if not target_path:
+            return
+
+        try:
+            Path(target_path).write_text(
+                json.dumps(self._strategy_whatsapp_credentials_payload(), indent=2, ensure_ascii=True),
+                encoding="utf-8",
+            )
+            self._append_ui_log(f"[ui] credenciais WhatsApp exportadas para: {target_path}")
+            QtWidgets.QMessageBox.information(
+                self,
+                "Exportar Credenciais",
+                "Credenciais exportadas com sucesso!",
+            )
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao exportar credenciais WhatsApp: {e}")
+            QtWidgets.QMessageBox.critical(self, "Erro", f"Falha ao exportar credenciais: {e}")
+
+    def _import_strategy_whatsapp_credentials(self) -> None:
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Importar Credenciais WhatsApp",
+            "",
+            "JSON Files (*.json)",
+        )
+        if not file_path:
+            return
+
+        try:
+            payload = json.loads(Path(file_path).read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Arquivo de credenciais inválido.")
+
+            self._strat_whatsapp_numbers.blockSignals(True)
+            self._strat_zapi_base_url.blockSignals(True)
+            self._strat_zapi_verify_ssl.blockSignals(True)
+            self._strat_zapi_instance_id.blockSignals(True)
+            self._strat_zapi_instance_token.blockSignals(True)
+            self._strat_zapi_client_token.blockSignals(True)
+
+            self._strat_whatsapp_numbers.setText(str(payload.get("whatsapp_numbers") or ""))
+            self._strat_zapi_base_url.setText(str(payload.get("zapi_base_url") or ""))
+            self._strat_zapi_verify_ssl.setChecked(bool(payload.get("zapi_verify_ssl", False)))
+            self._strat_zapi_instance_id.setText(str(payload.get("zapi_instance_id") or ""))
+            self._strat_zapi_instance_token.setText(str(payload.get("zapi_instance_token") or ""))
+            self._strat_zapi_client_token.setText(str(payload.get("zapi_client_token") or ""))
+
+            self._strat_whatsapp_numbers.blockSignals(False)
+            self._strat_zapi_base_url.blockSignals(False)
+            self._strat_zapi_verify_ssl.blockSignals(False)
+            self._strat_zapi_instance_id.blockSignals(False)
+            self._strat_zapi_instance_token.blockSignals(False)
+            self._strat_zapi_client_token.blockSignals(False)
+
+            self._save_strategy_whatsapp_settings()
+            self._append_ui_log(f"[ui] credenciais WhatsApp importadas de: {file_path}")
+            QtWidgets.QMessageBox.information(
+                self,
+                "Importar Credenciais",
+                "Credenciais importadas com sucesso!",
+            )
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao importar credenciais WhatsApp: {e}")
+            QtWidgets.QMessageBox.critical(self, "Erro", f"Falha ao importar credenciais: {e}")
+
     def _refresh_strategy_state(self) -> None:
         try:
             from .config import load_config
             cfg = load_config(self._config_path)
             state = cfg.strategy_state
+            strategy_mode = str(getattr(state, "strategy_mode", "") or "").strip().lower()
+            if strategy_mode not in {"classic", "soros_gale", "soros_100"}:
+                strategy_mode = "soros_gale" if bool(getattr(state, "soros_gale_enabled", False)) else "classic"
             
             # Bloqueia sinais para evitar loop ao carregar do arquivo
             self._strat_initial_stake.blockSignals(True)
             self._strat_initial_stake.setValue(float(state.initial_stake))
             self._strat_initial_stake.blockSignals(False)
+
+            self._strat_management_mode.blockSignals(True)
+            idx = {"classic": 0, "soros_gale": 1, "soros_100": 2}.get(strategy_mode, 0)
+            self._strat_management_mode.setCurrentIndex(int(idx))
+            self._strat_management_mode.blockSignals(False)
+
+            self._strat_soros_gale_enabled.blockSignals(True)
+            self._strat_soros_gale_enabled.setChecked(strategy_mode == "soros_gale")
+            self._strat_soros_gale_enabled.blockSignals(False)
+
+            self._strat_soros_gale_levels.blockSignals(True)
+            self._strat_soros_gale_levels.setValue(max(1, int(getattr(state, "soros_gale_levels", 1))))
+            self._strat_soros_gale_levels.blockSignals(False)
+
+            self._strat_payout_percent.blockSignals(True)
+            self._strat_payout_percent.setValue(float(getattr(cfg, "payout", 0.85) or 0.85) * 100.0)
+            self._strat_payout_percent.blockSignals(False)
 
             self._strat_stop_win.blockSignals(True)
             self._strat_stop_win.setValue(float(state.stop_win_target or 0.0))
@@ -1125,39 +1825,185 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             if profit > 0: self._strat_session_profit_label.setStyleSheet("font-weight: bold; color: #4CAF50;")
             elif profit < 0: self._strat_session_profit_label.setStyleSheet("font-weight: bold; color: #f44336;")
             else: self._strat_session_profit_label.setStyleSheet("font-weight: bold; color: #666;")
+
+            soros_gale_enabled = strategy_mode == "soros_gale"
+            if soros_gale_enabled:
+                sg_levels = max(1, int(getattr(state, "soros_gale_levels", 1)))
+                sg_level = max(1, int(getattr(state, "soros_gale_current_level", 1)))
+                sg_hand = 2 if int(getattr(state, "soros_gale_current_hand", 1)) >= 2 else 1
+                payout_rate = float(getattr(cfg, "payout", 0.85) or 0.85)
+                if profit > 0:
+                    profit_status = f"lucro $ {profit:.2f}"
+                    cycle_color = "#4CAF50"
+                elif profit < 0:
+                    profit_status = f"prejuízo $ {abs(profit):.2f}"
+                    cycle_color = "#f44336"
+                else:
+                    profit_status = "zerado"
+                    cycle_color = "#666"
+                self._strat_cycle_status_label.setText(
+                    f"Ciclo Soros Gale: nível {sg_level}/{sg_levels} | mão {sg_hand}/2 | {profit_status}"
+                )
+                self._strat_cycle_status_label.setStyleSheet(f"font-weight: bold; color: {cycle_color};")
+                self._strat_cycle_table.setPlainText(
+                    self._build_soros_gale_cycle_preview(
+                        initial_stake=float(state.initial_stake),
+                        payout_rate=payout_rate,
+                        max_levels=sg_levels,
+                        current_level=sg_level,
+                        current_hand=sg_hand,
+                    )
+                )
+            elif strategy_mode == "soros_100":
+                negative_cycles = max(0, int(getattr(state, "soros100_negative_cycles", 0)))
+                soros_pending = bool(getattr(state, "soros100_pending", False))
+                phase = "mão soros" if soros_pending else "mão base"
+                if negative_cycles >= 6:
+                    current_band = "200%"
+                elif negative_cycles >= 4:
+                    current_band = "150%"
+                else:
+                    current_band = "100%"
+                if profit > 0:
+                    cycle_color = "#4CAF50"
+                elif profit < 0:
+                    cycle_color = "#f44336"
+                else:
+                    cycle_color = "#666"
+                self._strat_cycle_status_label.setText(
+                    f"Ciclo Soros 100%: negativos {negative_cycles}/8 | fase {phase} | base {current_band}"
+                )
+                self._strat_cycle_status_label.setStyleSheet(f"font-weight: bold; color: {cycle_color};")
+                self._strat_cycle_table.setPlainText(
+                    "Escada Soros 100%\n"
+                    f"- Faixa 1: 0-3 negativos -> base $ {float(state.initial_stake):.2f}\n"
+                    f"- Faixa 2: 4-5 negativos -> base $ {float(state.initial_stake) * 1.5:.2f}\n"
+                    f"- Faixa 3: 6-7 negativos -> base $ {float(state.initial_stake) * 2.0:.2f}\n"
+                    "- No 8o negativo a gestão para"
+                )
+            else:
+                self._strat_cycle_status_label.setText("Ciclo Clássico: sem progressão especial")
+                self._strat_cycle_status_label.setStyleSheet("font-weight: bold; color: #666;")
+                self._strat_cycle_table.setPlainText(">> = nível atual\nGestão clássica ativa")
+
+            try:
+                whatsapp_status_path = Path.cwd() / "soros_gale_whatsapp_status.json"
+                if whatsapp_status_path.exists():
+                    raw_status = json.loads(whatsapp_status_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_status, dict):
+                        updated_at = str(raw_status.get("updated_at") or "").strip()
+                        send_status = str(raw_status.get("status") or "").strip().lower()
+                        detail = str(raw_status.get("detail") or "").strip()
+                        sent_count = int(raw_status.get("sent_count") or 0)
+                        error_count = int(raw_status.get("error_count") or 0)
+                        if send_status == "enviado":
+                            color = "#4CAF50"
+                            label = f"{updated_at} | enviado ({sent_count} destino(s))"
+                        elif send_status == "parcial":
+                            color = "#FF9800"
+                            label = f"{updated_at} | parcial ({sent_count} enviados / {error_count} erros)"
+                        elif send_status.startswith("erro"):
+                            color = "#f44336"
+                            label = f"{updated_at} | erro ({detail or 'falha no envio'})"
+                        elif send_status == "sem_destinos":
+                            color = "#666"
+                            label = f"{updated_at} | sem destinos configurados"
+                        else:
+                            color = "#666"
+                            label = f"{updated_at} | {send_status or 'sem status'}"
+                        self._strat_whatsapp_status_label.setText(f"WhatsApp Soros Gale: {label}")
+                        self._strat_whatsapp_status_label.setStyleSheet(f"color: {color};")
+                    else:
+                        self._strat_whatsapp_status_label.setText("WhatsApp Soros Gale: nenhum envio ainda")
+                        self._strat_whatsapp_status_label.setStyleSheet("color: #666;")
+                else:
+                    self._strat_whatsapp_status_label.setText("WhatsApp Soros Gale: nenhum envio ainda")
+                    self._strat_whatsapp_status_label.setStyleSheet("color: #666;")
+            except Exception:
+                self._strat_whatsapp_status_label.setText("WhatsApp Soros Gale: status indisponível")
+                self._strat_whatsapp_status_label.setStyleSheet("color: #666;")
+
+            try:
+                self._strat_whatsapp_numbers.blockSignals(True)
+                self._strat_whatsapp_numbers.setText(str(getattr(cfg.gui, "soros_gale_whatsapp_numbers_csv", "") or ""))
+                self._strat_whatsapp_numbers.blockSignals(False)
+                self._strat_zapi_base_url.blockSignals(True)
+                self._strat_zapi_base_url.setText(str(getattr(cfg.gui, "soros_gale_zapi_base_url", "") or ""))
+                self._strat_zapi_base_url.blockSignals(False)
+                self._strat_zapi_verify_ssl.blockSignals(True)
+                self._strat_zapi_verify_ssl.setChecked(bool(getattr(cfg.gui, "soros_gale_zapi_verify_ssl", False)))
+                self._strat_zapi_verify_ssl.blockSignals(False)
+                self._strat_zapi_instance_id.blockSignals(True)
+                self._strat_zapi_instance_id.setText(str(getattr(cfg.gui, "soros_gale_zapi_instance_id", "") or ""))
+                self._strat_zapi_instance_id.blockSignals(False)
+                self._strat_zapi_instance_token.blockSignals(True)
+                self._strat_zapi_instance_token.setText(str(getattr(cfg.gui, "soros_gale_zapi_instance_token", "") or ""))
+                self._strat_zapi_instance_token.blockSignals(False)
+                self._strat_zapi_client_token.blockSignals(True)
+                self._strat_zapi_client_token.setText(str(getattr(cfg.gui, "soros_gale_zapi_client_token", "") or ""))
+                self._strat_zapi_client_token.blockSignals(False)
+            except Exception:
+                pass
             
             if state.enabled:
                 self._btn_strat_toggle.setText("DESLIGAR ESTRATÉGIA")
                 self._btn_strat_toggle.setStyleSheet("background-color: #f44336; color: white; font-weight: bold; padding: 10px;")
-                self._strat_status_label.setText(f"Status: EM EXECUÇÃO")
+                mode_label = "Clássica"
+                if strategy_mode == "soros_gale":
+                    mode_label = "Soros Gale"
+                elif strategy_mode == "soros_100":
+                    mode_label = "Soros 100%"
+                self._strat_status_label.setText(f"Status: EM EXECUÇÃO ({mode_label})")
                 self._strat_status_label.setStyleSheet("font-weight: bold; color: #4CAF50;")
             else:
                 self._btn_strat_toggle.setText("LIGAR ESTRATÉGIA")
                 self._btn_strat_toggle.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
-                self._strat_status_label.setText("Status: Estratégia Desativada")
-                self._strat_status_label.setStyleSheet("font-weight: bold; color: #666;")
+                if strategy_mode == "soros_gale":
+                    self._strat_status_label.setText("Status: Soros Gale configurado, mas a estratégia está desligada")
+                    self._strat_status_label.setStyleSheet("font-weight: bold; color: #FF9800;")
+                elif strategy_mode == "soros_100":
+                    self._strat_status_label.setText("Status: Soros 100% configurado, mas a estratégia está desligada")
+                    self._strat_status_label.setStyleSheet("font-weight: bold; color: #FF9800;")
+                else:
+                    self._strat_status_label.setText("Status: Estratégia Desativada")
+                    self._strat_status_label.setStyleSheet("font-weight: bold; color: #666;")
             
             self._strat_next_val_label.setText(f"Próxima Entrada: $ {state.current_stake:.2f} ({state.next_step_description})")
             
             # Carrega checkbox de restart (está no gui_cfg)
             self._strat_restart_after.setChecked(bool(cfg.gui.restart_after_trade))
+            self._strat_allow_overlap_trades.blockSignals(True)
+            self._strat_allow_overlap_trades.setChecked(not bool(getattr(cfg.gui, "prevent_overlapping_trades", True)))
+            self._strat_allow_overlap_trades.blockSignals(False)
 
             try:
                 self._strat_gale1_enabled.blockSignals(True)
                 self._strat_gale1_enabled.setChecked(bool(getattr(state, "gale1_enabled", True)))
+                self._strat_gale1_enabled.setEnabled(strategy_mode == "classic")
                 self._strat_gale1_enabled.blockSignals(False)
             except Exception:
                 pass
             try:
                 self._strat_recovery_enabled.blockSignals(True)
                 self._strat_recovery_enabled.setChecked(bool(getattr(state, "recovery_enabled", False)))
+                self._strat_recovery_enabled.setEnabled(strategy_mode == "classic")
                 self._strat_recovery_enabled.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                self._strat_soros_gale_levels.setEnabled(strategy_mode == "soros_gale")
             except Exception:
                 pass
             try:
                 self._strat_first_half_hour_only.blockSignals(True)
                 self._strat_first_half_hour_only.setChecked(bool(getattr(state, "first_half_hour_only", False)))
                 self._strat_first_half_hour_only.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                self._strat_single_active_mode.blockSignals(True)
+                self._strat_single_active_mode.setChecked(bool(getattr(state, "single_active_mode", False)))
+                self._strat_single_active_mode.blockSignals(False)
             except Exception:
                 pass
             try:
@@ -1184,6 +2030,14 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 self._strat_accept_otc.blockSignals(False)
             except Exception:
                 pass
+            try:
+                self._strat_asset_name_ocr_confirm.blockSignals(True)
+                self._strat_asset_name_ocr_confirm.setChecked(
+                    bool(getattr(cfg.gui, "asset_name_ocr_confirm_enabled", False))
+                )
+                self._strat_asset_name_ocr_confirm.blockSignals(False)
+            except Exception:
+                pass
             self._update_strategy_rules_text()
         except Exception as e:
             logger.error("Erro ao atualizar UI da estratégia: %s", e)
@@ -1196,10 +2050,16 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             new_enabled = not current_enabled
             
             initial_val = float(self._strat_initial_stake.value())
+            strategy_mode = self._get_strategy_management_mode()
+            soros_gale_enabled = strategy_mode == "soros_gale"
+            soros_gale_levels = max(1, int(self._strat_soros_gale_levels.value()))
             
             kv = {
                 "enabled": new_enabled,
-                "initial_stake": initial_val
+                "strategy_mode": strategy_mode,
+                "initial_stake": initial_val,
+                "soros_gale_enabled": soros_gale_enabled,
+                "soros_gale_levels": soros_gale_levels,
             }
             
             # Se estiver ligando agora, inicia nova sessão e define o inicial se necessário
@@ -1212,9 +2072,14 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     return
                 
                 kv["session_profit"] = 0.0
-                if cfg.strategy_state.current_stake <= 0:
-                    kv["current_stake"] = initial_val
-                    kv["next_step_description"] = "Primeira entrada"
+                kv.update(
+                    self._build_strategy_cycle_defaults(
+                        initial_val,
+                        strategy_mode=strategy_mode,
+                        soros_gale_enabled=soros_gale_enabled,
+                        soros_gale_levels=soros_gale_levels,
+                    )
+                )
                 self._append_ui_log("[ui] monitoramento ligado: Iniciando nova sessão de lucro")
             else:
                 self._append_ui_log("[ui] monitoramento desligado")
@@ -1232,18 +2097,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
     def _reset_strategy_cycle(self) -> None:
         try:
             initial_val = float(self._strat_initial_stake.value())
-            kv = {
-                "current_stake": initial_val,
-                "consecutive_losses": 0,
-                "consecutive_wins": 0,
-                "soros_pending": False,
-                "recovery_mode": False,
-                "recovery_step": 0,
-                "total_loss_sum": 0.0,
-                "last_result": "",
-                "next_step_description": "Ciclo resetado - Primeira entrada",
-                "session_profit": 0.0
-            }
+            kv = self._build_strategy_cycle_defaults(
+                initial_val,
+                strategy_mode=self._get_strategy_management_mode(),
+                soros_gale_enabled=(self._get_strategy_management_mode() == "soros_gale"),
+                soros_gale_levels=int(self._strat_soros_gale_levels.value()),
+            )
+            kv["session_profit"] = 0.0
             self._editor.save_strategy_state_kv(kv)
             self._refresh_strategy_state()
             self._append_ui_log("[ui] ciclo e lucro da sessão resetados")
@@ -1294,6 +2154,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         form.addRow("ROI por cantos", roi_calc_row)
 
         self._pt_fields: dict[str, QtWidgets.QLineEdit] = {}
+        point_labels = {
+            "asset_input_click": "Clique Foco Busca",
+            "asset_options_click": "Clique Opções",
+            "asset_trends_click": "Clique Tendências",
+            "asset_digital_click": "Clique Digital",
+            "asset_binary_click": "Clique Binárias",
+            "asset_watchlist_click": "Clique Watchlist",
+            "asset_first_result_click": "Clique 1o Resultado",
+            "asset_second_result_click": "Clique 2o Resultado",
+            "notification_close_click": "Fechar Card Notificacao (X)",
+        }
         for key in [
             "invest_click",
             "expiry_click",
@@ -1302,16 +2173,45 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             "put_click",
             "options_plus_click",
             "asset_search_click",
+            "asset_input_click",
+            "asset_options_click",
+            "asset_trends_click",
+            "asset_digital_click",
+            "asset_binary_click",
             "asset_watchlist_click",
             "asset_first_result_click",
+            "asset_second_result_click",
             "trading_history_click",
+            "notification_close_click",
         ]:
             ed = QtWidgets.QLineEdit()
             row = QtWidgets.QHBoxLayout()
             row.addWidget(ed)
-            form.addRow(key, row)
+            row_label = point_labels.get(key, key)
+            if key == "asset_input_click":
+                self._asset_input_click_edit = ed
+                ed.setPlaceholderText("x,y (ex: 216,517)")
+                self._btn_asset_input_capture = QtWidgets.QPushButton("Capturar")
+                self._btn_asset_input_test = QtWidgets.QPushButton("Testar")
+                row.addWidget(self._btn_asset_input_capture)
+                row.addWidget(self._btn_asset_input_test)
+            if key == "notification_close_click":
+                self._notification_close_click_edit = ed
+                self._btn_notification_close_capture = QtWidgets.QPushButton("Capturar X")
+                self._btn_notification_close_test = QtWidgets.QPushButton("Testar X")
+                row.addWidget(self._btn_notification_close_capture)
+                row.addWidget(self._btn_notification_close_test)
+            form.addRow(row_label, row)
             self._pt_fields[key] = ed
             ed.installEventFilter(self)
+
+        self._asset_use_options_flow = QtWidgets.QCheckBox("Usar Opções > Digital/Binárias em vez da Watchlist")
+        self._asset_use_options_flow.setToolTip(
+            "Quando ligado, o robô usa o fluxo Opções > Digital/Binárias: tenta primeiro Digital e, se não encontrar "
+            "ou estiver fechado, tenta Binárias. Quando desligado, mantém o fluxo antigo pela Watchlist."
+        )
+        form.addRow("", self._asset_use_options_flow)
+        self._asset_use_options_flow.toggled.connect(self._save_asset_use_options_flow_toggle)
 
         self._btn_points_save = QtWidgets.QPushButton("Salvar coordenadas")
         form.addRow("", self._btn_points_save)
@@ -1402,10 +2302,20 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         form.addRow("Captura ROI Timer:", timer_capture_row)
 
 
-        form.addRow("", QtWidgets.QLabel("--- Captura ROI Menu Expiração (Opções de tempo) ---"))
+        self._iq_asset_mode = QtWidgets.QComboBox()
+        self._iq_asset_mode.addItem("Digital", "digital")
+        self._iq_asset_mode.addItem("Binaria", "binary")
+        self._btn_test_iq_expiry_selector = QtWidgets.QPushButton("Testar Seletor Tempo IQ")
+        iq_mode_row = QtWidgets.QHBoxLayout()
+        iq_mode_row.addWidget(self._iq_asset_mode)
+        iq_mode_row.addWidget(self._btn_test_iq_expiry_selector)
+        iq_mode_row.addStretch(1)
+        form.addRow("Modo ativo IQ:", iq_mode_row)
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Menu Expiração Digital (Opções de tempo) ---"))
         self._expiry_menu_roi_edit = QtWidgets.QLineEdit()
         self._expiry_menu_roi_edit.setPlaceholderText("x,y,w,h (área da lista de tempos, ex: 1350,120,520,620)")
-        form.addRow("ROI Menu Expiração:", self._expiry_menu_roi_edit)
+        form.addRow("ROI Menu Expiração Digital:", self._expiry_menu_roi_edit)
 
         expiry_menu_capture_row = QtWidgets.QHBoxLayout()
         self._roi_expiry_menu_x1 = QtWidgets.QLineEdit()
@@ -1420,7 +2330,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_capture_expiry_menu_p2 = QtWidgets.QPushButton("Ponto 2")
         self._btn_calc_expiry_menu_roi = QtWidgets.QPushButton("Calcular ROI")
         self._btn_save_expiry_menu_roi = QtWidgets.QPushButton("Salvar ROI")
-        self._btn_test_expiry_menu_roi = QtWidgets.QPushButton("Testar OCR+Clique")
+        self._btn_test_expiry_menu_roi = QtWidgets.QPushButton("Testar OCR Digital")
 
         expiry_menu_capture_row.addWidget(QtWidgets.QLabel("X1:"))
         expiry_menu_capture_row.addWidget(self._roi_expiry_menu_x1)
@@ -1437,7 +2347,81 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         expiry_menu_capture_row.addWidget(self._btn_calc_expiry_menu_roi)
         expiry_menu_capture_row.addWidget(self._btn_save_expiry_menu_roi)
         expiry_menu_capture_row.addWidget(self._btn_test_expiry_menu_roi)
-        form.addRow("Captura ROI Expiração:", expiry_menu_capture_row)
+        form.addRow("Captura ROI Expiração Digital:", expiry_menu_capture_row)
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Menu Expiração Binaria (Lista de horários HH:MM) ---"))
+        self._expiry_menu_binary_roi_edit = QtWidgets.QLineEdit()
+        self._expiry_menu_binary_roi_edit.setPlaceholderText("x,y,w,h (área da lista de horários, ex: 1350,120,520,620)")
+        form.addRow("ROI Menu Expiração Binaria:", self._expiry_menu_binary_roi_edit)
+
+        expiry_menu_binary_capture_row = QtWidgets.QHBoxLayout()
+        self._roi_expiry_menu_binary_x1 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_binary_x1.setPlaceholderText("X1")
+        self._roi_expiry_menu_binary_y1 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_binary_y1.setPlaceholderText("Y1")
+        self._roi_expiry_menu_binary_x2 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_binary_x2.setPlaceholderText("X2")
+        self._roi_expiry_menu_binary_y2 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_binary_y2.setPlaceholderText("Y2")
+        self._btn_capture_expiry_menu_binary_p1 = QtWidgets.QPushButton("Ponto 1")
+        self._btn_capture_expiry_menu_binary_p2 = QtWidgets.QPushButton("Ponto 2")
+        self._btn_calc_expiry_menu_binary_roi = QtWidgets.QPushButton("Calcular ROI")
+        self._btn_save_expiry_menu_binary_roi = QtWidgets.QPushButton("Salvar ROI")
+        self._btn_test_expiry_menu_binary_roi = QtWidgets.QPushButton("Testar OCR Binaria")
+
+        expiry_menu_binary_capture_row.addWidget(QtWidgets.QLabel("X1:"))
+        expiry_menu_binary_capture_row.addWidget(self._roi_expiry_menu_binary_x1)
+        expiry_menu_binary_capture_row.addWidget(QtWidgets.QLabel("Y1:"))
+        expiry_menu_binary_capture_row.addWidget(self._roi_expiry_menu_binary_y1)
+        expiry_menu_binary_capture_row.addWidget(self._btn_capture_expiry_menu_binary_p1)
+        expiry_menu_binary_capture_row.addSpacing(10)
+        expiry_menu_binary_capture_row.addWidget(QtWidgets.QLabel("X2:"))
+        expiry_menu_binary_capture_row.addWidget(self._roi_expiry_menu_binary_x2)
+        expiry_menu_binary_capture_row.addWidget(QtWidgets.QLabel("Y2:"))
+        expiry_menu_binary_capture_row.addWidget(self._roi_expiry_menu_binary_y2)
+        expiry_menu_binary_capture_row.addWidget(self._btn_capture_expiry_menu_binary_p2)
+        expiry_menu_binary_capture_row.addSpacing(10)
+        expiry_menu_binary_capture_row.addWidget(self._btn_calc_expiry_menu_binary_roi)
+        expiry_menu_binary_capture_row.addWidget(self._btn_save_expiry_menu_binary_roi)
+        expiry_menu_binary_capture_row.addWidget(self._btn_test_expiry_menu_binary_roi)
+        form.addRow("Captura ROI Expiração Binaria:", expiry_menu_binary_capture_row)
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Menu Expiração Binaria Menor (Layout compacto) ---"))
+        self._expiry_menu_binary_small_roi_edit = QtWidgets.QLineEdit()
+        self._expiry_menu_binary_small_roi_edit.setPlaceholderText("x,y,w,h (área menor da lista de horários, ex: 1500,220,180,360)")
+        form.addRow("ROI Menu Expiração Binaria Menor:", self._expiry_menu_binary_small_roi_edit)
+
+        expiry_menu_binary_small_capture_row = QtWidgets.QHBoxLayout()
+        self._roi_expiry_menu_binary_small_x1 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_binary_small_x1.setPlaceholderText("X1")
+        self._roi_expiry_menu_binary_small_y1 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_binary_small_y1.setPlaceholderText("Y1")
+        self._roi_expiry_menu_binary_small_x2 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_binary_small_x2.setPlaceholderText("X2")
+        self._roi_expiry_menu_binary_small_y2 = QtWidgets.QLineEdit()
+        self._roi_expiry_menu_binary_small_y2.setPlaceholderText("Y2")
+        self._btn_capture_expiry_menu_binary_small_p1 = QtWidgets.QPushButton("Ponto 1")
+        self._btn_capture_expiry_menu_binary_small_p2 = QtWidgets.QPushButton("Ponto 2")
+        self._btn_calc_expiry_menu_binary_small_roi = QtWidgets.QPushButton("Calcular ROI")
+        self._btn_save_expiry_menu_binary_small_roi = QtWidgets.QPushButton("Salvar ROI")
+        self._btn_test_expiry_menu_binary_small_roi = QtWidgets.QPushButton("Testar OCR Binaria Menor")
+
+        expiry_menu_binary_small_capture_row.addWidget(QtWidgets.QLabel("X1:"))
+        expiry_menu_binary_small_capture_row.addWidget(self._roi_expiry_menu_binary_small_x1)
+        expiry_menu_binary_small_capture_row.addWidget(QtWidgets.QLabel("Y1:"))
+        expiry_menu_binary_small_capture_row.addWidget(self._roi_expiry_menu_binary_small_y1)
+        expiry_menu_binary_small_capture_row.addWidget(self._btn_capture_expiry_menu_binary_small_p1)
+        expiry_menu_binary_small_capture_row.addSpacing(10)
+        expiry_menu_binary_small_capture_row.addWidget(QtWidgets.QLabel("X2:"))
+        expiry_menu_binary_small_capture_row.addWidget(self._roi_expiry_menu_binary_small_x2)
+        expiry_menu_binary_small_capture_row.addWidget(QtWidgets.QLabel("Y2:"))
+        expiry_menu_binary_small_capture_row.addWidget(self._roi_expiry_menu_binary_small_y2)
+        expiry_menu_binary_small_capture_row.addWidget(self._btn_capture_expiry_menu_binary_small_p2)
+        expiry_menu_binary_small_capture_row.addSpacing(10)
+        expiry_menu_binary_small_capture_row.addWidget(self._btn_calc_expiry_menu_binary_small_roi)
+        expiry_menu_binary_small_capture_row.addWidget(self._btn_save_expiry_menu_binary_small_roi)
+        expiry_menu_binary_small_capture_row.addWidget(self._btn_test_expiry_menu_binary_small_roi)
+        form.addRow("Captura ROI Expiração Binaria Menor:", expiry_menu_binary_small_capture_row)
 
         form.addRow("", QtWidgets.QLabel("--- Teste Balão RESULTADO (L/P) ---"))
         balloon_row = QtWidgets.QHBoxLayout()
@@ -1453,6 +2437,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._asset_name_roi_edit = QtWidgets.QLineEdit()
         self._asset_name_roi_edit.setPlaceholderText("x,y,w,h (ex: 50,45,200,30)")
         form.addRow("ROI Nome Ativo:", self._asset_name_roi_edit)
+        self._asset_name_ocr_confirm_enabled = QtWidgets.QCheckBox("Confirmar ativo selecionado via OCR do ROI Nome Ativo")
+        self._asset_name_ocr_confirm_enabled.setChecked(False)
+        form.addRow("", self._asset_name_ocr_confirm_enabled)
 
         roi_capture_row = QtWidgets.QHBoxLayout()
         self._roi_asset_x1 = QtWidgets.QLineEdit()
@@ -1468,6 +2455,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_capture_asset_p2 = QtWidgets.QPushButton("Ponto 2")
         self._btn_calc_asset_roi = QtWidgets.QPushButton("Calcular ROI")
         self._btn_save_asset_roi = QtWidgets.QPushButton("Salvar ROI")
+        self._btn_test_asset_roi = QtWidgets.QPushButton("Testar ROI")
         
         roi_capture_row.addWidget(QtWidgets.QLabel("X1:"))
         roi_capture_row.addWidget(self._roi_asset_x1)
@@ -1483,7 +2471,120 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         roi_capture_row.addSpacing(10)
         roi_capture_row.addWidget(self._btn_calc_asset_roi)
         roi_capture_row.addWidget(self._btn_save_asset_roi)
+        roi_capture_row.addWidget(self._btn_test_asset_roi)
         form.addRow("Captura ROI Ativo:", roi_capture_row)
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Texto Fechado Superior ---"))
+        self._asset_closed_header_roi_edit = QtWidgets.QLineEdit()
+        self._asset_closed_header_roi_edit.setPlaceholderText("x,y,w,h (área superior onde pode aparecer 'Abre em')")
+        form.addRow("ROI Fechado Superior:", self._asset_closed_header_roi_edit)
+
+        closed_header_capture_row = QtWidgets.QHBoxLayout()
+        self._roi_closed_header_x1 = QtWidgets.QLineEdit()
+        self._roi_closed_header_x1.setPlaceholderText("X1")
+        self._roi_closed_header_y1 = QtWidgets.QLineEdit()
+        self._roi_closed_header_y1.setPlaceholderText("Y1")
+        self._roi_closed_header_x2 = QtWidgets.QLineEdit()
+        self._roi_closed_header_x2.setPlaceholderText("X2")
+        self._roi_closed_header_y2 = QtWidgets.QLineEdit()
+        self._roi_closed_header_y2.setPlaceholderText("Y2")
+        self._btn_capture_closed_header_p1 = QtWidgets.QPushButton("Ponto 1")
+        self._btn_capture_closed_header_p2 = QtWidgets.QPushButton("Ponto 2")
+        self._btn_calc_closed_header_roi = QtWidgets.QPushButton("Calcular ROI")
+        self._btn_save_closed_header_roi = QtWidgets.QPushButton("Salvar ROI")
+        self._btn_test_closed_header_roi = QtWidgets.QPushButton("Testar ROI")
+        closed_header_capture_row.addWidget(QtWidgets.QLabel("X1:"))
+        closed_header_capture_row.addWidget(self._roi_closed_header_x1)
+        closed_header_capture_row.addWidget(QtWidgets.QLabel("Y1:"))
+        closed_header_capture_row.addWidget(self._roi_closed_header_y1)
+        closed_header_capture_row.addWidget(self._btn_capture_closed_header_p1)
+        closed_header_capture_row.addSpacing(10)
+        closed_header_capture_row.addWidget(QtWidgets.QLabel("X2:"))
+        closed_header_capture_row.addWidget(self._roi_closed_header_x2)
+        closed_header_capture_row.addWidget(QtWidgets.QLabel("Y2:"))
+        closed_header_capture_row.addWidget(self._roi_closed_header_y2)
+        closed_header_capture_row.addWidget(self._btn_capture_closed_header_p2)
+        closed_header_capture_row.addSpacing(10)
+        closed_header_capture_row.addWidget(self._btn_calc_closed_header_roi)
+        closed_header_capture_row.addWidget(self._btn_save_closed_header_roi)
+        closed_header_capture_row.addWidget(self._btn_test_closed_header_roi)
+        form.addRow("Captura ROI Fechado Superior:", closed_header_capture_row)
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Primeiro Resultado da Busca ---"))
+        self._asset_first_result_roi_edit = QtWidgets.QLineEdit()
+        self._asset_first_result_roi_edit.setPlaceholderText("x,y,w,h (ex: 40,120,420,60)")
+        form.addRow("ROI Primeiro Resultado:", self._asset_first_result_roi_edit)
+
+        first_result_capture_row = QtWidgets.QHBoxLayout()
+        self._roi_first_result_x1 = QtWidgets.QLineEdit()
+        self._roi_first_result_x1.setPlaceholderText("X1")
+        self._roi_first_result_y1 = QtWidgets.QLineEdit()
+        self._roi_first_result_y1.setPlaceholderText("Y1")
+        self._roi_first_result_x2 = QtWidgets.QLineEdit()
+        self._roi_first_result_x2.setPlaceholderText("X2")
+        self._roi_first_result_y2 = QtWidgets.QLineEdit()
+        self._roi_first_result_y2.setPlaceholderText("Y2")
+
+        self._btn_capture_first_result_p1 = QtWidgets.QPushButton("Ponto 1")
+        self._btn_capture_first_result_p2 = QtWidgets.QPushButton("Ponto 2")
+        self._btn_calc_first_result_roi = QtWidgets.QPushButton("Calcular ROI")
+        self._btn_save_first_result_roi = QtWidgets.QPushButton("Salvar ROI")
+        self._btn_test_first_result_roi = QtWidgets.QPushButton("Testar ROI")
+
+        first_result_capture_row.addWidget(QtWidgets.QLabel("X1:"))
+        first_result_capture_row.addWidget(self._roi_first_result_x1)
+        first_result_capture_row.addWidget(QtWidgets.QLabel("Y1:"))
+        first_result_capture_row.addWidget(self._roi_first_result_y1)
+        first_result_capture_row.addWidget(self._btn_capture_first_result_p1)
+        first_result_capture_row.addSpacing(10)
+        first_result_capture_row.addWidget(QtWidgets.QLabel("X2:"))
+        first_result_capture_row.addWidget(self._roi_first_result_x2)
+        first_result_capture_row.addWidget(QtWidgets.QLabel("Y2:"))
+        first_result_capture_row.addWidget(self._roi_first_result_y2)
+        first_result_capture_row.addWidget(self._btn_capture_first_result_p2)
+        first_result_capture_row.addSpacing(10)
+        first_result_capture_row.addWidget(self._btn_calc_first_result_roi)
+        first_result_capture_row.addWidget(self._btn_save_first_result_roi)
+        first_result_capture_row.addWidget(self._btn_test_first_result_roi)
+        form.addRow("Captura ROI 1o Resultado:", first_result_capture_row)
+
+        form.addRow("", QtWidgets.QLabel("--- Captura ROI Segundo Resultado da Busca ---"))
+        self._asset_second_result_roi_edit = QtWidgets.QLineEdit()
+        self._asset_second_result_roi_edit.setPlaceholderText("x,y,w,h (ex: 40,180,420,60)")
+        form.addRow("ROI Segundo Resultado:", self._asset_second_result_roi_edit)
+
+        second_result_capture_row = QtWidgets.QHBoxLayout()
+        self._roi_second_result_x1 = QtWidgets.QLineEdit()
+        self._roi_second_result_x1.setPlaceholderText("X1")
+        self._roi_second_result_y1 = QtWidgets.QLineEdit()
+        self._roi_second_result_y1.setPlaceholderText("Y1")
+        self._roi_second_result_x2 = QtWidgets.QLineEdit()
+        self._roi_second_result_x2.setPlaceholderText("X2")
+        self._roi_second_result_y2 = QtWidgets.QLineEdit()
+        self._roi_second_result_y2.setPlaceholderText("Y2")
+
+        self._btn_capture_second_result_p1 = QtWidgets.QPushButton("Ponto 1")
+        self._btn_capture_second_result_p2 = QtWidgets.QPushButton("Ponto 2")
+        self._btn_calc_second_result_roi = QtWidgets.QPushButton("Calcular ROI")
+        self._btn_save_second_result_roi = QtWidgets.QPushButton("Salvar ROI")
+        self._btn_test_second_result_roi = QtWidgets.QPushButton("Testar ROI")
+
+        second_result_capture_row.addWidget(QtWidgets.QLabel("X1:"))
+        second_result_capture_row.addWidget(self._roi_second_result_x1)
+        second_result_capture_row.addWidget(QtWidgets.QLabel("Y1:"))
+        second_result_capture_row.addWidget(self._roi_second_result_y1)
+        second_result_capture_row.addWidget(self._btn_capture_second_result_p1)
+        second_result_capture_row.addSpacing(10)
+        second_result_capture_row.addWidget(QtWidgets.QLabel("X2:"))
+        second_result_capture_row.addWidget(self._roi_second_result_x2)
+        second_result_capture_row.addWidget(QtWidgets.QLabel("Y2:"))
+        second_result_capture_row.addWidget(self._roi_second_result_y2)
+        second_result_capture_row.addWidget(self._btn_capture_second_result_p2)
+        second_result_capture_row.addSpacing(10)
+        second_result_capture_row.addWidget(self._btn_calc_second_result_roi)
+        second_result_capture_row.addWidget(self._btn_save_second_result_roi)
+        second_result_capture_row.addWidget(self._btn_test_second_result_roi)
+        form.addRow("Captura ROI 2o Resultado:", second_result_capture_row)
 
         form.addRow("", QtWidgets.QLabel("--- Captura ROI Menu Lateral (Watchlist/Digital) ---"))
         self._asset_sidebar_roi_edit = QtWidgets.QLineEdit()
@@ -1519,7 +2620,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         sidebar_capture_row.addSpacing(10)
         sidebar_capture_row.addWidget(self._btn_calc_sidebar_roi)
         sidebar_capture_row.addWidget(self._btn_save_sidebar_roi)
-        self._btn_test_sidebar_ocr = QtWidgets.QPushButton("Testar OCR Sidebar")
+        self._btn_test_sidebar_ocr = QtWidgets.QPushButton("Testar Fluxo Opções")
         sidebar_capture_row.addWidget(self._btn_test_sidebar_ocr)
         form.addRow("Captura ROI Menu:", sidebar_capture_row)
 
@@ -1534,6 +2635,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._roi_edit,
             self._grid_roi_edit,
             self._timer_roi_edit,
+            self._history_roi_edit,
             self._grid_midx_edit,
             self._grid_midy_edit,
             self._roi_x1,
@@ -1544,10 +2646,26 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._roi_timer_y1,
             self._roi_timer_x2,
             self._roi_timer_y2,
+            self._roi_history_x1,
+            self._roi_history_y1,
+            self._roi_history_x2,
+            self._roi_history_y2,
             self._roi_asset_x1,
             self._roi_asset_y1,
             self._roi_asset_x2,
             self._roi_asset_y2,
+            self._roi_closed_header_x1,
+            self._roi_closed_header_y1,
+            self._roi_closed_header_x2,
+            self._roi_closed_header_y2,
+            self._roi_first_result_x1,
+            self._roi_first_result_y1,
+            self._roi_first_result_x2,
+            self._roi_first_result_y2,
+            self._roi_second_result_x1,
+            self._roi_second_result_y1,
+            self._roi_second_result_x2,
+            self._roi_second_result_y2,
             self._roi_sidebar_x1,
             self._roi_sidebar_y1,
             self._roi_sidebar_x2,
@@ -1556,9 +2674,24 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._roi_expiry_menu_y1,
             self._roi_expiry_menu_x2,
             self._roi_expiry_menu_y2,
+            self._roi_expiry_menu_binary_x1,
+            self._roi_expiry_menu_binary_y1,
+            self._roi_expiry_menu_binary_x2,
+            self._roi_expiry_menu_binary_y2,
+            self._roi_expiry_menu_binary_small_x1,
+            self._roi_expiry_menu_binary_small_y1,
+            self._roi_expiry_menu_binary_small_x2,
+            self._roi_expiry_menu_binary_small_y2,
         ):
             ed.installEventFilter(self)
-        for ed in (self._expiry_menu_roi_edit,):
+        for ed in (
+            self._expiry_menu_roi_edit,
+            self._expiry_menu_binary_roi_edit,
+            self._expiry_menu_binary_small_roi_edit,
+            self._asset_closed_header_roi_edit,
+            self._asset_first_result_roi_edit,
+            self._asset_second_result_roi_edit,
+        ):
             ed.installEventFilter(self)
 
         row_params = QtWidgets.QHBoxLayout()
@@ -1618,6 +2751,74 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_calc_expiry_menu_roi.clicked.connect(self._calc_expiry_menu_roi)
         self._btn_save_expiry_menu_roi.clicked.connect(self._save_expiry_menu_roi)
         self._btn_test_expiry_menu_roi.clicked.connect(self._test_expiry_menu_roi)
+        self._btn_capture_expiry_menu_binary_p1.clicked.connect(
+            lambda: self._capture_roi_corner_into(
+                self._roi_expiry_menu_binary_x1,
+                self._roi_expiry_menu_binary_y1,
+                "IQ ROI menu expiração binaria P1",
+            )
+        )
+        self._btn_capture_expiry_menu_binary_p2.clicked.connect(
+            lambda: self._capture_roi_corner_into(
+                self._roi_expiry_menu_binary_x2,
+                self._roi_expiry_menu_binary_y2,
+                "IQ ROI menu expiração binaria P2",
+            )
+        )
+        self._btn_calc_expiry_menu_binary_roi.clicked.connect(
+            lambda: self._calc_roi_edit_from_corners(
+                self._roi_expiry_menu_binary_x1,
+                self._roi_expiry_menu_binary_y1,
+                self._roi_expiry_menu_binary_x2,
+                self._roi_expiry_menu_binary_y2,
+                self._expiry_menu_binary_roi_edit,
+                "ROI menu expiração binaria IQ",
+            )
+        )
+        self._btn_save_expiry_menu_binary_roi.clicked.connect(
+            lambda: self._save_rect_from_edit(
+                self._expiry_menu_binary_roi_edit,
+                "expiry_menu_roi_binary",
+                "ROI Menu Expiração Binaria",
+            )
+        )
+        self._btn_test_expiry_menu_binary_roi.clicked.connect(self._test_expiry_menu_roi)
+        self._btn_capture_expiry_menu_binary_small_p1.clicked.connect(
+            lambda: self._capture_roi_corner_into(
+                self._roi_expiry_menu_binary_small_x1,
+                self._roi_expiry_menu_binary_small_y1,
+                "IQ ROI menu expiração binaria menor P1",
+            )
+        )
+        self._btn_capture_expiry_menu_binary_small_p2.clicked.connect(
+            lambda: self._capture_roi_corner_into(
+                self._roi_expiry_menu_binary_small_x2,
+                self._roi_expiry_menu_binary_small_y2,
+                "IQ ROI menu expiração binaria menor P2",
+            )
+        )
+        self._btn_calc_expiry_menu_binary_small_roi.clicked.connect(
+            lambda: self._calc_roi_edit_from_corners(
+                self._roi_expiry_menu_binary_small_x1,
+                self._roi_expiry_menu_binary_small_y1,
+                self._roi_expiry_menu_binary_small_x2,
+                self._roi_expiry_menu_binary_small_y2,
+                self._expiry_menu_binary_small_roi_edit,
+                "ROI menu expiração binaria menor IQ",
+            )
+        )
+        self._btn_save_expiry_menu_binary_small_roi.clicked.connect(
+            lambda: self._save_rect_from_edit(
+                self._expiry_menu_binary_small_roi_edit,
+                "expiry_menu_roi_binary_small",
+                "ROI Menu Expiração Binaria Menor",
+            )
+        )
+        self._btn_test_expiry_menu_binary_small_roi.clicked.connect(
+            lambda: self._test_expiry_menu_roi(binary_mode="small_only")
+        )
+        self._btn_test_iq_expiry_selector.clicked.connect(self._test_expiry_menu_roi)
+        self._iq_asset_mode.currentIndexChanged.connect(self._save_iq_asset_mode)
         self._btn_test_result_balloon_cv.clicked.connect(self._test_result_balloon_cv)
         self._btn_test_result_balloon_ocr.clicked.connect(self._test_result_balloon_ocr)
 
@@ -1625,12 +2826,40 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_capture_asset_p2.clicked.connect(self._capture_asset_roi_p2)
         self._btn_calc_asset_roi.clicked.connect(self._calc_asset_roi)
         self._btn_save_asset_roi.clicked.connect(self._save_mt5_config)
+        self._btn_test_asset_roi.clicked.connect(self._test_asset_name_roi)
+        self._btn_capture_closed_header_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._roi_closed_header_x1, self._roi_closed_header_y1, "IQ ROI fechado superior P1"))
+        self._btn_capture_closed_header_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._roi_closed_header_x2, self._roi_closed_header_y2, "IQ ROI fechado superior P2"))
+        self._btn_calc_closed_header_roi.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._roi_closed_header_x1, self._roi_closed_header_y1, self._roi_closed_header_x2, self._roi_closed_header_y2, self._asset_closed_header_roi_edit, "ROI fechado superior IQ"))
+        self._btn_save_closed_header_roi.clicked.connect(self._save_mt5_config)
+        self._btn_test_closed_header_roi.clicked.connect(self._test_asset_closed_header_roi)
+        self._btn_capture_first_result_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._roi_first_result_x1, self._roi_first_result_y1, "IQ ROI primeiro resultado P1"))
+        self._btn_capture_first_result_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._roi_first_result_x2, self._roi_first_result_y2, "IQ ROI primeiro resultado P2"))
+        self._btn_calc_first_result_roi.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._roi_first_result_x1, self._roi_first_result_y1, self._roi_first_result_x2, self._roi_first_result_y2, self._asset_first_result_roi_edit, "ROI primeiro resultado IQ"))
+        self._btn_save_first_result_roi.clicked.connect(self._save_mt5_config)
+        self._btn_test_first_result_roi.clicked.connect(self._test_asset_first_result_roi)
+        self._btn_capture_second_result_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._roi_second_result_x1, self._roi_second_result_y1, "IQ ROI segundo resultado P1"))
+        self._btn_capture_second_result_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._roi_second_result_x2, self._roi_second_result_y2, "IQ ROI segundo resultado P2"))
+        self._btn_calc_second_result_roi.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._roi_second_result_x1, self._roi_second_result_y1, self._roi_second_result_x2, self._roi_second_result_y2, self._asset_second_result_roi_edit, "ROI segundo resultado IQ"))
+        self._btn_save_second_result_roi.clicked.connect(self._save_mt5_config)
+        self._btn_test_second_result_roi.clicked.connect(self._test_asset_second_result_roi)
         
         self._btn_capture_sidebar_p1.clicked.connect(self._capture_sidebar_roi_p1)
         self._btn_capture_sidebar_p2.clicked.connect(self._capture_sidebar_roi_p2)
         self._btn_calc_sidebar_roi.clicked.connect(self._calc_sidebar_roi)
         self._btn_save_sidebar_roi.clicked.connect(self._save_sidebar_config)
         self._btn_test_sidebar_ocr.clicked.connect(self._test_sidebar_ocr)
+        self._btn_asset_input_capture.clicked.connect(
+            lambda: self._capture_point_into(self._asset_input_click_edit, "IQ foco busca do ativo", broker="iq_option")
+        )
+        self._btn_asset_input_test.clicked.connect(
+            lambda: self._test_click_from_edit(self._asset_input_click_edit, "IQ foco busca do ativo", broker="iq_option")
+        )
+        self._btn_notification_close_capture.clicked.connect(
+            lambda: self._capture_point_into(self._notification_close_click_edit, "IQ botao X notificacao", broker="iq_option")
+        )
+        self._btn_notification_close_test.clicked.connect(
+            lambda: self._test_click_from_edit(self._notification_close_click_edit, "IQ botao X notificacao", broker="iq_option")
+        )
 
     def _build_tab_mt5(self) -> None:
         w = QtWidgets.QWidget()
@@ -1655,6 +2884,12 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._signal_source.addItems(["MetaTrader (Arquivos Locais)", "WebSockets (Painel/Nuvem)"])
         form.addRow("Origem dos Sinais:", self._signal_source)
 
+        self._copy_trader_broker = QtWidgets.QComboBox()
+        self._copy_trader_broker.addItem("IQ OPTION", "iq_option")
+        self._copy_trader_broker.addItem("PUMA", "puma")
+        self._copy_trader_broker.addItem("QUOTEX", "quotex")
+        form.addRow("Corretora:", self._copy_trader_broker)
+
         self._mt5_bridge_path = QtWidgets.QLineEdit()
         self._mt5_bridge_path.setPlaceholderText("Cole aqui o caminho da 'Pasta de Dados' do MT4")
         form.addRow("Pasta do MetaTrader:", self._mt5_bridge_path)
@@ -1668,16 +2903,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
         self._signal_max_age = QtWidgets.QSpinBox()
         self._signal_max_age.setRange(1, 300)
-        self._signal_max_age.setValue(20)
-        form.addRow("Atraso máx do sinal (s):", self._signal_max_age)
+        self._signal_max_age.setValue(50)
+        self._signal_max_age.setToolTip("Idade maxima do sinal recebida pelo mt5-monitor antes de ignorar o trade. Vale para IQ/Bullex e PUMA.")
+        form.addRow("Atraso máx do sinal IQ/PUMA (s):", self._signal_max_age)
 
         self._asset_avoid_otc = QtWidgets.QCheckBox("Evitar OTC (Detectar via OCR)")
         self._asset_avoid_otc.setToolTip("Se o sinal não for OTC e o robô abrir um OTC por engano, ele tentará corrigir.")
         form.addRow("", self._asset_avoid_otc)
-
-        self._asset_input_click_edit = QtWidgets.QLineEdit()
-        self._asset_input_click_edit.setPlaceholderText("x,y (ex: 216,517)")
-        form.addRow("Clique Foco Busca:", self._asset_input_click_edit)
         
         lay.addLayout(form)
 
@@ -1718,16 +2950,38 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_mt5_stop.clicked.connect(self._stop_robot)
         self._btn_mt5_save.clicked.connect(self._save_mt5_config)
         self._signal_source.currentIndexChanged.connect(self._on_signal_source_changed)
+        self._copy_trader_broker.currentIndexChanged.connect(lambda _i: self._update_how_it_works_text())
+        self._copy_trader_broker.currentIndexChanged.connect(lambda _i: self._save_copy_trader_broker())
 
     def _update_how_it_works_text(self) -> None:
         """Atualiza o texto explicativo baseado no modo selecionado (Local vs WebSocket)."""
         is_pusher = (self._signal_source.currentIndex() == 1)
+        broker = str(self._copy_trader_broker.currentData() or "iq_option").strip().lower()
+        broker_label = "IQ Option"
+        if broker == "puma":
+            broker_label = "PUMA"
+        elif broker == "quotex":
+            broker_label = "QUOTEX"
         if is_pusher:
             text = (
-                "Como funciona (Modo Nuvem/WebSocket):\n"
+                f"Como funciona ({broker_label} / Modo Nuvem/WebSocket):\n"
                 "1. O robô conecta-se ao servidor de sinais via WebSockets (Pusher).\n"
-                "2. Ao receber um sinal da nuvem, ele valida sua licença e executa no IQ Option.\n"
+                f"2. Ao receber um sinal da nuvem, ele valida sua licença e executa na {broker_label}.\n"
                 "3. Este modo ignora arquivos locais e garante execução em tempo real."
+            )
+        elif broker == "puma":
+            text = (
+                "Como funciona (PUMA / Modo Local-MetaTrader):\n"
+                "1. O robô monitora sinais locais ou da nuvem e executa na plataforma PUMA.\n"
+                "2. O fluxo usa o botão '+', OCR no menu de tempo, cronômetro total do trade e leitura de histórico.\n"
+                "3. Configure a aba 'Config PUMA' antes de iniciar o copy trader."
+            )
+        elif broker == "quotex":
+            text = (
+                "Como funciona (QUOTEX / Modo Local-MetaTrader):\n"
+                "1. O robô monitora sinais locais ou da nuvem e executa na plataforma Quotex.\n"
+                "2. O fluxo usa a busca simples do ativo, valida nome e payout do 1o resultado e digita o tempo no input.\n"
+                "3. Configure a aba 'Config Quotex' antes de iniciar o copy trader."
             )
         else:
             text = (
@@ -1744,6 +2998,1347 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._mt5_bridge_path.setEnabled(not is_pusher)
         self._mt5_port.setEnabled(not is_pusher)
         self._update_how_it_works_text()
+
+    def _broker_window_hint(self, broker: str) -> str:
+        broker_norm = str(broker or "").strip().lower()
+        if broker_norm == "puma":
+            try:
+                value = str(self._puma_window_title_edit.text() or "").strip()
+                if value:
+                    return value
+            except Exception:
+                pass
+            return "Puma Broker"
+        if broker_norm == "quotex":
+            try:
+                value = str(self._quotex_window_title_edit.text() or "").strip()
+                if value:
+                    return value
+            except Exception:
+                pass
+            return "Quotex"
+        try:
+            if find_window_rect("iq option") is not None:
+                return "iq option"
+        except Exception:
+            pass
+        try:
+            if find_window_rect("bullex") is not None:
+                return "bullex"
+        except Exception:
+            pass
+        return "iq option"
+
+    def _capture_point_into(self, target_edit: QtWidgets.QLineEdit, label: str, broker: str = "puma") -> None:
+        try:
+            from .win_input import find_window_rect
+
+            x, y = get_cursor_pos()
+            rect = find_window_rect(self._broker_window_hint(broker))
+            if rect:
+                x = int(x) - int(rect[0])
+                y = int(y) - int(rect[1])
+            target_edit.setText(f"{int(x)},{int(y)}")
+            self._append_ui_log(f"[ui] {label}: {int(x)},{int(y)}")
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao capturar {label}: {e}")
+
+    def _capture_roi_corner_into(
+        self,
+        x_edit: QtWidgets.QLineEdit,
+        y_edit: QtWidgets.QLineEdit,
+        label: str,
+        broker: str = "puma",
+    ) -> None:
+        try:
+            from .win_input import find_window_rect
+
+            x, y = get_cursor_pos()
+            rect = find_window_rect(self._broker_window_hint(broker))
+            if rect:
+                x = int(x) - int(rect[0])
+                y = int(y) - int(rect[1])
+            x_edit.setText(str(int(x)))
+            y_edit.setText(str(int(y)))
+            self._append_ui_log(f"[ui] {label}: {int(x)},{int(y)}")
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao capturar {label}: {e}")
+
+    def _calc_roi_edit_from_corners(
+        self,
+        x1_edit: QtWidgets.QLineEdit,
+        y1_edit: QtWidgets.QLineEdit,
+        x2_edit: QtWidgets.QLineEdit,
+        y2_edit: QtWidgets.QLineEdit,
+        roi_edit: QtWidgets.QLineEdit,
+        label: str,
+    ) -> None:
+        try:
+            x1 = int(x1_edit.text().strip())
+            y1 = int(y1_edit.text().strip())
+            x2 = int(x2_edit.text().strip())
+            y2 = int(y2_edit.text().strip())
+            rx = min(x1, x2)
+            ry = min(y1, y2)
+            rw = abs(x2 - x1)
+            rh = abs(y2 - y1)
+            roi_edit.setText(f"{rx},{ry},{rw},{rh}")
+            self._append_ui_log(f"[ui] {label}: {rx},{ry},{rw},{rh}")
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao calcular {label}: {e}")
+
+    def _save_point_from_edit(self, target_edit: QtWidgets.QLineEdit, key: str, label: str) -> None:
+        try:
+            txt = str(target_edit.text() or "").strip()
+            if not txt:
+                return
+            parts = [int(x.strip()) for x in txt.split(",")]
+            if len(parts) != 2:
+                raise ValueError("formato esperado: x,y")
+            self._editor.save_gui_kv({key: parts})
+            self._append_ui_log(f"[ui] {label} salvo: {parts[0]},{parts[1]}")
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao salvar {label}: {e}")
+
+    def _save_rect_from_edit(self, target_edit: QtWidgets.QLineEdit, key: str, label: str) -> None:
+        try:
+            txt = str(target_edit.text() or "").strip()
+            if not txt:
+                return
+            parts = [int(x.strip()) for x in txt.split(",")]
+            if len(parts) != 4:
+                raise ValueError("formato esperado: x,y,w,h")
+            self._editor.save_gui_kv({key: parts})
+            self._append_ui_log(f"[ui] {label} salvo: {txt}")
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao salvar {label}: {e}")
+
+    def _refresh_point_edit(self, edit: QtWidgets.QLineEdit, value: object) -> None:
+        try:
+            if hasattr(value, "x") and hasattr(value, "y"):
+                edit.setText(f"{int(value.x)},{int(value.y)}")
+            elif isinstance(value, (list, tuple)) and len(value) == 2:
+                edit.setText(f"{int(value[0])},{int(value[1])}")
+        except Exception:
+            pass
+
+    def _refresh_rect_edit(self, edit: QtWidgets.QLineEdit, value: object) -> None:
+        try:
+            if hasattr(value, "left") and hasattr(value, "top") and hasattr(value, "width") and hasattr(value, "height"):
+                edit.setText(f"{int(value.left)},{int(value.top)},{int(value.width)},{int(value.height)}")
+            elif isinstance(value, (list, tuple)) and len(value) == 4:
+                edit.setText(",".join(str(int(v)) for v in value))
+        except Exception:
+            pass
+
+    def _test_roi_preview_from_edit(self, target_edit: QtWidgets.QLineEdit, label: str, broker: str = "puma") -> None:
+        try:
+            import os
+            import time
+            from .config import Rect, load_config
+            from .gui_bot import IqOptionGuiBot
+            from .puma_bot import PumaGuiBot
+            from .quotex_bot import QuotexGuiBot
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar dependências do teste ROI {label}: {e}")
+            return
+        try:
+            txt = str(target_edit.text() or "").strip()
+            if not txt:
+                self._append_ui_log(f"[ui] Erro: ROI {label} vazio")
+                return
+            roi = [int(x.strip()) for x in txt.split(",")]
+            if len(roi) != 4:
+                self._append_ui_log(f"[ui] Erro: ROI {label} inválido")
+                return
+            cfg = load_config(self._config_path)
+            broker_norm = str(broker).strip().lower()
+            if broker_norm == "puma":
+                bot = PumaGuiBot(cfg, dry_run=True)
+            elif broker_norm == "quotex":
+                bot = QuotexGuiBot(cfg, dry_run=True)
+            else:
+                bot = IqOptionGuiBot(cfg, dry_run=True)
+            roi_rect = Rect(int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))
+            filename = f"test_{str(label).strip().lower().replace(' ', '_')}_{int(time.time())}.png"
+            img_path = bot._save_roi_debug_image(bot._gui, roi, filename)
+            if not img_path:
+                self._append_ui_log(f"[ui] FALHA: não foi possível capturar ROI {label}")
+                return
+            self._append_ui_log(f"[ui] ROI {label}: debug salvo em {filename}")
+            label_norm = str(label or "").strip().lower()
+            if ("cron" in label_norm) or ("timer" in label_norm):
+                try:
+                    bot._gui = dataclasses.replace(bot._gui, timer_roi=roi_rect)
+                except Exception:
+                    pass
+                if str(broker).strip().lower() == "puma" and hasattr(bot, "_debug_read_timer_text"):
+                    dbg = bot._debug_read_timer_text()
+                    best = str(dbg.get("best") or "").strip()
+                    best_row = dbg.get("best_row") or {}
+                    best_image_name = str(dbg.get("best_image_name") or "").strip()
+                    if best:
+                        self._append_ui_log(f"[ui] ROI {label}: OCR cronômetro = '{best}'")
+                        try:
+                            self._append_ui_log(
+                                "[ui] OCR PUMA timer vencedor: "
+                                f"variant={str(best_row.get('variant') or '').strip()} "
+                                f"scale={str(best_row.get('scale') or '').strip()} "
+                                f"psm={str(best_row.get('psm') or '').strip()} "
+                                f"raw='{str(best_row.get('raw') or '').strip()}'"
+                            )
+                        except Exception:
+                            pass
+                        if best_image_name:
+                            self._append_ui_log(f"[ui] OCR PUMA timer: debug salvo em {best_image_name}")
+                    else:
+                        attempts = len(list(dbg.get("variants") or []))
+                        self._append_ui_log(
+                            f"[ui] ROI {label}: OCR cronômetro não conseguiu ler o tempo ({attempts} tentativas)"
+                        )
+                else:
+                    txt_ocr = bot._read_timer_text()
+                    if txt_ocr:
+                        self._append_ui_log(f"[ui] ROI {label}: OCR cronômetro = '{txt_ocr}'")
+                    else:
+                        self._append_ui_log(f"[ui] ROI {label}: OCR cronômetro não conseguiu ler o tempo")
+            elif broker_norm == "quotex" and "payout" in label_norm:
+                try:
+                    bot._cfg = dataclasses.replace(
+                        bot._cfg,
+                        gui=dataclasses.replace(bot._cfg.gui, quotex_asset_first_result_payout_roi=roi_rect),
+                    )
+                except Exception:
+                    pass
+                res = bot._read_first_result_payout()
+                payout = res.get("payout")
+                min_payout = float(res.get("min_payout") or 0.0)
+                accepted = bool(res.get("accepted"))
+                self._append_ui_log(
+                    "[ui] ROI "
+                    f"{label}: payout={'-' if payout is None else f'{float(payout):.2f}%'} "
+                    f"minimo={float(min_payout):.2f}% "
+                    f"valido={'SIM' if accepted else 'NAO'} "
+                    f"text='{str(res.get('text') or '').strip()}' "
+                    f"raw='{str(res.get('raw_text') or '').strip()}' "
+                    f"reason={str(res.get('reason') or '-').strip()}"
+                )
+            elif broker_norm == "quotex" and "hist" in label_norm:
+                try:
+                    bot._cfg = dataclasses.replace(
+                        bot._cfg,
+                        gui=dataclasses.replace(bot._cfg.gui, quotex_history_roi=roi_rect),
+                    )
+                    bot._gui = dataclasses.replace(bot._gui, trading_history_roi=roi_rect)
+                except Exception:
+                    pass
+                crop = bot._grab_quotex_roi_bgr(roi_rect)
+                if crop is None:
+                    self._append_ui_log(f"[ui] ROI {label}: não foi possível capturar a imagem do histórico")
+                else:
+                    res = bot._analyze_history_value_crop(crop)
+                    if not res:
+                        self._append_ui_log(f"[ui] ROI {label}: não foi possível analisar win/loss")
+                    else:
+                        self._append_ui_log(
+                            "[ui] ROI "
+                            f"{label}: result={str(res.get('result') or '').strip() or 'desconhecido'} "
+                            f"text='{str(res.get('text') or '').strip()}' "
+                            f"raw='{str(res.get('raw_text') or '').strip()}' "
+                            f"zero_like={'SIM' if bool(res.get('zero_like')) else 'NAO'} "
+                            f"reason={str(res.get('detection_reason') or '').strip() or '-'} "
+                            f"green={float(res.get('green_ratio') or 0.0):.4f} "
+                            f"red={float(res.get('red_ratio') or 0.0):.4f}"
+                        )
+            elif broker_norm == "quotex" and ("nome" in label_norm or "resultado" in label_norm):
+                try:
+                    bot._cfg = dataclasses.replace(
+                        bot._cfg,
+                        gui=dataclasses.replace(bot._cfg.gui, quotex_asset_first_result_name_roi=roi_rect),
+                    )
+                    bot._gui = dataclasses.replace(bot._gui, asset_first_result_roi=roi_rect)
+                except Exception:
+                    pass
+                res = bot._read_search_first_result_status(symbol_hint=str(self._test_symbol.text() or "").strip())
+                self._append_ui_log(
+                    "[ui] ROI "
+                    f"{label}: text='{str(res.get('text') or '').strip()}' "
+                    f"raw='{str(res.get('raw_text') or '').strip()}' "
+                    f"listed={'SIM' if bool(res.get('listed')) else 'NAO'} "
+                    f"otc={'SIM' if bool(res.get('has_otc')) else 'NAO'} "
+                    f"reason={str(res.get('reason') or '-').strip()}"
+                )
+            try:
+                os.startfile(img_path)
+            except Exception:
+                pass
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste ROI {label}: {e}")
+
+    def _test_click_from_edit(self, target_edit: QtWidgets.QLineEdit, label: str, broker: str = "puma") -> None:
+        try:
+            import time
+            from .win_input import activate_window, find_window_rect, left_click, move_mouse
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar dependências do teste clique {label}: {e}")
+            return
+        try:
+            txt = str(target_edit.text() or "").strip()
+            if not txt:
+                self._append_ui_log(f"[ui] Erro: clique {label} vazio")
+                return
+            pt = [int(x.strip()) for x in txt.split(",")]
+            if len(pt) != 2:
+                self._append_ui_log(f"[ui] Erro: clique {label} inválido")
+                return
+            label_norm = str(label or "").strip().lower()
+            broker_norm = str(broker or "").strip().lower()
+            if broker_norm == "puma" and "seletor tempo" in label_norm:
+                manual_m5_txt = ""
+                if hasattr(self, "_puma_expiry_m5_click_edit"):
+                    manual_m5_txt = str(self._puma_expiry_m5_click_edit.text() or "").strip()
+                if manual_m5_txt:
+                    x, y = int(pt[0]), int(pt[1])
+                    win_title = str(self._puma_window_title_edit.text() or "").strip() or "Puma Broker"
+                    activate_window(win_title)
+                    time.sleep(0.15)
+                    rect = find_window_rect(win_title)
+                    if rect:
+                        x += int(rect[0])
+                        y += int(rect[1])
+                    try:
+                        m5_parts = [int(v.strip()) for v in manual_m5_txt.split(",")]
+                        if len(m5_parts) != 2:
+                            raise ValueError("ponto manual do M5 invalido")
+                    except Exception as e:
+                        self._append_ui_log(f"[ui] Erro no ponto manual do M5: {e}")
+                        return
+                    mx, my = int(m5_parts[0]), int(m5_parts[1])
+                    if rect:
+                        mx += int(rect[0])
+                        my += int(rect[1])
+                    self._append_ui_log(f"[ui] Teste clique {label}: abrindo menu em {x},{y} e clicando no M5 manual em {mx},{my}")
+                    move_mouse(int(x), int(y))
+                    time.sleep(0.08)
+                    left_click(int(x), int(y))
+                    time.sleep(0.15)
+                    left_click(int(mx), int(my))
+                    return
+
+                try:
+                    from .config import Point, Rect, load_config
+                    from .puma_bot import PumaGuiBot
+                except Exception as e:
+                    self._append_ui_log(f"[ui] Erro ao carregar teste OCR de tempo PUMA: {e}")
+                    return
+
+                roi_txt = str(self._puma_expiry_menu_roi_edit.text() or "").strip()
+                if not roi_txt:
+                    self._append_ui_log("[ui] Erro: ROI menu tempo PUMA vazio")
+                    return
+                roi = [int(x.strip()) for x in roi_txt.split(",")]
+                if len(roi) != 4:
+                    self._append_ui_log("[ui] Erro: ROI menu tempo PUMA inválido")
+                    return
+
+                cfg = load_config(self._config_path)
+                bot = PumaGuiBot(cfg, dry_run=True)
+                win_title = str(self._puma_window_title_edit.text() or "").strip() or "Puma Broker"
+                try:
+                    bot._cfg = dataclasses.replace(
+                        bot._cfg,
+                        gui=dataclasses.replace(bot._cfg.gui, puma_window_title=win_title),
+                    )
+                except Exception:
+                    pass
+                try:
+                    bot._gui = dataclasses.replace(
+                        bot._gui,
+                        expiry_click=Point(int(pt[0]), int(pt[1])),
+                        expiry_menu_roi=Rect(int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])),
+                        expiry_seconds=300,
+                        expiry_label="5 min",
+                    )
+                except Exception as e:
+                    self._append_ui_log(f"[ui] Erro ao preparar teste de tempo PUMA: {e}")
+                    return
+
+                x, y = int(pt[0]), int(pt[1])
+                activate_window(win_title)
+                time.sleep(0.2)
+                rect = find_window_rect(win_title)
+                if rect:
+                    x += int(rect[0])
+                    y += int(rect[1])
+                self._append_ui_log(f"[ui] Teste clique {label}: abrindo menu em {x},{y} e procurando M5 por OCR")
+                move_mouse(int(x), int(y))
+                time.sleep(0.15)
+                left_click(int(x), int(y))
+                time.sleep(0.30)
+
+                pt_ocr = bot._find_expiry_option_point(bot._gui)
+                if pt_ocr is None:
+                    self._append_ui_log("[ui] OCR tempo PUMA: nao encontrou M5 no menu")
+                    return
+                self._append_ui_log(f"[ui] OCR tempo PUMA: M5 encontrado em {int(pt_ocr.x)},{int(pt_ocr.y)}. Clicando...")
+                left_click(int(pt_ocr.x), int(pt_ocr.y))
+                return
+            if broker_norm == "puma" and "campo valor" in label_norm:
+                try:
+                    from .win_input import send_backspace, send_ctrl_a, send_enter, type_text
+                except Exception as e:
+                    self._append_ui_log(f"[ui] Erro ao carregar teste do campo valor PUMA: {e}")
+                    return
+
+                x, y = int(pt[0]), int(pt[1])
+                broker_hint = self._broker_window_hint(broker)
+                activate_window(broker_hint)
+                time.sleep(0.2)
+                rect = find_window_rect(broker_hint)
+                if rect:
+                    x += int(rect[0])
+                    y += int(rect[1])
+                self._append_ui_log(f"[ui] Teste clique {label}: clicando em {x},{y}, limpando campo e digitando 50")
+                move_mouse(int(x), int(y))
+                time.sleep(0.15)
+                left_click(int(x), int(y))
+                time.sleep(0.20)
+                try:
+                    send_ctrl_a()
+                    time.sleep(0.05)
+                except Exception:
+                    pass
+                for _ in range(8):
+                    try:
+                        send_backspace()
+                    except Exception:
+                        pass
+                    time.sleep(0.02)
+                type_text("50")
+                time.sleep(0.08)
+                try:
+                    send_enter()
+                except Exception:
+                    pass
+                return
+            if broker_norm == "puma" and "histórico" in label_norm:
+                try:
+                    import os
+                    from .config import Point, Rect, load_config
+                    from .puma_bot import PumaGuiBot
+                except Exception as e:
+                    self._append_ui_log(f"[ui] Erro ao carregar teste do histórico PUMA: {e}")
+                    return
+
+                roi_txt = str(self._puma_history_roi_edit.text() or "").strip()
+                if not roi_txt:
+                    self._append_ui_log("[ui] Erro: ROI histórico PUMA vazio")
+                    return
+                roi = [int(x.strip()) for x in roi_txt.split(",")]
+                if len(roi) != 4:
+                    self._append_ui_log("[ui] Erro: ROI histórico PUMA inválido")
+                    return
+
+                cfg = load_config(self._config_path)
+                bot = PumaGuiBot(cfg, dry_run=True)
+                win_title = str(self._puma_window_title_edit.text() or "").strip() or "Puma Broker"
+                try:
+                    bot._cfg = dataclasses.replace(
+                        bot._cfg,
+                        gui=dataclasses.replace(bot._cfg.gui, puma_window_title=win_title),
+                    )
+                except Exception:
+                    pass
+                try:
+                    bot._gui = dataclasses.replace(
+                        bot._gui,
+                        trading_history_click=Point(int(pt[0]), int(pt[1])),
+                        trading_history_roi=Rect(int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])),
+                    )
+                except Exception as e:
+                    self._append_ui_log(f"[ui] Erro ao preparar teste do histórico PUMA: {e}")
+                    return
+
+                tag = str(int(time.time()))
+                self._append_ui_log("[ui] Teste clique PUMA histórico: abrindo histórico e lendo último item por OCR")
+                res = bot._detect_last_trade_from_history_roi(bot._gui, debug_tag=tag)
+                if not res:
+                    self._append_ui_log("[ui] OCR histórico PUMA: não foi possível ler o último item")
+                else:
+                    result = str(res.get("result") or "").strip().lower() or "desconhecido"
+                    profit = res.get("profit")
+                    profit_text = str(res.get("profit_text") or "").strip()
+                    profit_top_text = str(res.get("profit_top_text") or "").strip()
+                    stake_text = str(res.get("stake_text") or "").strip()
+                    text = str(res.get("text") or "").strip()
+                    crop_source = str(res.get("crop_source") or "").strip()
+                    self._append_ui_log(
+                        f"[ui] OCR histórico PUMA: result={result} profit={profit} profit_top_text={profit_top_text} profit_text={profit_text} stake_text={stake_text} source={crop_source} text={text}"
+                    )
+                    if result == "win":
+                        self._append_ui_log("[ui] OCR histórico PUMA: último item identificado como WIN")
+                    elif result == "loss":
+                        self._append_ui_log("[ui] OCR histórico PUMA: último item identificado como LOSS")
+                try:
+                    dbg_dir = os.path.join(os.getcwd(), "debug_images")
+                    for fn in (
+                        f"history_roi_{tag}.png",
+                        f"history_row_{tag}.png",
+                        f"history_profit_{tag}.png",
+                        f"puma_history_roi_{tag}.png",
+                        f"puma_history_symbol_{tag}.png",
+                        f"puma_history_profit_top_{tag}.png",
+                        f"puma_history_profit_{tag}.png",
+                        f"puma_history_stake_{tag}.png",
+                        f"puma_history_meta_{tag}.png",
+                        f"puma_history_red_{tag}.png",
+                        f"puma_history_green_{tag}.png",
+                    ):
+                        p = os.path.join(dbg_dir, fn)
+                        if os.path.exists(p):
+                            self._append_ui_log(f"[ui] Debug histórico PUMA: {fn}")
+                except Exception:
+                    pass
+                return
+
+            if broker_norm == "quotex" and ("seletor tempo" in label_norm or "campo tempo" in label_norm):
+                try:
+                    from .win_input import send_delete, send_enter, send_home, type_text
+                except Exception as e:
+                    self._append_ui_log(f"[ui] Erro ao carregar teste do campo tempo QUOTEX: {e}")
+                    return
+                x, y = int(pt[0]), int(pt[1])
+                broker_hint = self._broker_window_hint(broker)
+                activate_window(broker_hint)
+                time.sleep(0.2)
+                rect = find_window_rect(broker_hint)
+                if rect:
+                    x += int(rect[0])
+                    y += int(rect[1])
+                self._append_ui_log(f"[ui] Teste clique {label}: clicando em {x},{y}, limpando campo e digitando 00:05:00 (teclas=0005)")
+                move_mouse(int(x), int(y))
+                time.sleep(0.15)
+                left_click(int(x), int(y))
+                time.sleep(0.08)
+                left_click(int(x), int(y))
+                time.sleep(0.20)
+                try:
+                    send_home()
+                    time.sleep(0.05)
+                except Exception:
+                    pass
+                for _ in range(12):
+                    try:
+                        send_delete()
+                    except Exception:
+                        pass
+                    time.sleep(0.02)
+                type_text("0005")
+                time.sleep(0.08)
+                try:
+                    send_enter()
+                except Exception:
+                    pass
+                return
+
+            if broker_norm == "quotex" and ("seletor valor" in label_norm or "campo valor" in label_norm):
+                try:
+                    from .win_input import send_backspace, send_ctrl_a, send_delete, send_enter, type_text
+                except Exception as e:
+                    self._append_ui_log(f"[ui] Erro ao carregar teste do campo valor QUOTEX: {e}")
+                    return
+                x, y = int(pt[0]), int(pt[1])
+                broker_hint = self._broker_window_hint(broker)
+                activate_window(broker_hint)
+                time.sleep(0.2)
+                rect = find_window_rect(broker_hint)
+                if rect:
+                    x += int(rect[0])
+                    y += int(rect[1])
+                self._append_ui_log(f"[ui] Teste clique {label}: clicando em {x},{y}, limpando campo e digitando 50")
+                move_mouse(int(x), int(y))
+                time.sleep(0.15)
+                left_click(int(x), int(y))
+                time.sleep(0.20)
+                try:
+                    send_ctrl_a()
+                    time.sleep(0.05)
+                except Exception:
+                    pass
+                for _ in range(10):
+                    try:
+                        send_backspace()
+                    except Exception:
+                        pass
+                    time.sleep(0.02)
+                for _ in range(6):
+                    try:
+                        send_delete()
+                    except Exception:
+                        pass
+                    time.sleep(0.02)
+                type_text("50")
+                time.sleep(0.08)
+                try:
+                    send_enter()
+                except Exception:
+                    pass
+                return
+
+            if broker_norm == "quotex" and "histórico" in label_norm:
+                try:
+                    from .config import Point, Rect, load_config
+                    from .quotex_bot import QuotexGuiBot
+                except Exception as e:
+                    self._append_ui_log(f"[ui] Erro ao carregar teste do histórico QUOTEX: {e}")
+                    return
+
+                roi_txt = str(self._quotex_history_roi_edit.text() or "").strip()
+                if not roi_txt:
+                    self._append_ui_log("[ui] Erro: ROI histórico QUOTEX vazio")
+                    return
+                roi = [int(x.strip()) for x in roi_txt.split(",")]
+                if len(roi) != 4:
+                    self._append_ui_log("[ui] Erro: ROI histórico QUOTEX inválido")
+                    return
+
+                cfg = load_config(self._config_path)
+                bot = QuotexGuiBot(cfg, dry_run=True)
+                win_title = str(self._quotex_window_title_edit.text() or "").strip() or "Quotex"
+                try:
+                    bot._cfg = dataclasses.replace(
+                        bot._cfg,
+                        gui=dataclasses.replace(
+                            bot._cfg.gui,
+                            quotex_window_title=win_title,
+                            quotex_history_click=Point(int(pt[0]), int(pt[1])),
+                            quotex_history_roi=Rect(int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])),
+                        ),
+                    )
+                    bot._gui = dataclasses.replace(
+                        bot._gui,
+                        trading_history_click=Point(int(pt[0]), int(pt[1])),
+                        trading_history_roi=Rect(int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])),
+                    )
+                except Exception as e:
+                    self._append_ui_log(f"[ui] Erro ao preparar teste do histórico QUOTEX: {e}")
+                    return
+
+                self._append_ui_log("[ui] Teste clique QUOTEX histórico: abrindo histórico e lendo último item")
+                res = bot._detect_last_trade_from_history_roi(bot._gui, debug_tag=str(int(time.time())))
+                if not res:
+                    self._append_ui_log("[ui] OCR histórico QUOTEX: não foi possível ler o último item")
+                else:
+                    self._append_ui_log(
+                        "[ui] OCR histórico QUOTEX: "
+                        f"result={str(res.get('result') or '').strip() or 'desconhecido'} "
+                        f"text={str(res.get('text') or '').strip()} "
+                        f"raw={str(res.get('raw_text') or '').strip()} "
+                        f"zero_like={'SIM' if bool(res.get('zero_like')) else 'NAO'} "
+                        f"reason={str(res.get('detection_reason') or '').strip() or '-'} "
+                        f"green={float(res.get('green_ratio') or 0.0):.4f} "
+                        f"red={float(res.get('red_ratio') or 0.0):.4f}"
+                    )
+                return
+
+            x, y = int(pt[0]), int(pt[1])
+            broker_hint = self._broker_window_hint(broker)
+            activate_window(broker_hint)
+            time.sleep(0.2)
+            rect = find_window_rect(broker_hint)
+            if rect:
+                x += int(rect[0])
+                y += int(rect[1])
+            self._append_ui_log(f"[ui] Teste clique {label}: clicando em {x},{y}")
+            move_mouse(int(x), int(y))
+            time.sleep(0.15)
+            left_click(int(x), int(y))
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste clique {label}: {e}")
+
+    def _build_tab_puma_config(self) -> None:
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QtWidgets.QWidget()
+        scroll.setWidget(content)
+        lay.addWidget(scroll)
+        content_lay = QtWidgets.QVBoxLayout(content)
+        form = QtWidgets.QFormLayout()
+
+        self._puma_window_title_edit = QtWidgets.QLineEdit()
+        self._puma_window_title_edit.setPlaceholderText("Puma Broker")
+        form.addRow("Título da Janela:", self._puma_window_title_edit)
+
+        def _roi_row():
+            roi_edit = QtWidgets.QLineEdit()
+            btn_test = QtWidgets.QPushButton("Testar ROI")
+            x1 = QtWidgets.QLineEdit()
+            y1 = QtWidgets.QLineEdit()
+            x2 = QtWidgets.QLineEdit()
+            y2 = QtWidgets.QLineEdit()
+            btn_p1 = QtWidgets.QPushButton("Ponto 1")
+            btn_p2 = QtWidgets.QPushButton("Ponto 2")
+            btn_calc = QtWidgets.QPushButton("Calcular ROI")
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(QtWidgets.QLabel("X1"))
+            row.addWidget(x1)
+            row.addWidget(QtWidgets.QLabel("Y1"))
+            row.addWidget(y1)
+            row.addWidget(btn_p1)
+            row.addSpacing(8)
+            row.addWidget(QtWidgets.QLabel("X2"))
+            row.addWidget(x2)
+            row.addWidget(QtWidgets.QLabel("Y2"))
+            row.addWidget(y2)
+            row.addWidget(btn_p2)
+            row.addSpacing(8)
+            row.addWidget(btn_calc)
+            roi_top_row = QtWidgets.QHBoxLayout()
+            roi_top_row.addWidget(roi_edit)
+            roi_top_row.addWidget(btn_test)
+            return roi_edit, btn_test, x1, y1, x2, y2, btn_p1, btn_p2, btn_calc, roi_top_row, row
+
+        self._puma_chart_roi_edit, self._btn_puma_chart_test, self._puma_chart_x1, self._puma_chart_y1, self._puma_chart_x2, self._puma_chart_y2, self._btn_puma_chart_p1, self._btn_puma_chart_p2, self._btn_puma_chart_calc, puma_chart_top_row, puma_chart_row = _roi_row()
+        form.addRow("ROI Gráfico:", puma_chart_top_row)
+        form.addRow("Captura ROI Gráfico:", puma_chart_row)
+
+        self._puma_asset_first_result_roi_edit, self._btn_puma_asset_first_result_roi_test, self._puma_asset_first_result_x1, self._puma_asset_first_result_y1, self._puma_asset_first_result_x2, self._puma_asset_first_result_y2, self._btn_puma_asset_first_result_p1, self._btn_puma_asset_first_result_p2, self._btn_puma_asset_first_result_calc, puma_asset_first_result_top_row, puma_asset_first_result_row = _roi_row()
+        form.addRow("ROI Primeiro Resultado:", puma_asset_first_result_top_row)
+        form.addRow("Captura ROI 1o Resultado:", puma_asset_first_result_row)
+
+        self._puma_asset_closed_roi_edit, self._btn_puma_asset_closed_roi_test, self._puma_asset_closed_x1, self._puma_asset_closed_y1, self._puma_asset_closed_x2, self._puma_asset_closed_y2, self._btn_puma_asset_closed_p1, self._btn_puma_asset_closed_p2, self._btn_puma_asset_closed_calc, puma_asset_closed_top_row, puma_asset_closed_row = _roi_row()
+        form.addRow("ROI Texto Fechado:", puma_asset_closed_top_row)
+        form.addRow("Captura ROI Fechado:", puma_asset_closed_row)
+
+        self._puma_expiry_menu_roi_edit, self._btn_puma_expiry_menu_test, self._puma_expiry_menu_x1, self._puma_expiry_menu_y1, self._puma_expiry_menu_x2, self._puma_expiry_menu_y2, self._btn_puma_expiry_menu_p1, self._btn_puma_expiry_menu_p2, self._btn_puma_expiry_menu_calc, puma_expiry_menu_top_row, puma_expiry_menu_row = _roi_row()
+        form.addRow("ROI Menu Tempo:", puma_expiry_menu_top_row)
+        form.addRow("Captura ROI Tempo:", puma_expiry_menu_row)
+
+        self._puma_timer_roi_edit, self._btn_puma_timer_test, self._puma_timer_x1, self._puma_timer_y1, self._puma_timer_x2, self._puma_timer_y2, self._btn_puma_timer_p1, self._btn_puma_timer_p2, self._btn_puma_timer_calc, puma_timer_top_row, puma_timer_row = _roi_row()
+        form.addRow("ROI Cronômetro:", puma_timer_top_row)
+        form.addRow("Captura ROI Cronômetro:", puma_timer_row)
+
+        self._puma_history_roi_edit, self._btn_puma_history_test, self._puma_history_x1, self._puma_history_y1, self._puma_history_x2, self._puma_history_y2, self._btn_puma_history_p1, self._btn_puma_history_p2, self._btn_puma_history_calc, puma_history_top_row, puma_history_row = _roi_row()
+        form.addRow("ROI Histórico:", puma_history_top_row)
+        form.addRow("Captura ROI Histórico:", puma_history_row)
+
+        self._puma_asset_search_click_edit = QtWidgets.QLineEdit()
+        self._btn_puma_asset_search_click = QtWidgets.QPushButton("Capturar '+'")
+        self._btn_puma_asset_search_test = QtWidgets.QPushButton("Testar Clique")
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self._puma_asset_search_click_edit)
+        row.addWidget(self._btn_puma_asset_search_click)
+        row.addWidget(self._btn_puma_asset_search_test)
+        form.addRow("Clique Botão '+':", row)
+
+        self._puma_asset_result_click_edit = QtWidgets.QLineEdit()
+        self._btn_puma_asset_result_click = QtWidgets.QPushButton("Capturar Ativo")
+        self._btn_puma_asset_result_test = QtWidgets.QPushButton("Testar Clique")
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self._puma_asset_result_click_edit)
+        row.addWidget(self._btn_puma_asset_result_click)
+        row.addWidget(self._btn_puma_asset_result_test)
+        form.addRow("Clique Opção do Ativo:", row)
+
+        self._puma_invest_click_edit = QtWidgets.QLineEdit()
+        self._btn_puma_invest_click = QtWidgets.QPushButton("Capturar Valor")
+        self._btn_puma_invest_test = QtWidgets.QPushButton("Testar Clique")
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self._puma_invest_click_edit)
+        row.addWidget(self._btn_puma_invest_click)
+        row.addWidget(self._btn_puma_invest_test)
+        form.addRow("Clique Campo Valor:", row)
+
+        self._puma_expiry_click_edit = QtWidgets.QLineEdit()
+        self._btn_puma_expiry_click = QtWidgets.QPushButton("Capturar Tempo")
+        self._btn_puma_expiry_test = QtWidgets.QPushButton("Testar Clique")
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self._puma_expiry_click_edit)
+        row.addWidget(self._btn_puma_expiry_click)
+        row.addWidget(self._btn_puma_expiry_test)
+        form.addRow("Clique Seletor Tempo:", row)
+
+        def _puma_time_point_row(caption: str):
+            edit = QtWidgets.QLineEdit()
+            btn_cap = QtWidgets.QPushButton("Capturar")
+            btn_test = QtWidgets.QPushButton("Testar")
+            row_local = QtWidgets.QHBoxLayout()
+            row_local.addWidget(edit)
+            row_local.addWidget(btn_cap)
+            row_local.addWidget(btn_test)
+            form.addRow(caption, row_local)
+            return edit, btn_cap, btn_test
+
+        self._puma_expiry_m1_click_edit, self._btn_puma_expiry_m1_click, self._btn_puma_expiry_m1_test = _puma_time_point_row("Clique Tempo M1:")
+        self._puma_expiry_m2_click_edit, self._btn_puma_expiry_m2_click, self._btn_puma_expiry_m2_test = _puma_time_point_row("Clique Tempo M2:")
+        self._puma_expiry_m3_click_edit, self._btn_puma_expiry_m3_click, self._btn_puma_expiry_m3_test = _puma_time_point_row("Clique Tempo M3:")
+        self._puma_expiry_m4_click_edit, self._btn_puma_expiry_m4_click, self._btn_puma_expiry_m4_test = _puma_time_point_row("Clique Tempo M4:")
+        self._puma_expiry_m5_click_edit, self._btn_puma_expiry_m5_click, self._btn_puma_expiry_m5_test = _puma_time_point_row("Clique Tempo M5:")
+        self._puma_expiry_m15_click_edit, self._btn_puma_expiry_m15_click, self._btn_puma_expiry_m15_test = _puma_time_point_row("Clique Tempo M15:")
+
+        self._puma_call_click_edit = QtWidgets.QLineEdit()
+        self._btn_puma_call_click = QtWidgets.QPushButton("Capturar CALL")
+        self._btn_puma_call_test = QtWidgets.QPushButton("Testar Clique")
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self._puma_call_click_edit)
+        row.addWidget(self._btn_puma_call_click)
+        row.addWidget(self._btn_puma_call_test)
+        form.addRow("Clique CALL:", row)
+
+        self._puma_put_click_edit = QtWidgets.QLineEdit()
+        self._btn_puma_put_click = QtWidgets.QPushButton("Capturar PUT")
+        self._btn_puma_put_test = QtWidgets.QPushButton("Testar Clique")
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self._puma_put_click_edit)
+        row.addWidget(self._btn_puma_put_click)
+        row.addWidget(self._btn_puma_put_test)
+        form.addRow("Clique PUT:", row)
+
+        self._puma_history_click_edit = QtWidgets.QLineEdit()
+        self._btn_puma_history_click = QtWidgets.QPushButton("Capturar Histórico")
+        self._btn_puma_history_click_test = QtWidgets.QPushButton("Testar Clique")
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self._puma_history_click_edit)
+        row.addWidget(self._btn_puma_history_click)
+        row.addWidget(self._btn_puma_history_click_test)
+        form.addRow("Clique Histórico:", row)
+
+        self._btn_puma_save = QtWidgets.QPushButton("Salvar Config PUMA")
+        form.addRow("", self._btn_puma_save)
+
+        content_lay.addLayout(form)
+        content_lay.addStretch(1)
+        self._tabs.addTab(w, "Config PUMA")
+
+        self._btn_puma_chart_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_chart_x1, self._puma_chart_y1, "PUMA ROI gráfico P1"))
+        self._btn_puma_chart_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_chart_x2, self._puma_chart_y2, "PUMA ROI gráfico P2"))
+        self._btn_puma_chart_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._puma_chart_x1, self._puma_chart_y1, self._puma_chart_x2, self._puma_chart_y2, self._puma_chart_roi_edit, "ROI gráfico PUMA"))
+        self._btn_puma_chart_test.clicked.connect(lambda: self._test_roi_preview_from_edit(self._puma_chart_roi_edit, "PUMA gráfico", broker="puma"))
+        self._btn_puma_asset_first_result_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_asset_first_result_x1, self._puma_asset_first_result_y1, "PUMA ROI primeiro resultado P1"))
+        self._btn_puma_asset_first_result_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_asset_first_result_x2, self._puma_asset_first_result_y2, "PUMA ROI primeiro resultado P2"))
+        self._btn_puma_asset_first_result_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._puma_asset_first_result_x1, self._puma_asset_first_result_y1, self._puma_asset_first_result_x2, self._puma_asset_first_result_y2, self._puma_asset_first_result_roi_edit, "ROI primeiro resultado PUMA"))
+        self._btn_puma_asset_first_result_roi_test.clicked.connect(self._test_puma_asset_first_result_roi)
+        self._btn_puma_asset_closed_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_asset_closed_x1, self._puma_asset_closed_y1, "PUMA ROI texto fechado P1"))
+        self._btn_puma_asset_closed_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_asset_closed_x2, self._puma_asset_closed_y2, "PUMA ROI texto fechado P2"))
+        self._btn_puma_asset_closed_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._puma_asset_closed_x1, self._puma_asset_closed_y1, self._puma_asset_closed_x2, self._puma_asset_closed_y2, self._puma_asset_closed_roi_edit, "ROI texto fechado PUMA"))
+        self._btn_puma_asset_closed_roi_test.clicked.connect(self._test_puma_asset_closed_roi)
+        self._btn_puma_expiry_menu_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_expiry_menu_x1, self._puma_expiry_menu_y1, "PUMA ROI menu tempo P1"))
+        self._btn_puma_expiry_menu_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_expiry_menu_x2, self._puma_expiry_menu_y2, "PUMA ROI menu tempo P2"))
+        self._btn_puma_expiry_menu_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._puma_expiry_menu_x1, self._puma_expiry_menu_y1, self._puma_expiry_menu_x2, self._puma_expiry_menu_y2, self._puma_expiry_menu_roi_edit, "ROI menu tempo PUMA"))
+        self._btn_puma_expiry_menu_test.clicked.connect(lambda: self._test_roi_preview_from_edit(self._puma_expiry_menu_roi_edit, "PUMA menu tempo", broker="puma"))
+        self._btn_puma_timer_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_timer_x1, self._puma_timer_y1, "PUMA ROI cronômetro P1"))
+        self._btn_puma_timer_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_timer_x2, self._puma_timer_y2, "PUMA ROI cronômetro P2"))
+        self._btn_puma_timer_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._puma_timer_x1, self._puma_timer_y1, self._puma_timer_x2, self._puma_timer_y2, self._puma_timer_roi_edit, "ROI cronômetro PUMA"))
+        self._btn_puma_timer_test.clicked.connect(lambda: self._test_roi_preview_from_edit(self._puma_timer_roi_edit, "PUMA cronômetro", broker="puma"))
+        self._btn_puma_history_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_history_x1, self._puma_history_y1, "PUMA ROI histórico P1"))
+        self._btn_puma_history_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_history_x2, self._puma_history_y2, "PUMA ROI histórico P2"))
+        self._btn_puma_history_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._puma_history_x1, self._puma_history_y1, self._puma_history_x2, self._puma_history_y2, self._puma_history_roi_edit, "ROI histórico PUMA"))
+        self._btn_puma_history_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_history_click_edit, "PUMA botão histórico", broker="puma"))
+        self._btn_puma_asset_search_click.clicked.connect(lambda: self._capture_point_into(self._puma_asset_search_click_edit, "PUMA botão '+'"))
+        self._btn_puma_asset_search_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_asset_search_click_edit, "PUMA botão '+'", broker="puma"))
+        self._btn_puma_asset_result_click.clicked.connect(lambda: self._capture_point_into(self._puma_asset_result_click_edit, "PUMA opção do ativo"))
+        self._btn_puma_asset_result_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_asset_result_click_edit, "PUMA opção do ativo", broker="puma"))
+        self._btn_puma_invest_click.clicked.connect(lambda: self._capture_point_into(self._puma_invest_click_edit, "PUMA campo valor"))
+        self._btn_puma_invest_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_invest_click_edit, "PUMA campo valor", broker="puma"))
+        self._btn_puma_expiry_click.clicked.connect(lambda: self._capture_point_into(self._puma_expiry_click_edit, "PUMA seletor tempo"))
+        self._btn_puma_expiry_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_expiry_click_edit, "PUMA seletor tempo", broker="puma"))
+        self._btn_puma_expiry_m1_click.clicked.connect(lambda: self._capture_point_into(self._puma_expiry_m1_click_edit, "PUMA tempo M1"))
+        self._btn_puma_expiry_m1_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_expiry_m1_click_edit, "PUMA tempo M1", broker="puma"))
+        self._btn_puma_expiry_m2_click.clicked.connect(lambda: self._capture_point_into(self._puma_expiry_m2_click_edit, "PUMA tempo M2"))
+        self._btn_puma_expiry_m2_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_expiry_m2_click_edit, "PUMA tempo M2", broker="puma"))
+        self._btn_puma_expiry_m3_click.clicked.connect(lambda: self._capture_point_into(self._puma_expiry_m3_click_edit, "PUMA tempo M3"))
+        self._btn_puma_expiry_m3_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_expiry_m3_click_edit, "PUMA tempo M3", broker="puma"))
+        self._btn_puma_expiry_m4_click.clicked.connect(lambda: self._capture_point_into(self._puma_expiry_m4_click_edit, "PUMA tempo M4"))
+        self._btn_puma_expiry_m4_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_expiry_m4_click_edit, "PUMA tempo M4", broker="puma"))
+        self._btn_puma_expiry_m5_click.clicked.connect(lambda: self._capture_point_into(self._puma_expiry_m5_click_edit, "PUMA tempo M5"))
+        self._btn_puma_expiry_m5_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_expiry_m5_click_edit, "PUMA tempo M5", broker="puma"))
+        self._btn_puma_expiry_m15_click.clicked.connect(lambda: self._capture_point_into(self._puma_expiry_m15_click_edit, "PUMA tempo M15"))
+        self._btn_puma_expiry_m15_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_expiry_m15_click_edit, "PUMA tempo M15", broker="puma"))
+        self._btn_puma_call_click.clicked.connect(lambda: self._capture_point_into(self._puma_call_click_edit, "PUMA botão CALL"))
+        self._btn_puma_call_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_call_click_edit, "PUMA botão CALL", broker="puma"))
+        self._btn_puma_put_click.clicked.connect(lambda: self._capture_point_into(self._puma_put_click_edit, "PUMA botão PUT"))
+        self._btn_puma_put_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_put_click_edit, "PUMA botão PUT", broker="puma"))
+        self._btn_puma_history_click.clicked.connect(lambda: self._capture_point_into(self._puma_history_click_edit, "PUMA botão histórico"))
+        self._btn_puma_history_click_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_history_click_edit, "PUMA botão histórico", broker="puma"))
+        self._btn_puma_save.clicked.connect(self._save_puma_config)
+        self._puma_pt_fields = {
+            "puma_asset_search_click": self._puma_asset_search_click_edit,
+            "puma_asset_result_click": self._puma_asset_result_click_edit,
+            "puma_invest_click": self._puma_invest_click_edit,
+            "puma_expiry_click": self._puma_expiry_click_edit,
+            "puma_expiry_m1_click": self._puma_expiry_m1_click_edit,
+            "puma_expiry_m2_click": self._puma_expiry_m2_click_edit,
+            "puma_expiry_m3_click": self._puma_expiry_m3_click_edit,
+            "puma_expiry_m4_click": self._puma_expiry_m4_click_edit,
+            "puma_expiry_m5_click": self._puma_expiry_m5_click_edit,
+            "puma_expiry_m15_click": self._puma_expiry_m15_click_edit,
+            "puma_call_click": self._puma_call_click_edit,
+            "puma_put_click": self._puma_put_click_edit,
+            "puma_history_click": self._puma_history_click_edit,
+        }
+        for ed in self._puma_pt_fields.values():
+            ed.installEventFilter(self)
+        for ed in (
+            self._puma_chart_roi_edit,
+            self._puma_chart_x1,
+            self._puma_chart_y1,
+            self._puma_chart_x2,
+            self._puma_chart_y2,
+            self._puma_asset_first_result_roi_edit,
+            self._puma_asset_first_result_x1,
+            self._puma_asset_first_result_y1,
+            self._puma_asset_first_result_x2,
+            self._puma_asset_first_result_y2,
+            self._puma_asset_closed_roi_edit,
+            self._puma_asset_closed_x1,
+            self._puma_asset_closed_y1,
+            self._puma_asset_closed_x2,
+            self._puma_asset_closed_y2,
+            self._puma_expiry_menu_roi_edit,
+            self._puma_expiry_menu_x1,
+            self._puma_expiry_menu_y1,
+            self._puma_expiry_menu_x2,
+            self._puma_expiry_menu_y2,
+            self._puma_timer_roi_edit,
+            self._puma_timer_x1,
+            self._puma_timer_y1,
+            self._puma_timer_x2,
+            self._puma_timer_y2,
+            self._puma_history_roi_edit,
+            self._puma_history_x1,
+            self._puma_history_y1,
+            self._puma_history_x2,
+            self._puma_history_y2,
+        ):
+            ed.installEventFilter(self)
+
+    def _build_tab_quotex_config(self) -> None:
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QtWidgets.QWidget()
+        scroll.setWidget(content)
+        lay.addWidget(scroll)
+        content_lay = QtWidgets.QVBoxLayout(content)
+        form = QtWidgets.QFormLayout()
+
+        self._quotex_window_title_edit = QtWidgets.QLineEdit()
+        self._quotex_window_title_edit.setPlaceholderText("Quotex")
+        form.addRow("Título da Janela:", self._quotex_window_title_edit)
+
+        def _roi_row():
+            roi_edit = QtWidgets.QLineEdit()
+            btn_test = QtWidgets.QPushButton("Testar ROI")
+            x1 = QtWidgets.QLineEdit()
+            y1 = QtWidgets.QLineEdit()
+            x2 = QtWidgets.QLineEdit()
+            y2 = QtWidgets.QLineEdit()
+            btn_p1 = QtWidgets.QPushButton("Ponto 1")
+            btn_p2 = QtWidgets.QPushButton("Ponto 2")
+            btn_calc = QtWidgets.QPushButton("Calcular ROI")
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(QtWidgets.QLabel("X1"))
+            row.addWidget(x1)
+            row.addWidget(QtWidgets.QLabel("Y1"))
+            row.addWidget(y1)
+            row.addWidget(btn_p1)
+            row.addSpacing(8)
+            row.addWidget(QtWidgets.QLabel("X2"))
+            row.addWidget(x2)
+            row.addWidget(QtWidgets.QLabel("Y2"))
+            row.addWidget(y2)
+            row.addWidget(btn_p2)
+            row.addSpacing(8)
+            row.addWidget(btn_calc)
+            roi_top_row = QtWidgets.QHBoxLayout()
+            roi_top_row.addWidget(roi_edit)
+            roi_top_row.addWidget(btn_test)
+            return roi_edit, btn_test, x1, y1, x2, y2, btn_p1, btn_p2, btn_calc, roi_top_row, row
+
+        self._quotex_name_roi_edit, self._btn_quotex_name_roi_test, self._quotex_name_x1, self._quotex_name_y1, self._quotex_name_x2, self._quotex_name_y2, self._btn_quotex_name_p1, self._btn_quotex_name_p2, self._btn_quotex_name_calc, quotex_name_top_row, quotex_name_row = _roi_row()
+        self._quotex_name_roi_edit.setPlaceholderText("x,y,w,h")
+        form.addRow("ROI Nome 1o Resultado:", quotex_name_top_row)
+        form.addRow("Captura ROI Nome:", quotex_name_row)
+
+        self._quotex_payout_roi_edit, self._btn_quotex_payout_roi_test, self._quotex_payout_x1, self._quotex_payout_y1, self._quotex_payout_x2, self._quotex_payout_y2, self._btn_quotex_payout_p1, self._btn_quotex_payout_p2, self._btn_quotex_payout_calc, quotex_payout_top_row, quotex_payout_row = _roi_row()
+        self._quotex_payout_roi_edit.setPlaceholderText("x,y,w,h")
+        form.addRow("ROI Payout 1o Resultado:", quotex_payout_top_row)
+        form.addRow("Captura ROI Payout:", quotex_payout_row)
+
+        self._quotex_history_roi_edit, self._btn_quotex_history_roi_test, self._quotex_history_x1, self._quotex_history_y1, self._quotex_history_x2, self._quotex_history_y2, self._btn_quotex_history_p1, self._btn_quotex_history_p2, self._btn_quotex_history_calc, quotex_history_top_row, quotex_history_row = _roi_row()
+        self._quotex_history_roi_edit.setPlaceholderText("x,y,w,h")
+        form.addRow("ROI Histórico:", quotex_history_top_row)
+        form.addRow("Captura ROI Histórico:", quotex_history_row)
+
+        self._quotex_timer_roi_edit, self._btn_quotex_timer_roi_test, self._quotex_timer_x1, self._quotex_timer_y1, self._quotex_timer_x2, self._quotex_timer_y2, self._btn_quotex_timer_p1, self._btn_quotex_timer_p2, self._btn_quotex_timer_calc, quotex_timer_top_row, quotex_timer_row = _roi_row()
+        self._quotex_timer_roi_edit.setPlaceholderText("x,y,w,h")
+        form.addRow("ROI Cronômetro:", quotex_timer_top_row)
+        form.addRow("Captura ROI Cronômetro:", quotex_timer_row)
+
+        def _point_row(caption: str, cap_label: str, test_label: str = "Testar Clique"):
+            edit = QtWidgets.QLineEdit()
+            btn_cap = QtWidgets.QPushButton(cap_label)
+            btn_test = QtWidgets.QPushButton(test_label)
+            row_local = QtWidgets.QHBoxLayout()
+            row_local.addWidget(edit)
+            row_local.addWidget(btn_cap)
+            row_local.addWidget(btn_test)
+            form.addRow(caption, row_local)
+            return edit, btn_cap, btn_test
+
+        self._quotex_assets_button_click_edit, self._btn_quotex_assets_button_click, self._btn_quotex_assets_button_test = _point_row("Clique Botão + Ativos:", "Capturar +")
+        self._quotex_asset_input_click_edit, self._btn_quotex_asset_input_click, self._btn_quotex_asset_input_test = _point_row("Clique Input Ativo:", "Capturar Input")
+        self._quotex_invest_click_edit, self._btn_quotex_invest_click, self._btn_quotex_invest_test = _point_row("Clique Seletor Valor:", "Capturar Valor")
+        self._quotex_expiry_click_edit, self._btn_quotex_expiry_click, self._btn_quotex_expiry_test = _point_row("Clique Seletor Tempo:", "Capturar Tempo")
+        self._quotex_call_click_edit, self._btn_quotex_call_click, self._btn_quotex_call_test = _point_row("Clique CALL:", "Capturar CALL")
+        self._quotex_put_click_edit, self._btn_quotex_put_click, self._btn_quotex_put_test = _point_row("Clique PUT:", "Capturar PUT")
+        self._quotex_history_click_edit, self._btn_quotex_history_click, self._btn_quotex_history_click_test = _point_row("Clique Histórico:", "Capturar Histórico")
+
+        self._quotex_min_payout_spin = QtWidgets.QDoubleSpinBox()
+        self._quotex_min_payout_spin.setRange(0.0, 100.0)
+        self._quotex_min_payout_spin.setDecimals(1)
+        self._quotex_min_payout_spin.setSingleStep(1.0)
+        self._quotex_min_payout_spin.setSuffix("%")
+        self._quotex_min_payout_spin.setValue(85.0)
+        form.addRow("Payout mínimo aceito:", self._quotex_min_payout_spin)
+
+        self._btn_quotex_save = QtWidgets.QPushButton("Salvar Config Quotex")
+        form.addRow("", self._btn_quotex_save)
+
+        content_lay.addLayout(form)
+        content_lay.addStretch(1)
+        self._tabs.addTab(w, "Config Quotex")
+
+        self._btn_quotex_name_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._quotex_name_x1, self._quotex_name_y1, "QUOTEX ROI nome P1", broker="quotex"))
+        self._btn_quotex_name_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._quotex_name_x2, self._quotex_name_y2, "QUOTEX ROI nome P2", broker="quotex"))
+        self._btn_quotex_name_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._quotex_name_x1, self._quotex_name_y1, self._quotex_name_x2, self._quotex_name_y2, self._quotex_name_roi_edit, "ROI nome QUOTEX"))
+        self._btn_quotex_name_roi_test.clicked.connect(lambda: self._test_roi_preview_from_edit(self._quotex_name_roi_edit, "QUOTEX nome resultado", broker="quotex"))
+
+        self._btn_quotex_payout_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._quotex_payout_x1, self._quotex_payout_y1, "QUOTEX ROI payout P1", broker="quotex"))
+        self._btn_quotex_payout_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._quotex_payout_x2, self._quotex_payout_y2, "QUOTEX ROI payout P2", broker="quotex"))
+        self._btn_quotex_payout_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._quotex_payout_x1, self._quotex_payout_y1, self._quotex_payout_x2, self._quotex_payout_y2, self._quotex_payout_roi_edit, "ROI payout QUOTEX"))
+        self._btn_quotex_payout_roi_test.clicked.connect(lambda: self._test_roi_preview_from_edit(self._quotex_payout_roi_edit, "QUOTEX payout resultado", broker="quotex"))
+
+        self._btn_quotex_history_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._quotex_history_x1, self._quotex_history_y1, "QUOTEX ROI histórico P1", broker="quotex"))
+        self._btn_quotex_history_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._quotex_history_x2, self._quotex_history_y2, "QUOTEX ROI histórico P2", broker="quotex"))
+        self._btn_quotex_history_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._quotex_history_x1, self._quotex_history_y1, self._quotex_history_x2, self._quotex_history_y2, self._quotex_history_roi_edit, "ROI histórico QUOTEX"))
+        self._btn_quotex_history_roi_test.clicked.connect(lambda: self._test_roi_preview_from_edit(self._quotex_history_roi_edit, "QUOTEX histórico", broker="quotex"))
+
+        self._btn_quotex_timer_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._quotex_timer_x1, self._quotex_timer_y1, "QUOTEX ROI cronômetro P1", broker="quotex"))
+        self._btn_quotex_timer_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._quotex_timer_x2, self._quotex_timer_y2, "QUOTEX ROI cronômetro P2", broker="quotex"))
+        self._btn_quotex_timer_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._quotex_timer_x1, self._quotex_timer_y1, self._quotex_timer_x2, self._quotex_timer_y2, self._quotex_timer_roi_edit, "ROI cronômetro QUOTEX"))
+        self._btn_quotex_timer_roi_test.clicked.connect(lambda: self._test_roi_preview_from_edit(self._quotex_timer_roi_edit, "QUOTEX cronômetro", broker="quotex"))
+
+        self._btn_quotex_assets_button_click.clicked.connect(lambda: self._capture_point_into(self._quotex_assets_button_click_edit, "QUOTEX botão + ativos", broker="quotex"))
+        self._btn_quotex_assets_button_test.clicked.connect(lambda: self._test_click_from_edit(self._quotex_assets_button_click_edit, "QUOTEX botão + ativos", broker="quotex"))
+        self._btn_quotex_asset_input_click.clicked.connect(lambda: self._capture_point_into(self._quotex_asset_input_click_edit, "QUOTEX input ativo", broker="quotex"))
+        self._btn_quotex_asset_input_test.clicked.connect(lambda: self._test_click_from_edit(self._quotex_asset_input_click_edit, "QUOTEX input ativo", broker="quotex"))
+        self._btn_quotex_invest_click.clicked.connect(lambda: self._capture_point_into(self._quotex_invest_click_edit, "QUOTEX campo valor", broker="quotex"))
+        self._btn_quotex_invest_test.clicked.connect(lambda: self._test_click_from_edit(self._quotex_invest_click_edit, "QUOTEX campo valor", broker="quotex"))
+        self._btn_quotex_expiry_click.clicked.connect(lambda: self._capture_point_into(self._quotex_expiry_click_edit, "QUOTEX seletor tempo", broker="quotex"))
+        self._btn_quotex_expiry_test.clicked.connect(lambda: self._test_click_from_edit(self._quotex_expiry_click_edit, "QUOTEX seletor tempo", broker="quotex"))
+        self._btn_quotex_call_click.clicked.connect(lambda: self._capture_point_into(self._quotex_call_click_edit, "QUOTEX botão CALL", broker="quotex"))
+        self._btn_quotex_call_test.clicked.connect(lambda: self._test_click_from_edit(self._quotex_call_click_edit, "QUOTEX botão CALL", broker="quotex"))
+        self._btn_quotex_put_click.clicked.connect(lambda: self._capture_point_into(self._quotex_put_click_edit, "QUOTEX botão PUT", broker="quotex"))
+        self._btn_quotex_put_test.clicked.connect(lambda: self._test_click_from_edit(self._quotex_put_click_edit, "QUOTEX botão PUT", broker="quotex"))
+        self._btn_quotex_history_click.clicked.connect(lambda: self._capture_point_into(self._quotex_history_click_edit, "QUOTEX botão histórico", broker="quotex"))
+        self._btn_quotex_history_click_test.clicked.connect(lambda: self._test_click_from_edit(self._quotex_history_click_edit, "QUOTEX botão histórico", broker="quotex"))
+        self._btn_quotex_save.clicked.connect(self._save_quotex_config)
+
+        self._quotex_pt_fields = {
+            "quotex_assets_button_click": self._quotex_assets_button_click_edit,
+            "quotex_asset_input_click": self._quotex_asset_input_click_edit,
+            "quotex_invest_click": self._quotex_invest_click_edit,
+            "quotex_expiry_click": self._quotex_expiry_click_edit,
+            "quotex_call_click": self._quotex_call_click_edit,
+            "quotex_put_click": self._quotex_put_click_edit,
+            "quotex_history_click": self._quotex_history_click_edit,
+        }
+        for ed in self._quotex_pt_fields.values():
+            ed.installEventFilter(self)
+        for ed in (
+            self._quotex_name_roi_edit,
+            self._quotex_name_x1,
+            self._quotex_name_y1,
+            self._quotex_name_x2,
+            self._quotex_name_y2,
+            self._quotex_payout_roi_edit,
+            self._quotex_payout_x1,
+            self._quotex_payout_y1,
+            self._quotex_payout_x2,
+            self._quotex_payout_y2,
+            self._quotex_history_roi_edit,
+            self._quotex_history_x1,
+            self._quotex_history_y1,
+            self._quotex_history_x2,
+            self._quotex_history_y2,
+            self._quotex_timer_roi_edit,
+            self._quotex_timer_x1,
+            self._quotex_timer_y1,
+            self._quotex_timer_x2,
+            self._quotex_timer_y2,
+        ):
+            ed.installEventFilter(self)
+
+    def _save_quotex_config(self) -> None:
+        try:
+            gui_kv: dict[str, Any] = {
+                "quotex_window_title": str(self._quotex_window_title_edit.text() or "").strip() or "Quotex",
+                "quotex_min_payout_percent": float(self._quotex_min_payout_spin.value()),
+            }
+            point_fields = {
+                "quotex_assets_button_click": self._quotex_assets_button_click_edit,
+                "quotex_asset_input_click": self._quotex_asset_input_click_edit,
+                "quotex_invest_click": self._quotex_invest_click_edit,
+                "quotex_expiry_click": self._quotex_expiry_click_edit,
+                "quotex_call_click": self._quotex_call_click_edit,
+                "quotex_put_click": self._quotex_put_click_edit,
+                "quotex_history_click": self._quotex_history_click_edit,
+            }
+            rect_fields = {
+                "quotex_asset_first_result_name_roi": self._quotex_name_roi_edit,
+                "quotex_asset_first_result_payout_roi": self._quotex_payout_roi_edit,
+                "quotex_history_roi": self._quotex_history_roi_edit,
+                "quotex_timer_roi": self._quotex_timer_roi_edit,
+            }
+            for key, edit in point_fields.items():
+                txt = str(edit.text() or "").strip()
+                if txt:
+                    parts = [int(x.strip()) for x in txt.split(",")]
+                    if len(parts) != 2:
+                        raise ValueError(f"{key}: formato esperado x,y")
+                    gui_kv[key] = parts
+            for key, edit in rect_fields.items():
+                txt = str(edit.text() or "").strip()
+                if txt:
+                    parts = [int(x.strip()) for x in txt.split(",")]
+                    if len(parts) != 4:
+                        raise ValueError(f"{key}: formato esperado x,y,w,h")
+                    gui_kv[key] = parts
+            self._editor.save_gui_kv(gui_kv)
+            self._append_ui_log("[ui] Config Quotex salva.")
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao salvar Config Quotex: {e}")
+
+    def _refresh_quotex_config(self) -> None:
+        try:
+            from .config import load_config
+
+            cfg = load_config(self._config_path)
+            gui = cfg.gui
+            self._quotex_window_title_edit.setText(str(getattr(gui, "quotex_window_title", "") or "Quotex"))
+            self._refresh_rect_edit(self._quotex_name_roi_edit, getattr(gui, "quotex_asset_first_result_name_roi", None))
+            self._refresh_rect_edit(self._quotex_payout_roi_edit, getattr(gui, "quotex_asset_first_result_payout_roi", None))
+            self._refresh_rect_edit(self._quotex_history_roi_edit, getattr(gui, "quotex_history_roi", None))
+            self._refresh_rect_edit(self._quotex_timer_roi_edit, getattr(gui, "quotex_timer_roi", None))
+            self._refresh_point_edit(self._quotex_assets_button_click_edit, getattr(gui, "quotex_assets_button_click", None))
+            self._refresh_point_edit(self._quotex_asset_input_click_edit, getattr(gui, "quotex_asset_input_click", None))
+            self._refresh_point_edit(self._quotex_invest_click_edit, getattr(gui, "quotex_invest_click", None))
+            self._refresh_point_edit(self._quotex_expiry_click_edit, getattr(gui, "quotex_expiry_click", None))
+            self._refresh_point_edit(self._quotex_call_click_edit, getattr(gui, "quotex_call_click", None))
+            self._refresh_point_edit(self._quotex_put_click_edit, getattr(gui, "quotex_put_click", None))
+            self._refresh_point_edit(self._quotex_history_click_edit, getattr(gui, "quotex_history_click", None))
+            self._quotex_min_payout_spin.setValue(float(getattr(gui, "quotex_min_payout_percent", 85.0) or 85.0))
+        except Exception as e:
+            logger.error("Erro ao atualizar Config Quotex na UI: %s", e)
+
+    def _save_puma_config(self) -> None:
+        try:
+            gui_kv: dict[str, Any] = {
+                "puma_window_title": str(self._puma_window_title_edit.text() or "").strip() or "Puma Broker",
+            }
+            point_fields = {
+                "puma_asset_search_click": self._puma_asset_search_click_edit,
+                "puma_asset_result_click": self._puma_asset_result_click_edit,
+                "puma_invest_click": self._puma_invest_click_edit,
+                "puma_expiry_click": self._puma_expiry_click_edit,
+                "puma_expiry_m1_click": self._puma_expiry_m1_click_edit,
+                "puma_expiry_m2_click": self._puma_expiry_m2_click_edit,
+                "puma_expiry_m3_click": self._puma_expiry_m3_click_edit,
+                "puma_expiry_m4_click": self._puma_expiry_m4_click_edit,
+                "puma_expiry_m5_click": self._puma_expiry_m5_click_edit,
+                "puma_expiry_m15_click": self._puma_expiry_m15_click_edit,
+                "puma_call_click": self._puma_call_click_edit,
+                "puma_put_click": self._puma_put_click_edit,
+                "puma_history_click": self._puma_history_click_edit,
+            }
+            rect_fields = {
+                "puma_chart_roi": self._puma_chart_roi_edit,
+                "puma_asset_first_result_roi": self._puma_asset_first_result_roi_edit,
+                "puma_asset_closed_roi": self._puma_asset_closed_roi_edit,
+                "puma_expiry_menu_roi": self._puma_expiry_menu_roi_edit,
+                "puma_timer_roi": self._puma_timer_roi_edit,
+                "puma_history_roi": self._puma_history_roi_edit,
+            }
+            for key, edit in point_fields.items():
+                txt = str(edit.text() or "").strip()
+                if txt:
+                    parts = [int(x.strip()) for x in txt.split(",")]
+                    if len(parts) == 2:
+                        gui_kv[key] = parts
+            for key, edit in rect_fields.items():
+                txt = str(edit.text() or "").strip()
+                if txt:
+                    parts = [int(x.strip()) for x in txt.split(",")]
+                    if len(parts) == 4:
+                        gui_kv[key] = parts
+            self._editor.save_gui_kv(gui_kv)
+            self._append_ui_log("[ui] Config PUMA salva.")
+        except Exception as e:
+            self._append_ui_log(f"[ui] erro ao salvar Config PUMA: {e}")
+
+    def _refresh_puma_config(self) -> None:
+        try:
+            from .config import load_config
+
+            cfg = load_config(self._config_path)
+            gui = cfg.gui
+            self._puma_window_title_edit.setText(str(getattr(gui, "puma_window_title", "") or "Puma Broker"))
+            self._refresh_rect_edit(self._puma_chart_roi_edit, getattr(gui, "puma_chart_roi", None))
+            self._refresh_rect_edit(self._puma_asset_first_result_roi_edit, getattr(gui, "puma_asset_first_result_roi", None))
+            self._refresh_rect_edit(self._puma_asset_closed_roi_edit, getattr(gui, "puma_asset_closed_roi", None))
+            self._refresh_rect_edit(self._puma_expiry_menu_roi_edit, getattr(gui, "puma_expiry_menu_roi", None))
+            self._refresh_rect_edit(self._puma_timer_roi_edit, getattr(gui, "puma_timer_roi", None))
+            self._refresh_rect_edit(self._puma_history_roi_edit, getattr(gui, "puma_history_roi", None))
+            self._refresh_point_edit(self._puma_asset_search_click_edit, getattr(gui, "puma_asset_search_click", None))
+            self._refresh_point_edit(self._puma_asset_result_click_edit, getattr(gui, "puma_asset_result_click", None))
+            self._refresh_point_edit(self._puma_invest_click_edit, getattr(gui, "puma_invest_click", None))
+            self._refresh_point_edit(self._puma_expiry_click_edit, getattr(gui, "puma_expiry_click", None))
+            self._refresh_point_edit(self._puma_expiry_m1_click_edit, getattr(gui, "puma_expiry_m1_click", None))
+            self._refresh_point_edit(self._puma_expiry_m2_click_edit, getattr(gui, "puma_expiry_m2_click", None))
+            self._refresh_point_edit(self._puma_expiry_m3_click_edit, getattr(gui, "puma_expiry_m3_click", None))
+            self._refresh_point_edit(self._puma_expiry_m4_click_edit, getattr(gui, "puma_expiry_m4_click", None))
+            self._refresh_point_edit(self._puma_expiry_m5_click_edit, getattr(gui, "puma_expiry_m5_click", None))
+            self._refresh_point_edit(self._puma_expiry_m15_click_edit, getattr(gui, "puma_expiry_m15_click", None))
+            self._refresh_point_edit(self._puma_call_click_edit, getattr(gui, "puma_call_click", None))
+            self._refresh_point_edit(self._puma_put_click_edit, getattr(gui, "puma_put_click", None))
+            self._refresh_point_edit(self._puma_history_click_edit, getattr(gui, "puma_history_click", None))
+        except Exception as e:
+            logger.error("Erro ao atualizar Config PUMA na UI: %s", e)
+
+    def _test_puma_asset_first_result_roi(self) -> None:
+        try:
+            from .config import Rect, load_config
+            from .puma_bot import PumaGuiBot
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar teste do primeiro resultado PUMA: {e}")
+            return
+
+        try:
+            roi_txt = str(self._puma_asset_first_result_roi_edit.text() or "").strip()
+            if not roi_txt:
+                self._append_ui_log("[ui] Erro: ROI primeiro resultado PUMA vazio")
+                return
+            roi = [int(x.strip()) for x in roi_txt.split(",")]
+            if len(roi) != 4:
+                self._append_ui_log("[ui] Erro: ROI primeiro resultado PUMA inválido")
+                return
+
+            cfg = load_config(self._config_path)
+            bot = PumaGuiBot(cfg, dry_run=True)
+            win_title = str(self._puma_window_title_edit.text() or "").strip() or "Puma Broker"
+            closed_roi_obj = None
+            closed_roi_txt = str(self._puma_asset_closed_roi_edit.text() or "").strip()
+            if closed_roi_txt:
+                closed_roi = [int(x.strip()) for x in closed_roi_txt.split(",")]
+                if len(closed_roi) == 4:
+                    closed_roi_obj = Rect(int(closed_roi[0]), int(closed_roi[1]), int(closed_roi[2]), int(closed_roi[3]))
+            try:
+                bot._cfg = dataclasses.replace(
+                    bot._cfg,
+                    gui=dataclasses.replace(
+                        bot._cfg.gui,
+                        puma_window_title=win_title,
+                        puma_asset_first_result_roi=Rect(int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])),
+                        puma_asset_closed_roi=closed_roi_obj,
+                    ),
+                )
+            except Exception:
+                pass
+
+            status = bot._read_search_first_result_status(
+                roi_override=Rect(int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))
+            )
+            text = str(status.get("text") or "").strip()
+            closed = bool(status.get("closed"))
+            empty = bool(status.get("empty"))
+            listed = bool(status.get("listed"))
+            variant = str(status.get("variant") or "").strip()
+            reason = str(status.get("reason") or "").strip()
+            closed_text = str(status.get("closed_text") or "").strip()
+            closed_variant = str(status.get("closed_variant") or "").strip()
+            self._append_ui_log(
+                f"[ui] PUMA primeiro resultado OCR: fechado={'SIM' if closed else 'NAO'} vazio={'SIM' if empty else 'NAO'} listado={'SIM' if listed else 'NAO'} variante={variant or '-'} motivo={reason or '-'} texto='{text}'"
+            )
+            if closed_roi_obj is not None:
+                self._append_ui_log(
+                    f"[ui] PUMA ROI fechado OCR: variante={closed_variant or '-'} texto='{closed_text}'"
+                )
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste do primeiro resultado PUMA: {e}")
+
+    def _test_puma_asset_closed_roi(self) -> None:
+        try:
+            from .config import Rect, load_config
+            from .puma_bot import PumaGuiBot
+            import dataclasses
+            import os
+            import time
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar teste do texto fechado PUMA: {e}")
+            return
+
+        try:
+            roi_txt = str(self._puma_asset_closed_roi_edit.text() or "").strip()
+            if not roi_txt:
+                self._append_ui_log("[ui] Erro: ROI texto fechado PUMA vazio")
+                return
+            roi = [int(x.strip()) for x in roi_txt.split(",")]
+            if len(roi) != 4:
+                self._append_ui_log("[ui] Erro: ROI texto fechado PUMA inválido")
+                return
+
+            cfg = load_config(self._config_path)
+            bot = PumaGuiBot(cfg, dry_run=True)
+            win_title = str(self._puma_window_title_edit.text() or "").strip() or "Puma Broker"
+            roi_obj = Rect(int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))
+            try:
+                bot._cfg = dataclasses.replace(
+                    bot._cfg,
+                    gui=dataclasses.replace(
+                        bot._cfg.gui,
+                        puma_window_title=win_title,
+                        puma_asset_closed_roi=roi_obj,
+                    ),
+                )
+            except Exception:
+                pass
+
+            try:
+                filename = f"test_puma_texto_fechado_{int(time.time())}.png"
+                img_path = bot._save_roi_debug_image(bot._gui, [int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])], filename)
+                if img_path:
+                    self._append_ui_log(f"[ui] ROI texto fechado PUMA: debug salvo em {filename}")
+                    try:
+                        os.startfile(img_path)
+                    except Exception:
+                        pass
+            except Exception as e:
+                self._append_ui_log(f"[ui] Aviso: falha ao salvar recorte do ROI texto fechado PUMA: {e}")
+
+            status = bot._read_closed_badge_status(roi_override=roi_obj)
+            closed = bool(status.get("closed"))
+            text = str(status.get("text") or "").strip()
+            variant = str(status.get("variant") or "").strip()
+            reason = str(status.get("reason") or "").strip()
+            self._append_ui_log(
+                f"[ui] PUMA texto fechado OCR: fechado={'SIM' if closed else 'NAO'} variante={variant or '-'} motivo={reason or '-'} texto='{text}'"
+            )
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste do texto fechado PUMA: {e}")
 
     def _capture_timer_roi_p1(self) -> None:
         from .win_input import get_cursor_pos, find_window_rect
@@ -1832,7 +4427,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         from .win_input import get_cursor_pos, find_window_rect
         try:
             x, y = get_cursor_pos()
-            rect = find_window_rect("iq option")
+            rect = find_window_rect(self._broker_window_hint("iq_option"))
             if rect:
                 rx = x - int(rect[0])
                 ry = y - int(rect[1])
@@ -1850,7 +4445,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         from .win_input import get_cursor_pos, find_window_rect
         try:
             x, y = get_cursor_pos()
-            rect = find_window_rect("iq option")
+            rect = find_window_rect(self._broker_window_hint("iq_option"))
             if rect:
                 rx = x - int(rect[0])
                 ry = y - int(rect[1])
@@ -1937,9 +4532,28 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             if not res:
                 self._append_ui_log("[ui] Histórico: não foi possível ler o último trade (ROI)")
             else:
-                self._append_ui_log(
-                    f"[ui] Histórico (ROI): result={res.get('result')} profit={res.get('profit')} profit_text={str(res.get('profit_text') or '').strip()} text={str(res.get('text') or '').strip()}"
-                )
+                result = str(res.get("result") or "").strip().lower()
+                profit = res.get("profit")
+                profit_text = str(res.get("profit_text") or "").strip()
+                text = str(res.get("text") or "").strip()
+                picked_row = res.get("picked_row")
+                picked_score = res.get("picked_score")
+                g_ratio = res.get("g_ratio")
+                r_ratio = res.get("r_ratio")
+                if result == "win":
+                    self._append_ui_log(
+                        f"[ui] Histórico (ROI): DETECTADO WIN profit={profit} profit_text={profit_text} row={picked_row} score={picked_score} g_ratio={g_ratio} r_ratio={r_ratio}"
+                    )
+                elif result == "loss":
+                    self._append_ui_log(
+                        f"[ui] Histórico (ROI): DETECTADO LOSS profit={profit} profit_text={profit_text} row={picked_row} score={picked_score} g_ratio={g_ratio} r_ratio={r_ratio}"
+                    )
+                else:
+                    self._append_ui_log(
+                        f"[ui] Histórico (ROI): NAO DETECTADO profit={profit} profit_text={profit_text} row={picked_row} score={picked_score} g_ratio={g_ratio} r_ratio={r_ratio}"
+                    )
+                if text:
+                    self._append_ui_log(f"[ui] Histórico (ROI) texto OCR: {text}")
 
             try:
                 dbg_dir = os.path.join(os.getcwd(), "debug_images")
@@ -2031,20 +4645,35 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         except Exception as e:
             self._append_ui_log(f"[ui] Erro ao salvar ROI Menu Expiração: {e}")
 
+    def _save_iq_asset_mode(self) -> None:
+        try:
+            mode = str(self._iq_asset_mode.currentData() or "digital").strip().lower()
+            if mode not in {"digital", "binary"}:
+                mode = "digital"
+            self._editor.save_gui_kv({"iq_asset_mode": mode})
+            self._append_ui_log(f"[ui] modo ativo IQ salvo: {mode}")
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao salvar modo ativo IQ: {e}")
+
     def _refresh_expiry_menu_roi(self) -> None:
         try:
             from .config import load_config
             cfg = load_config(self._config_path)
-            roi = getattr(cfg.gui, "expiry_menu_roi", None)
-            if roi:
-                if hasattr(roi, "left"):
-                    self._expiry_menu_roi_edit.setText(f"{roi.left},{roi.top},{roi.width},{roi.height}")
-                elif isinstance(roi, list) and len(roi) == 4:
-                    self._expiry_menu_roi_edit.setText(",".join(map(str, roi)))
+            mode = str(getattr(cfg.gui, "iq_asset_mode", "digital") or "digital").strip().lower()
+            idx = self._iq_asset_mode.findData(mode)
+            if idx < 0:
+                idx = self._iq_asset_mode.findData("digital")
+            if idx >= 0:
+                self._iq_asset_mode.blockSignals(True)
+                self._iq_asset_mode.setCurrentIndex(idx)
+                self._iq_asset_mode.blockSignals(False)
+            self._refresh_rect_edit(self._expiry_menu_roi_edit, getattr(cfg.gui, "expiry_menu_roi", None))
+            self._refresh_rect_edit(self._expiry_menu_binary_roi_edit, getattr(cfg.gui, "expiry_menu_roi_binary", None))
+            self._refresh_rect_edit(self._expiry_menu_binary_small_roi_edit, getattr(cfg.gui, "expiry_menu_roi_binary_small", None))
         except Exception as e:
             logger.error("Erro ao atualizar Expiry Menu ROI na UI: %s", e)
 
-    def _test_expiry_menu_roi(self) -> None:
+    def _test_expiry_menu_roi(self, binary_mode: str = "auto") -> None:
         try:
             from .config import load_config
             from .gui_bot import IqOptionGuiBot
@@ -2056,48 +4685,107 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             import time
             from .win_input import activate_window, left_click, send_escape
 
+            self._save_iq_asset_mode()
             self._save_expiry_menu_roi()
+            self._save_rect_from_edit(self._expiry_menu_binary_roi_edit, "expiry_menu_roi_binary", "ROI Menu Expiração Binaria")
+            self._save_rect_from_edit(
+                self._expiry_menu_binary_small_roi_edit,
+                "expiry_menu_roi_binary_small",
+                "ROI Menu Expiração Binaria Menor",
+            )
             cfg = load_config(self._config_path)
             bot = IqOptionGuiBot(cfg)
 
-            roi_str = self._expiry_menu_roi_edit.text().strip()
-            if not roi_str:
-                self._append_ui_log("[ui] Erro: ROI do menu de expiração vazio")
-                return
-            roi = [int(x.strip()) for x in roi_str.split(",")]
-            if len(roi) != 4:
-                self._append_ui_log("[ui] Erro: ROI do menu de expiração inválido")
+            mode = str(getattr(cfg.gui, "iq_asset_mode", "digital") or "digital").strip().lower()
+            is_binary = (mode == "binary")
+            preview_rois: list[tuple[str, list[int]]] = []
+            if is_binary:
+                roi_str_large = self._expiry_menu_binary_roi_edit.text().strip()
+                roi_str_small = self._expiry_menu_binary_small_roi_edit.text().strip()
+                if binary_mode == "small_only":
+                    roi_candidates = [("menor", roi_str_small)]
+                else:
+                    roi_candidates = [("maior", roi_str_large), ("menor", roi_str_small)]
+                for label, raw in roi_candidates:
+                    if not raw:
+                        continue
+                    try:
+                        roi = [int(x.strip()) for x in raw.split(",")]
+                    except Exception:
+                        continue
+                    if len(roi) == 4:
+                        preview_rois.append((label, roi))
+            else:
+                roi_str = self._expiry_menu_roi_edit.text().strip()
+                if roi_str:
+                    roi = [int(x.strip()) for x in roi_str.split(",")]
+                    if len(roi) == 4:
+                        preview_rois.append(("digital", roi))
+
+            if not preview_rois:
+                self._append_ui_log(
+                    "[ui] Erro: ROI do menu de expiração "
+                    + ("Binaria Menor" if is_binary and binary_mode == "small_only" else ("Binaria" if is_binary else "Digital"))
+                    + " vazio"
+                )
                 return
 
             if cfg.gui.expiry_click is None:
                 self._append_ui_log("[ui] Erro: expiry_click não configurado")
                 return
 
-            self._append_ui_log(f"[ui] Teste: abrindo menu de expiração e buscando '{cfg.gui.expiry_label}' por OCR...")
+            if is_binary:
+                target_finish = bot._expected_binary_expiry_time(int(getattr(cfg.gui, "expiry_seconds", 300) or 300))
+                if binary_mode == "small_only":
+                    self._append_ui_log(
+                        f"[ui] Teste IQ Binaria Menor: abrindo menu e buscando o primeiro horário disponível a partir de '{target_finish or '-'}' "
+                        f"para expiração de {int(getattr(cfg.gui, 'expiry_seconds', 300) or 300)}s..."
+                    )
+                else:
+                    self._append_ui_log(
+                        f"[ui] Teste IQ Binaria: abrindo menu e buscando o primeiro horário disponível a partir de '{target_finish or '-'}' "
+                        f"para expiração de {int(getattr(cfg.gui, 'expiry_seconds', 300) or 300)}s..."
+                    )
+            else:
+                self._append_ui_log(f"[ui] Teste IQ Digital: abrindo menu e buscando '{cfg.gui.expiry_label}' por OCR...")
             activate_window("iq option")
             time.sleep(0.2)
             left_click(int(cfg.gui.expiry_click.x), int(cfg.gui.expiry_click.y))
             time.sleep(0.85)
 
-            filename = f"test_expiry_menu_{int(time.time())}.png"
-            img_path = bot._save_roi_debug_image(cfg.gui, roi, filename)
-            if img_path:
-                self._append_ui_log(f"[ui] Debug ROI expiração salvo: {filename}")
-                try:
-                    os.startfile(img_path)
-                except Exception:
-                    pass
+            ts = int(time.time())
+            for idx, (label, roi) in enumerate(preview_rois):
+                filename = f"test_expiry_menu_{label}_{ts}_{idx}.png"
+                img_path = bot._save_roi_debug_image(cfg.gui, roi, filename)
+                if img_path:
+                    self._append_ui_log(f"[ui] Debug ROI expiração {label} salvo: {filename}")
+                    try:
+                        os.startfile(img_path)
+                    except Exception:
+                        pass
 
-            pt = bot._find_expiry_option_point(cfg.gui)
+            pt = bot._find_expiry_option_point(cfg.gui, binary_mode=binary_mode)
             if pt is None:
-                self._append_ui_log("[ui] OCR Expiração: não encontrou a opção alvo no ROI.")
+                if is_binary:
+                    if binary_mode == "small_only":
+                        self._append_ui_log("[ui] OCR Expiração Binaria Menor: não encontrou o horário alvo no ROI.")
+                    else:
+                        self._append_ui_log("[ui] OCR Expiração Binaria: não encontrou o horário alvo nas ROIs maior/menor. Trade deve ser cancelado.")
+                else:
+                    self._append_ui_log("[ui] OCR Expiração Digital: não encontrou a opção alvo no ROI.")
                 try:
                     send_escape()
                 except Exception:
                     pass
                 return
 
-            self._append_ui_log(f"[ui] OCR Expiração: encontrado em x={pt.x} y={pt.y}. Clicando...")
+            if is_binary:
+                if binary_mode == "small_only":
+                    self._append_ui_log(f"[ui] OCR Expiração Binaria Menor: horário alvo encontrado em x={pt.x} y={pt.y}. Clicando...")
+                else:
+                    self._append_ui_log(f"[ui] OCR Expiração Binaria: horário alvo encontrado em x={pt.x} y={pt.y}. Clicando...")
+            else:
+                self._append_ui_log(f"[ui] OCR Expiração Digital: encontrado em x={pt.x} y={pt.y}. Clicando...")
             left_click(int(pt.x), int(pt.y))
             time.sleep(0.2)
             try:
@@ -2262,7 +4950,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         from .win_input import get_cursor_pos, find_window_rect
         try:
             x, y = get_cursor_pos()
-            rect = find_window_rect("iq option")
+            rect = find_window_rect(self._broker_window_hint("iq_option"))
             if rect:
                 # Converte para coordenadas relativas à janela
                 rx = x - int(rect[0])
@@ -2281,7 +4969,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         from .win_input import get_cursor_pos, find_window_rect
         try:
             x, y = get_cursor_pos()
-            rect = find_window_rect("iq option")
+            rect = find_window_rect(self._broker_window_hint("iq_option"))
             if rect:
                 # Converte para coordenadas relativas à janela
                 rx = x - int(rect[0])
@@ -2313,6 +5001,276 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._append_ui_log(f"[ui] ROI Ativo calculado: {roi_str}")
         except Exception:
             self._append_ui_log("[ui] Erro ao calcular ROI: Verifique se X1,Y1,X2,Y2 são números válidos")
+
+    def _test_asset_name_roi(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import IqOptionGuiBot
+            import dataclasses
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar dependências: {e}")
+            return
+        try:
+            cfg = load_config(self._config_path)
+            bot = IqOptionGuiBot(cfg)
+            roi_str = self._asset_name_roi_edit.text().strip()
+            if not roi_str:
+                self._append_ui_log("[ui] Erro: asset_name_roi não configurado")
+                return
+            roi = [int(x.strip()) for x in roi_str.split(",")]
+            if len(roi) != 4:
+                self._append_ui_log("[ui] Erro: ROI Nome Ativo inválido (x,y,w,h)")
+                return
+            try:
+                bot._cfg = dataclasses.replace(
+                    bot._cfg,
+                    gui=dataclasses.replace(bot._cfg.gui, asset_name_roi=Rect(int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))),
+                )
+                bot._gui = bot._cfg.gui
+            except Exception:
+                pass
+            active_name = str(bot._get_active_asset_name() or "").strip()
+            if not active_name:
+                self._append_ui_log("[ui] ROI Nome Ativo: OCR não conseguiu ler o ativo atual")
+                return
+            normalized_name = str(bot._clean_ocr_asset_name(active_name) or "").strip()
+            has_otc = "OTC" in active_name.upper()
+            self._append_ui_log(
+                f"[ui] ROI Nome Ativo: bruto='{active_name}' normalizado='{normalized_name}' otc={'SIM' if has_otc else 'NAO'}"
+            )
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste do ROI Nome Ativo: {e}")
+
+    def _test_asset_first_result_roi(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import IqOptionGuiBot
+            import dataclasses
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar dependências do ROI primeiro resultado: {e}")
+            return
+        try:
+            cfg = load_config(self._config_path)
+            bot = IqOptionGuiBot(cfg)
+            roi_str = self._asset_first_result_roi_edit.text().strip()
+            if not roi_str:
+                self._append_ui_log("[ui] Erro: asset_first_result_roi não configurado")
+                return
+            roi = [int(x.strip()) for x in roi_str.split(",")]
+            if len(roi) != 4:
+                self._append_ui_log("[ui] Erro: ROI Primeiro Resultado inválido (x,y,w,h)")
+                return
+            try:
+                bot._cfg = dataclasses.replace(
+                    bot._cfg,
+                    gui=dataclasses.replace(bot._cfg.gui, asset_first_result_roi=[int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])]),
+                )
+                bot._gui = bot._cfg.gui
+            except Exception:
+                pass
+            try:
+                filename = f"iq_first_result_roi_{int(time.time())}.png"
+                img_path = bot._save_roi_debug_image(bot._gui, [int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])], filename)
+                if img_path:
+                    self._append_ui_log(f"[ui] ROI primeiro resultado IQ salvo em: {filename}")
+                    try:
+                        os.startfile(img_path)
+                    except Exception:
+                        pass
+            except Exception as e:
+                self._append_ui_log(f"[ui] Aviso: falha ao salvar recorte do ROI primeiro resultado: {e}")
+            status = bot._read_search_first_result_status(
+                [int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])],
+                save_debug_images=True,
+            )
+            text = str(status.get("text") or "").strip()
+            raw_text = str(status.get("raw_text") or "").strip()
+            closed = bool(status.get("closed"))
+            empty = bool(status.get("empty"))
+            listed = bool(status.get("listed"))
+            ocr_has_otc = bool(status.get("ocr_has_otc"))
+            variant = str(status.get("variant") or "").strip()
+            reason = str(status.get("reason") or "").strip()
+            error = str(status.get("error") or "").strip()
+            ocr_samples = status.get("ocr_samples")
+            debug_images = status.get("debug_images")
+            self._append_ui_log(
+                f"[ui] IQ primeiro resultado OCR: fechado={'SIM' if closed else 'NAO'} vazio={'SIM' if empty else 'NAO'} listado={'SIM' if listed else 'NAO'} OTC={'SIM' if ocr_has_otc else 'NAO'} variante={variant or '-'} motivo={reason or '-'} erro={error or '-'} bruto='{raw_text}' texto='{text}'"
+            )
+            if isinstance(ocr_samples, list):
+                if not ocr_samples:
+                    self._append_ui_log("[ui] IQ primeiro resultado OCR tentativa: nenhuma")
+                for sample in ocr_samples[:12]:
+                    sample_txt = str(sample or "").strip()
+                    if sample_txt:
+                        self._append_ui_log(f"[ui] IQ primeiro resultado OCR tentativa: {sample_txt}")
+            else:
+                self._append_ui_log("[ui] IQ primeiro resultado OCR tentativa: nenhuma")
+            if isinstance(debug_images, list):
+                for dbg_path in debug_images[:12]:
+                    dbg_txt = str(dbg_path or "").strip()
+                    if dbg_txt:
+                        self._append_ui_log(f"[ui] IQ primeiro resultado OCR debug: {dbg_txt}")
+                if not debug_images:
+                    self._append_ui_log("[ui] IQ primeiro resultado OCR debug: nenhum arquivo gerado")
+            else:
+                self._append_ui_log("[ui] IQ primeiro resultado OCR debug: nenhum arquivo gerado")
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste do ROI Primeiro Resultado: {e}")
+
+    def _test_asset_closed_header_roi(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import IqOptionGuiBot
+            import dataclasses
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar dependências do ROI fechado superior: {e}")
+            return
+        try:
+            cfg = load_config(self._config_path)
+            bot = IqOptionGuiBot(cfg)
+            roi_str = self._asset_closed_header_roi_edit.text().strip()
+            if not roi_str:
+                self._append_ui_log("[ui] Erro: asset_closed_header_roi não configurado")
+                return
+            roi = [int(x.strip()) for x in roi_str.split(",")]
+            if len(roi) != 4:
+                self._append_ui_log("[ui] Erro: ROI Fechado Superior inválido (x,y,w,h)")
+                return
+            try:
+                bot._cfg = dataclasses.replace(
+                    bot._cfg,
+                    gui=dataclasses.replace(bot._cfg.gui, asset_closed_header_roi=[int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])]),
+                )
+                bot._gui = bot._cfg.gui
+            except Exception:
+                pass
+            try:
+                filename = f"iq_closed_header_roi_{int(time.time())}.png"
+                img_path = bot._save_roi_debug_image(bot._gui, [int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])], filename)
+                if img_path:
+                    self._append_ui_log(f"[ui] ROI fechado superior IQ salvo em: {filename}")
+                    try:
+                        os.startfile(img_path)
+                    except Exception:
+                        pass
+            except Exception as e:
+                self._append_ui_log(f"[ui] Aviso: falha ao salvar recorte do ROI fechado superior: {e}")
+            status = bot._read_search_first_result_status(
+                [int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])],
+                save_debug_images=True,
+            )
+            text = str(status.get("text") or "").strip()
+            raw_text = str(status.get("raw_text") or "").strip()
+            closed = bool(status.get("closed"))
+            empty = bool(status.get("empty"))
+            listed = bool(status.get("listed"))
+            ocr_has_otc = bool(status.get("ocr_has_otc"))
+            variant = str(status.get("variant") or "").strip()
+            reason = str(status.get("reason") or "").strip()
+            error = str(status.get("error") or "").strip()
+            ocr_samples = status.get("ocr_samples")
+            debug_images = status.get("debug_images")
+            self._append_ui_log(
+                f"[ui] IQ fechado superior OCR: fechado={'SIM' if closed else 'NAO'} vazio={'SIM' if empty else 'NAO'} listado={'SIM' if listed else 'NAO'} OTC={'SIM' if ocr_has_otc else 'NAO'} variante={variant or '-'} motivo={reason or '-'} erro={error or '-'} bruto='{raw_text}' texto='{text}'"
+            )
+            if isinstance(ocr_samples, list):
+                if not ocr_samples:
+                    self._append_ui_log("[ui] IQ fechado superior OCR tentativa: nenhuma")
+                for sample in ocr_samples[:12]:
+                    sample_txt = str(sample or "").strip()
+                    if sample_txt:
+                        self._append_ui_log(f"[ui] IQ fechado superior OCR tentativa: {sample_txt}")
+            else:
+                self._append_ui_log("[ui] IQ fechado superior OCR tentativa: nenhuma")
+            if isinstance(debug_images, list):
+                for dbg_path in debug_images[:12]:
+                    dbg_txt = str(dbg_path or "").strip()
+                    if dbg_txt:
+                        self._append_ui_log(f"[ui] IQ fechado superior OCR debug: {dbg_txt}")
+                if not debug_images:
+                    self._append_ui_log("[ui] IQ fechado superior OCR debug: nenhum arquivo gerado")
+            else:
+                self._append_ui_log("[ui] IQ fechado superior OCR debug: nenhum arquivo gerado")
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste do ROI Fechado Superior: {e}")
+
+    def _test_asset_second_result_roi(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import IqOptionGuiBot
+            import dataclasses
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar dependências do ROI segundo resultado: {e}")
+            return
+        try:
+            cfg = load_config(self._config_path)
+            bot = IqOptionGuiBot(cfg)
+            roi_str = self._asset_second_result_roi_edit.text().strip()
+            if not roi_str:
+                self._append_ui_log("[ui] Erro: asset_second_result_roi não configurado")
+                return
+            roi = [int(x.strip()) for x in roi_str.split(",")]
+            if len(roi) != 4:
+                self._append_ui_log("[ui] Erro: ROI Segundo Resultado inválido (x,y,w,h)")
+                return
+            try:
+                bot._cfg = dataclasses.replace(
+                    bot._cfg,
+                    gui=dataclasses.replace(bot._cfg.gui, asset_second_result_roi=[int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])]),
+                )
+                bot._gui = bot._cfg.gui
+            except Exception:
+                pass
+            try:
+                filename = f"iq_second_result_roi_{int(time.time())}.png"
+                img_path = bot._save_roi_debug_image(bot._gui, [int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])], filename)
+                if img_path:
+                    self._append_ui_log(f"[ui] ROI segundo resultado IQ salvo em: {filename}")
+                    try:
+                        os.startfile(img_path)
+                    except Exception:
+                        pass
+            except Exception as e:
+                self._append_ui_log(f"[ui] Aviso: falha ao salvar recorte do ROI segundo resultado: {e}")
+            status = bot._read_search_first_result_status(
+                [int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])],
+                save_debug_images=True,
+            )
+            text = str(status.get("text") or "").strip()
+            raw_text = str(status.get("raw_text") or "").strip()
+            closed = bool(status.get("closed"))
+            empty = bool(status.get("empty"))
+            listed = bool(status.get("listed"))
+            ocr_has_otc = bool(status.get("ocr_has_otc"))
+            variant = str(status.get("variant") or "").strip()
+            reason = str(status.get("reason") or "").strip()
+            error = str(status.get("error") or "").strip()
+            ocr_samples = status.get("ocr_samples")
+            debug_images = status.get("debug_images")
+            self._append_ui_log(
+                f"[ui] IQ segundo resultado OCR: fechado={'SIM' if closed else 'NAO'} vazio={'SIM' if empty else 'NAO'} listado={'SIM' if listed else 'NAO'} OTC={'SIM' if ocr_has_otc else 'NAO'} variante={variant or '-'} motivo={reason or '-'} erro={error or '-'} bruto='{raw_text}' texto='{text}'"
+            )
+            if isinstance(ocr_samples, list):
+                if not ocr_samples:
+                    self._append_ui_log("[ui] IQ segundo resultado OCR tentativa: nenhuma")
+                for sample in ocr_samples[:12]:
+                    sample_txt = str(sample or "").strip()
+                    if sample_txt:
+                        self._append_ui_log(f"[ui] IQ segundo resultado OCR tentativa: {sample_txt}")
+            else:
+                self._append_ui_log("[ui] IQ segundo resultado OCR tentativa: nenhuma")
+            if isinstance(debug_images, list):
+                for dbg_path in debug_images[:12]:
+                    dbg_txt = str(dbg_path or "").strip()
+                    if dbg_txt:
+                        self._append_ui_log(f"[ui] IQ segundo resultado OCR debug: {dbg_txt}")
+                if not debug_images:
+                    self._append_ui_log("[ui] IQ segundo resultado OCR debug: nenhum arquivo gerado")
+            else:
+                self._append_ui_log("[ui] IQ segundo resultado OCR debug: nenhum arquivo gerado")
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro no teste do ROI Segundo Resultado: {e}")
 
     def _capture_sidebar_roi_p1(self) -> None:
         from .win_input import get_cursor_pos, find_window_rect
@@ -2397,55 +5355,191 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         try:
             from .config import load_config
             from .gui_bot import IqOptionGuiBot
-            from .win_input import left_click, move_mouse
+            from .win_input import left_click, send_backspace, send_ctrl_a, send_delete, type_text
             import time
             import os
             
             cfg = load_config(self._config_path)
             bot = IqOptionGuiBot(cfg)
             
-            self._append_ui_log("[ui] Iniciando teste completo de navegação...")
+            self._append_ui_log("[ui] Iniciando teste do fluxo Opções -> Digital/Binárias com busca por BTC...")
             
-            # 1. Clica no botão de busca (lupa)
             search_pt = cfg.gui.asset_search_click
             if search_pt:
                 self._append_ui_log(f"[ui] Abrindo lista de ativos (clique em {search_pt.x}, {search_pt.y})...")
                 left_click(search_pt.x, search_pt.y)
-                time.sleep(1.5) # Aguarda menu abrir
+                time.sleep(1.5)
             else:
                 self._append_ui_log("[ui] Erro: asset_search_click não configurado")
                 return
 
-            # 2. Tenta encontrar 'Watchlist' via OCR
-            self._append_ui_log("[ui] Procurando 'Watchlist' ou 'Digital' via OCR...")
-            pt = bot._find_watchlist_menu_point(cfg.gui)
-            
-            if pt:
-                self._append_ui_log(f"[ui] Menu encontrado em {pt.x}, {pt.y}. Clicando...")
-                left_click(pt.x, pt.y)
-                time.sleep(1.0) # Aguarda clique processar
-                
-                # 3. Tira print do ROI para validação
-                roi = cfg.gui.asset_sidebar_roi
-                if roi and len(roi) == 4:
-                    filename = f"test_sidebar_{int(time.time())}.png"
-                    img_path = bot._save_roi_debug_image(cfg.gui, roi, filename)
-                    if img_path:
-                        self._append_ui_log(f"[ui] SUCESSO: Imagem de validação salva em: {filename}")
-                        # Abre a imagem automaticamente para o usuário validar
-                        try:
-                            os.startfile(img_path)
-                        except Exception:
-                            pass
-                    else:
-                        self._append_ui_log("[ui] SUCESSO: Mas falhou ao salvar imagem de debug")
-                
-                self._append_ui_log(f"[ui] OCR SUCESSO: Menu localizado e clicado.")
-            else:
-                self._append_ui_log("[ui] OCR FALHA: Não encontrou o menu na área do ROI após abrir a busca.")
+            options_pt = getattr(cfg.gui, "asset_options_click", None)
+            digital_pt = getattr(cfg.gui, "asset_digital_click", None)
+            binary_pt = getattr(cfg.gui, "asset_binary_click", None)
+            input_pt = getattr(cfg.gui, "asset_input_click", None)
+            first_roi = getattr(cfg.gui, "asset_first_result_roi", None)
+            second_roi = getattr(cfg.gui, "asset_second_result_roi", None)
+
+            if options_pt is None:
+                self._append_ui_log("[ui] Erro: asset_options_click não configurado")
+                return
+            if digital_pt is None and binary_pt is None:
+                self._append_ui_log("[ui] Erro: configure asset_digital_click e/ou asset_binary_click")
+                return
+            if not (isinstance(first_roi, (list, tuple)) and len(first_roi) == 4):
+                self._append_ui_log("[ui] Erro: asset_first_result_roi não configurado")
+                return
+
+            def _focus_search_input() -> None:
+                # No fluxo Opções > Digital/Binárias a busca já fica pronta para digitar,
+                # então não devemos clicar novamente em um campo abaixo.
+                return
+
+            def _clear_search_input() -> None:
+                _focus_search_input()
+                for _ in range(3):
+                    send_ctrl_a()
+                    time.sleep(0.04)
+                    send_backspace()
+                    time.sleep(0.02)
+                    send_delete()
+                    time.sleep(0.02)
+                for _ in range(12):
+                    send_backspace()
+                    time.sleep(0.01)
+                for _ in range(6):
+                    send_delete()
+                    time.sleep(0.01)
+
+            def _type_btc() -> None:
+                _clear_search_input()
+                type_text("btc")
+                time.sleep(2.0)
+
+            def _read_entry(roi_override: object, label: str) -> dict[str, object]:
+                if not (isinstance(roi_override, (list, tuple)) and len(roi_override) == 4):
+                    return {
+                        "label": label,
+                        "text": "",
+                        "variant": "",
+                        "reason": "roi_unavailable",
+                        "listed": False,
+                        "empty": True,
+                        "closed": False,
+                        "has_otc": False,
+                        "is_open_normal": False,
+                    }
+                status = bot._read_search_first_result_status(
+                    roi_override=[int(v) for v in roi_override],
+                    symbol_hint="BTC/USD",
+                    save_debug_images=True,
+                )
+                text = str(status.get("text") or "").strip()
+                has_otc = "OTC" in text.upper()
+                is_open_normal = bool(status.get("listed")) and not bool(status.get("empty")) and not bool(status.get("closed")) and not has_otc
+                return {
+                    "label": label,
+                    "text": text,
+                    "variant": str(status.get("variant") or "").strip(),
+                    "reason": str(status.get("reason") or "").strip(),
+                    "listed": bool(status.get("listed")),
+                    "empty": bool(status.get("empty")),
+                    "closed": bool(status.get("closed")),
+                    "has_otc": has_otc,
+                    "is_open_normal": is_open_normal,
+                    "debug_images": list(status.get("debug_images") or []),
+                }
+
+            def _log_entry(mode_name: str, entry: dict[str, object]) -> None:
+                role = "normal_aberto" if bool(entry.get("is_open_normal")) else ("OTC" if bool(entry.get("has_otc")) else "indefinido")
+                self._append_ui_log(
+                    f"[ui] {mode_name} {entry.get('label')}: OCR='{entry.get('text') or '-'}' | "
+                    f"papel={role} | listed={'SIM' if entry.get('listed') else 'NAO'} | "
+                    f"closed={'SIM' if entry.get('closed') else 'NAO'} | variant={entry.get('variant') or '-'} | "
+                    f"reason={entry.get('reason') or '-'}"
+                )
+                for img in list(entry.get("debug_images") or []):
+                    try:
+                        self._append_ui_log(f"[ui] {mode_name} {entry.get('label')} debug: {img}")
+                    except Exception:
+                        pass
+
+            def _run_mode(mode_name: str, click_pt: object) -> None:
+                if click_pt is None:
+                    return
+                self._append_ui_log(f"[ui] Abrindo Opções > {mode_name}...")
+                left_click(options_pt.x, options_pt.y)
+                time.sleep(0.5)
+                left_click(click_pt.x, click_pt.y)
+                time.sleep(0.8)
+                _type_btc()
+
+                first_entry = _read_entry(first_roi, "resultado_1")
+                second_entry = _read_entry(second_roi, "resultado_2")
+                _log_entry(mode_name, first_entry)
+                _log_entry(mode_name, second_entry)
+
+                entries = [first_entry, second_entry]
+                otc_positions = [str(idx) for idx, item in enumerate(entries, start=1) if bool(item.get("has_otc"))]
+                normal_positions = [
+                    str(idx)
+                    for idx, item in enumerate(entries, start=1)
+                    if bool(item.get("listed")) and not bool(item.get("empty")) and not bool(item.get("closed")) and not bool(item.get("has_otc"))
+                ]
+                self._append_ui_log(
+                    f"[ui] Resumo {mode_name}: OTC em {', '.join(otc_positions) if otc_positions else 'nenhuma posicao'} | "
+                    f"mercado aberto em {', '.join(normal_positions) if normal_positions else 'nenhuma posicao'}"
+                )
+
+            if digital_pt is not None:
+                _run_mode("Digital", digital_pt)
+
+            if binary_pt is not None:
+                _run_mode("Binárias", binary_pt)
+
+            roi = cfg.gui.asset_sidebar_roi
+            if roi and len(roi) == 4:
+                filename = f"test_sidebar_{int(time.time())}.png"
+                img_path = bot._save_roi_debug_image(cfg.gui, roi, filename)
+                if img_path:
+                    self._append_ui_log(f"[ui] SUCESSO: Imagem de validação salva em: {filename}")
+                    try:
+                        os.startfile(img_path)
+                    except Exception:
+                        pass
+                else:
+                    self._append_ui_log("[ui] SUCESSO: Mas falhou ao salvar imagem de debug")
+
+            if getattr(cfg.gui, "asset_first_result_roi", None):
+                filename = f"test_first_result_{int(time.time())}.png"
+                img_path = bot._save_roi_debug_image(cfg.gui, cfg.gui.asset_first_result_roi, filename)
+                if img_path:
+                    self._append_ui_log(f"[ui] ROI 1o resultado salvo em: {filename}")
+                    try:
+                        os.startfile(img_path)
+                    except Exception:
+                        pass
+
+            second_roi = getattr(cfg.gui, "asset_second_result_roi", None)
+            if (
+                isinstance(second_roi, (list, tuple))
+                and len(second_roi) == 4
+                and int(second_roi[2]) > 0
+                and int(second_roi[3]) > 0
+            ):
+                filename = f"test_second_result_{int(time.time())}.png"
+                img_path = bot._save_roi_debug_image(cfg.gui, second_roi, filename)
+                if img_path:
+                    self._append_ui_log(f"[ui] ROI 2o resultado salvo em: {filename}")
+                    try:
+                        os.startfile(img_path)
+                    except Exception:
+                        pass
+
+            self._append_ui_log("[ui] Fluxo Opções validado com OCR de BTC nos modos configurados.")
                 
         except Exception as e:
-            self._append_ui_log(f"[ui] Erro no teste de OCR: {e}")
+            self._append_ui_log(f"[ui] Erro no teste do fluxo de Opções: {e}")
             logger.exception("Erro no _test_sidebar_ocr")
 
     def _save_mt5_config(self) -> None:
@@ -2455,8 +5549,18 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             ignore_pings = self._mt5_ignore_pings.isChecked()
             max_age = int(self._signal_max_age.value())
             avoid_otc = self._asset_avoid_otc.isChecked()
+            asset_use_options_flow = self._asset_use_options_flow.isChecked()
+            asset_name_ocr_confirm_enabled = self._asset_name_ocr_confirm_enabled.isChecked()
+            broker = str(self._copy_trader_broker.currentData() or "iq_option").strip().lower()
+            iq_asset_mode = str(self._iq_asset_mode.currentData() or "digital").strip().lower()
             roi_str = self._asset_name_roi_edit.text().strip()
+            first_result_roi_str = self._asset_first_result_roi_edit.text().strip()
+            closed_header_roi_str = self._asset_closed_header_roi_edit.text().strip()
+            second_result_roi_str = self._asset_second_result_roi_edit.text().strip()
+            expiry_menu_roi_str = self._expiry_menu_roi_edit.text().strip()
+            expiry_menu_binary_roi_str = self._expiry_menu_binary_roi_edit.text().strip()
             input_pt_str = self._asset_input_click_edit.text().strip()
+            trends_pt_str = self._pt_fields.get("asset_trends_click").text().strip() if self._pt_fields.get("asset_trends_click") else ""
             
             # Pusher Config
             pusher_enabled = (self._signal_source.currentIndex() == 1)
@@ -2466,7 +5570,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 "tesseract_cmd": tess_path,
                 "ignore_pings": ignore_pings,
                 "signal_max_age_seconds": int(max_age),
-                "asset_avoid_otc": avoid_otc
+                "asset_avoid_otc": avoid_otc,
+                "asset_use_options_flow": asset_use_options_flow,
+                "asset_name_ocr_confirm_enabled": asset_name_ocr_confirm_enabled,
+                "copy_trader_broker": broker,
+                "iq_asset_mode": iq_asset_mode,
             }
             
             pusher_kv = {
@@ -2481,6 +5589,55 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 except Exception:
                     pass
 
+            if closed_header_roi_str:
+                try:
+                    roi = [int(x.strip()) for x in closed_header_roi_str.split(",")]
+                    if len(roi) == 4:
+                        gui_kv["asset_closed_header_roi"] = roi
+                except Exception:
+                    pass
+
+            if first_result_roi_str:
+                try:
+                    roi = [int(x.strip()) for x in first_result_roi_str.split(",")]
+                    if len(roi) == 4:
+                        gui_kv["asset_first_result_roi"] = roi
+                except Exception:
+                    pass
+
+            if second_result_roi_str:
+                try:
+                    roi = [int(x.strip()) for x in second_result_roi_str.split(",")]
+                    if len(roi) == 4:
+                        gui_kv["asset_second_result_roi"] = roi
+                except Exception:
+                    pass
+
+            if expiry_menu_roi_str:
+                try:
+                    roi = [int(x.strip()) for x in expiry_menu_roi_str.split(",")]
+                    if len(roi) == 4:
+                        gui_kv["expiry_menu_roi"] = roi
+                except Exception:
+                    pass
+
+            if expiry_menu_binary_roi_str:
+                try:
+                    roi = [int(x.strip()) for x in expiry_menu_binary_roi_str.split(",")]
+                    if len(roi) == 4:
+                        gui_kv["expiry_menu_roi_binary"] = roi
+                except Exception:
+                    pass
+
+            expiry_menu_binary_small_roi_str = self._expiry_menu_binary_small_roi_edit.text().strip()
+            if expiry_menu_binary_small_roi_str:
+                try:
+                    roi = [int(x.strip()) for x in expiry_menu_binary_small_roi_str.split(",")]
+                    if len(roi) == 4:
+                        gui_kv["expiry_menu_roi_binary_small"] = roi
+                except Exception:
+                    pass
+
             if input_pt_str:
                 try:
                     pt = [int(x.strip()) for x in input_pt_str.split(",")]
@@ -2489,8 +5646,22 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 except Exception:
                     pass
 
+            if trends_pt_str:
+                try:
+                    pt = [int(x.strip()) for x in trends_pt_str.split(",")]
+                    if len(pt) == 2:
+                        gui_kv["asset_trends_click"] = pt
+                except Exception:
+                    pass
+
             self._editor.save_gui_kv(gui_kv)
             self._editor.save_pusher_kv(pusher_kv)
+            try:
+                self._strat_asset_name_ocr_confirm.blockSignals(True)
+                self._strat_asset_name_ocr_confirm.setChecked(bool(asset_name_ocr_confirm_enabled))
+                self._strat_asset_name_ocr_confirm.blockSignals(False)
+            except Exception:
+                pass
             self._append_ui_log("[ui] configurações de MetaTrader, Tesseract e Pusher salvas")
         except Exception as e:
             self._append_ui_log(f"[ui] erro ao salvar configurações: {e}")
@@ -2502,21 +5673,60 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._mt5_bridge_path.setText(cfg.gui.mt5_bridge_path or "")
             self._tesseract_path.setText(cfg.gui.tesseract_cmd or "")
             self._mt5_ignore_pings.setChecked(cfg.gui.ignore_pings)
+            broker = str(getattr(cfg.gui, "copy_trader_broker", "iq_option") or "iq_option").strip().lower()
+            idx = self._copy_trader_broker.findData(broker)
+            if idx < 0:
+                idx = self._copy_trader_broker.findData("iq_option")
+            if idx >= 0:
+                self._copy_trader_broker.blockSignals(True)
+                self._copy_trader_broker.setCurrentIndex(idx)
+                self._copy_trader_broker.blockSignals(False)
+            iq_mode = str(getattr(cfg.gui, "iq_asset_mode", "digital") or "digital").strip().lower()
+            idx_mode = self._iq_asset_mode.findData(iq_mode)
+            if idx_mode < 0:
+                idx_mode = self._iq_asset_mode.findData("digital")
+            if idx_mode >= 0:
+                self._iq_asset_mode.blockSignals(True)
+                self._iq_asset_mode.setCurrentIndex(idx_mode)
+                self._iq_asset_mode.blockSignals(False)
             try:
-                self._signal_max_age.setValue(int(getattr(cfg.gui, "signal_max_age_seconds", 20.0) or 20.0))
+                self._signal_max_age.setValue(int(getattr(cfg.gui, "signal_max_age_seconds", 50.0) or 50.0))
             except Exception:
-                self._signal_max_age.setValue(20)
+                self._signal_max_age.setValue(50)
             self._asset_avoid_otc.setChecked(cfg.gui.asset_avoid_otc)
+            self._asset_use_options_flow.blockSignals(True)
+            self._asset_use_options_flow.setChecked(bool(getattr(cfg.gui, "asset_use_options_flow", False)))
+            self._asset_use_options_flow.blockSignals(False)
+            self._asset_name_ocr_confirm_enabled.setChecked(bool(getattr(cfg.gui, "asset_name_ocr_confirm_enabled", False)))
+            try:
+                self._strat_asset_name_ocr_confirm.setChecked(bool(getattr(cfg.gui, "asset_name_ocr_confirm_enabled", False)))
+            except Exception:
+                pass
             
             if cfg.gui.asset_name_roi:
                 self._asset_name_roi_edit.setText(",".join(map(str, cfg.gui.asset_name_roi)))
+            if getattr(cfg.gui, "asset_closed_header_roi", None):
+                self._asset_closed_header_roi_edit.setText(",".join(map(str, cfg.gui.asset_closed_header_roi)))
+            if getattr(cfg.gui, "asset_first_result_roi", None):
+                self._asset_first_result_roi_edit.setText(",".join(map(str, cfg.gui.asset_first_result_roi)))
+            if getattr(cfg.gui, "asset_second_result_roi", None):
+                self._asset_second_result_roi_edit.setText(",".join(map(str, cfg.gui.asset_second_result_roi)))
+            self._refresh_rect_edit(self._expiry_menu_roi_edit, getattr(cfg.gui, "expiry_menu_roi", None))
+            self._refresh_rect_edit(self._expiry_menu_binary_roi_edit, getattr(cfg.gui, "expiry_menu_roi_binary", None))
+            self._refresh_rect_edit(self._expiry_menu_binary_small_roi_edit, getattr(cfg.gui, "expiry_menu_roi_binary_small", None))
             
             if cfg.gui.asset_input_click:
                 self._asset_input_click_edit.setText(f"{cfg.gui.asset_input_click.x},{cfg.gui.asset_input_click.y}")
+            if getattr(cfg.gui, "asset_trends_click", None):
+                self._pt_fields["asset_trends_click"].setText(
+                    f"{cfg.gui.asset_trends_click.x},{cfg.gui.asset_trends_click.y}"
+                )
             
-            # Pusher
-            self._signal_source.setCurrentIndex(1) # Força WebSockets por padrão na UI
-            self._on_signal_source_changed(1)
+            # Recarrega a origem de sinais conforme o estado salvo.
+            pusher_enabled = bool(getattr(getattr(cfg, "api", None), "pusher", None) and getattr(cfg.api.pusher, "enabled", False))
+            self._signal_source.setCurrentIndex(1 if pusher_enabled else 0)
+            self._on_signal_source_changed(self._signal_source.currentIndex())
+            self._update_how_it_works_text()
 
         except Exception as e:
             logger.error("Erro ao atualizar MT5 config na UI: %s", e)
@@ -2525,6 +5735,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         self._logs_tabs = QtWidgets.QTabWidget()
+        self._logs_tabs.setUsesScrollButtons(True)
+        self._logs_tabs.tabBar().setExpanding(False)
+        self._logs_tabs.tabBar().setElideMode(QtCore.Qt.TextElideMode.ElideRight)
         lay.addWidget(self._logs_tabs)
 
         self._log_prices = QtWidgets.QPlainTextEdit()
@@ -2607,8 +5820,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         row.addStretch(1)
         form.addRow("Opções", row)
         lay.addLayout(form)
+        test_btn_row = QtWidgets.QHBoxLayout()
         self._btn_test_run = QtWidgets.QPushButton("Executar teste (arm-vision)")
-        lay.addWidget(self._btn_test_run)
+        self._btn_test_asset_select = QtWidgets.QPushButton("Testar Seleção Completa do Ativo")
+        test_btn_row.addWidget(self._btn_test_run)
+        test_btn_row.addWidget(self._btn_test_asset_select)
+        test_btn_row.addStretch(1)
+        lay.addLayout(test_btn_row)
 
         vis_row = QtWidgets.QHBoxLayout()
         self._btn_vision_snap = QtWidgets.QPushButton("Ver ROI (snapshot)")
@@ -2650,6 +5868,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
         self._btn_test_run.clicked.connect(self._run_asset_open_test)
+        self._btn_test_asset_select.clicked.connect(self._run_full_asset_selection_test)
         self._btn_vision_snap.clicked.connect(self._render_vision_snapshot)
         self._chk_vision_live.stateChanged.connect(self._on_vision_live_toggle)
         self._vision_fps.valueChanged.connect(self._on_vision_live_rate_change)
@@ -2840,6 +6059,69 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._proc_thread = threading.Thread(target=_reader, daemon=True)
         self._proc_thread.start()
 
+    def _run_full_asset_selection_test(self) -> None:
+        if bool(getattr(self, "_asset_selection_test_running", False)):
+            self._append_test_log("[teste] Ja existe um teste de selecao em andamento.")
+            return
+        sym = self._test_symbol.text().strip()
+        if not sym:
+            self._append_test_log("[teste] Informe um simbolo para testar a selecao completa do ativo.")
+            return
+
+        self._asset_selection_test_running = True
+        try:
+            self._test_log.clear()
+        except Exception:
+            pass
+        self._append_test_log(f"[teste] Iniciando selecao completa do ativo para: {sym}")
+
+        def _emit(line: str) -> None:
+            try:
+                QtCore.QMetaObject.invokeMethod(
+                    self,
+                    "_append_test_log",
+                    QtCore.Qt.ConnectionType.QueuedConnection,
+                    QtCore.Q_ARG(str, str(line)),
+                )
+            except Exception:
+                pass
+
+        def _worker() -> None:
+            try:
+                from .config import load_config
+                from .gui_bot import IqOptionGuiBot
+
+                cfg = load_config(self._config_path)
+                bot = IqOptionGuiBot(cfg)
+                ok = bot._open_asset(
+                    sym,
+                    step_delay_seconds=float(self._test_step_delay.value()),
+                    stage_delay_seconds=float(self._test_stage_delay.value()),
+                    debug=bool(self._test_debug.isChecked()),
+                    save_debug_images=True,
+                )
+                status = bot.get_last_open_asset_status()
+                _emit(f"[teste] Resultado final: {'OK' if ok else 'FALHOU'}")
+                _emit(f"[teste] status.ok={status.get('ok')} result={status.get('result')} reason={status.get('reason')}")
+                _emit(f"[teste] simbolo digitado={status.get('symbol_typed')}")
+                _emit(f"[teste] ocr_text={status.get('ocr_text') or '-'}")
+                _emit(f"[teste] ocr_variant={status.get('ocr_variant') or '-'}")
+                _emit(f"[teste] ocr_listed={status.get('ocr_listed')} ocr_empty={status.get('ocr_empty')} ocr_closed={status.get('ocr_closed')}")
+                _emit(f"[teste] active_name={status.get('active_name') or '-'}")
+                debug_images = status.get("ocr_debug_images")
+                if isinstance(debug_images, list):
+                    for dbg_path in debug_images[:12]:
+                        dbg_txt = str(dbg_path or "").strip()
+                        if dbg_txt:
+                            _emit(f"[teste] debug={dbg_txt}")
+            except Exception as e:
+                _emit(f"[teste] Erro ao executar selecao completa do ativo: {e}")
+                logger.exception("Erro no _run_full_asset_selection_test")
+            finally:
+                self._asset_selection_test_running = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     @QtCore.Slot(str)
     def _append_test_log(self, line: str) -> None:
         try:
@@ -2951,10 +6233,26 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                             self._arm_capture_target("timer_p1", None)
                         elif obj in (getattr(self, "_roi_timer_x2", None), getattr(self, "_roi_timer_y2", None)):
                             self._arm_capture_target("timer_p2", None)
+                        elif obj in (getattr(self, "_roi_history_x1", None), getattr(self, "_roi_history_y1", None)):
+                            self._arm_capture_target("history_p1", None)
+                        elif obj in (getattr(self, "_roi_history_x2", None), getattr(self, "_roi_history_y2", None)):
+                            self._arm_capture_target("history_p2", None)
                         elif obj in (getattr(self, "_roi_asset_x1", None), getattr(self, "_roi_asset_y1", None)):
                             self._arm_capture_target("asset_p1", None)
                         elif obj in (getattr(self, "_roi_asset_x2", None), getattr(self, "_roi_asset_y2", None)):
                             self._arm_capture_target("asset_p2", None)
+                        elif obj in (getattr(self, "_roi_closed_header_x1", None), getattr(self, "_roi_closed_header_y1", None)):
+                            self._arm_capture_target("asset_closed_header_p1", None)
+                        elif obj in (getattr(self, "_roi_closed_header_x2", None), getattr(self, "_roi_closed_header_y2", None)):
+                            self._arm_capture_target("asset_closed_header_p2", None)
+                        elif obj in (getattr(self, "_roi_first_result_x1", None), getattr(self, "_roi_first_result_y1", None)):
+                            self._arm_capture_target("asset_first_result_p1", None)
+                        elif obj in (getattr(self, "_roi_first_result_x2", None), getattr(self, "_roi_first_result_y2", None)):
+                            self._arm_capture_target("asset_first_result_p2", None)
+                        elif obj in (getattr(self, "_roi_second_result_x1", None), getattr(self, "_roi_second_result_y1", None)):
+                            self._arm_capture_target("asset_second_result_p1", None)
+                        elif obj in (getattr(self, "_roi_second_result_x2", None), getattr(self, "_roi_second_result_y2", None)):
+                            self._arm_capture_target("asset_second_result_p2", None)
                         elif obj in (getattr(self, "_roi_sidebar_x1", None), getattr(self, "_roi_sidebar_y1", None)):
                             self._arm_capture_target("sidebar_p1", None)
                         elif obj in (getattr(self, "_roi_sidebar_x2", None), getattr(self, "_roi_sidebar_y2", None)):
@@ -2963,14 +6261,94 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                             self._arm_capture_target("expiry_menu_p1", None)
                         elif obj in (getattr(self, "_roi_expiry_menu_x2", None), getattr(self, "_roi_expiry_menu_y2", None)):
                             self._arm_capture_target("expiry_menu_p2", None)
+                        elif obj in (getattr(self, "_roi_expiry_menu_binary_x1", None), getattr(self, "_roi_expiry_menu_binary_y1", None)):
+                            self._arm_capture_target("expiry_menu_binary_p1", None)
+                        elif obj in (getattr(self, "_roi_expiry_menu_binary_x2", None), getattr(self, "_roi_expiry_menu_binary_y2", None)):
+                            self._arm_capture_target("expiry_menu_binary_p2", None)
+                        elif obj in (getattr(self, "_roi_expiry_menu_binary_small_x1", None), getattr(self, "_roi_expiry_menu_binary_small_y1", None)):
+                            self._arm_capture_target("expiry_menu_binary_small_p1", None)
+                        elif obj in (getattr(self, "_roi_expiry_menu_binary_small_x2", None), getattr(self, "_roi_expiry_menu_binary_small_y2", None)):
+                            self._arm_capture_target("expiry_menu_binary_small_p2", None)
+                        elif obj in (getattr(self, "_puma_chart_x1", None), getattr(self, "_puma_chart_y1", None)):
+                            self._arm_capture_target("puma_chart_p1", None)
+                        elif obj in (getattr(self, "_puma_chart_x2", None), getattr(self, "_puma_chart_y2", None)):
+                            self._arm_capture_target("puma_chart_p2", None)
+                        elif obj in (getattr(self, "_puma_asset_first_result_x1", None), getattr(self, "_puma_asset_first_result_y1", None)):
+                            self._arm_capture_target("puma_asset_first_result_p1", None)
+                        elif obj in (getattr(self, "_puma_asset_first_result_x2", None), getattr(self, "_puma_asset_first_result_y2", None)):
+                            self._arm_capture_target("puma_asset_first_result_p2", None)
+                        elif obj in (getattr(self, "_puma_asset_closed_x1", None), getattr(self, "_puma_asset_closed_y1", None)):
+                            self._arm_capture_target("puma_asset_closed_p1", None)
+                        elif obj in (getattr(self, "_puma_asset_closed_x2", None), getattr(self, "_puma_asset_closed_y2", None)):
+                            self._arm_capture_target("puma_asset_closed_p2", None)
+                        elif obj in (getattr(self, "_puma_expiry_menu_x1", None), getattr(self, "_puma_expiry_menu_y1", None)):
+                            self._arm_capture_target("puma_expiry_menu_p1", None)
+                        elif obj in (getattr(self, "_puma_expiry_menu_x2", None), getattr(self, "_puma_expiry_menu_y2", None)):
+                            self._arm_capture_target("puma_expiry_menu_p2", None)
+                        elif obj in (getattr(self, "_puma_timer_x1", None), getattr(self, "_puma_timer_y1", None)):
+                            self._arm_capture_target("puma_timer_p1", None)
+                        elif obj in (getattr(self, "_puma_timer_x2", None), getattr(self, "_puma_timer_y2", None)):
+                            self._arm_capture_target("puma_timer_p2", None)
+                        elif obj in (getattr(self, "_puma_history_x1", None), getattr(self, "_puma_history_y1", None)):
+                            self._arm_capture_target("puma_history_p1", None)
+                        elif obj in (getattr(self, "_puma_history_x2", None), getattr(self, "_puma_history_y2", None)):
+                            self._arm_capture_target("puma_history_p2", None)
+                        elif obj in (getattr(self, "_quotex_name_x1", None), getattr(self, "_quotex_name_y1", None)):
+                            self._arm_capture_target("quotex_name_p1", None)
+                        elif obj in (getattr(self, "_quotex_name_x2", None), getattr(self, "_quotex_name_y2", None)):
+                            self._arm_capture_target("quotex_name_p2", None)
+                        elif obj in (getattr(self, "_quotex_payout_x1", None), getattr(self, "_quotex_payout_y1", None)):
+                            self._arm_capture_target("quotex_payout_p1", None)
+                        elif obj in (getattr(self, "_quotex_payout_x2", None), getattr(self, "_quotex_payout_y2", None)):
+                            self._arm_capture_target("quotex_payout_p2", None)
+                        elif obj in (getattr(self, "_quotex_history_x1", None), getattr(self, "_quotex_history_y1", None)):
+                            self._arm_capture_target("quotex_history_p1", None)
+                        elif obj in (getattr(self, "_quotex_history_x2", None), getattr(self, "_quotex_history_y2", None)):
+                            self._arm_capture_target("quotex_history_p2", None)
+                        elif obj in (getattr(self, "_quotex_timer_x1", None), getattr(self, "_quotex_timer_y1", None)):
+                            self._arm_capture_target("quotex_timer_p1", None)
+                        elif obj in (getattr(self, "_quotex_timer_x2", None), getattr(self, "_quotex_timer_y2", None)):
+                            self._arm_capture_target("quotex_timer_p2", None)
                         elif obj is self._roi_edit:
                             self._arm_capture_target("roi", None)
                         elif obj is self._grid_roi_edit:
                             self._arm_capture_target("grid_roi", None)
                         elif obj is self._timer_roi_edit:
                             self._arm_capture_target("timer_roi", None)
+                        elif obj is self._history_roi_edit:
+                            self._arm_capture_target("history_roi", None)
+                        elif hasattr(self, "_asset_closed_header_roi_edit") and obj is self._asset_closed_header_roi_edit:
+                            self._arm_capture_target("asset_closed_header_roi", None)
+                        elif hasattr(self, "_asset_first_result_roi_edit") and obj is self._asset_first_result_roi_edit:
+                            self._arm_capture_target("asset_first_result_roi", None)
+                        elif hasattr(self, "_asset_second_result_roi_edit") and obj is self._asset_second_result_roi_edit:
+                            self._arm_capture_target("asset_second_result_roi", None)
                         elif hasattr(self, "_expiry_menu_roi_edit") and obj is self._expiry_menu_roi_edit:
                             self._arm_capture_target("expiry_menu_roi", None)
+                        elif hasattr(self, "_expiry_menu_binary_roi_edit") and obj is self._expiry_menu_binary_roi_edit:
+                            self._arm_capture_target("expiry_menu_binary_roi", None)
+                        elif hasattr(self, "_expiry_menu_binary_small_roi_edit") and obj is self._expiry_menu_binary_small_roi_edit:
+                            self._arm_capture_target("expiry_menu_binary_small_roi", None)
+                        elif hasattr(self, "_puma_chart_roi_edit") and obj is self._puma_chart_roi_edit:
+                            self._arm_capture_target("puma_chart_roi", None)
+                        elif hasattr(self, "_puma_asset_first_result_roi_edit") and obj is self._puma_asset_first_result_roi_edit:
+                            self._arm_capture_target("puma_asset_first_result_roi", None)
+                        elif hasattr(self, "_puma_asset_closed_roi_edit") and obj is self._puma_asset_closed_roi_edit:
+                            self._arm_capture_target("puma_asset_closed_roi", None)
+                        elif hasattr(self, "_puma_expiry_menu_roi_edit") and obj is self._puma_expiry_menu_roi_edit:
+                            self._arm_capture_target("puma_expiry_menu_roi", None)
+                        elif hasattr(self, "_puma_timer_roi_edit") and obj is self._puma_timer_roi_edit:
+                            self._arm_capture_target("puma_timer_roi", None)
+                        elif hasattr(self, "_puma_history_roi_edit") and obj is self._puma_history_roi_edit:
+                            self._arm_capture_target("puma_history_roi", None)
+                        elif hasattr(self, "_quotex_name_roi_edit") and obj is self._quotex_name_roi_edit:
+                            self._arm_capture_target("quotex_name_roi", None)
+                        elif hasattr(self, "_quotex_payout_roi_edit") and obj is self._quotex_payout_roi_edit:
+                            self._arm_capture_target("quotex_payout_roi", None)
+                        elif hasattr(self, "_quotex_history_roi_edit") and obj is self._quotex_history_roi_edit:
+                            self._arm_capture_target("quotex_history_roi", None)
+                        elif hasattr(self, "_quotex_timer_roi_edit") and obj is self._quotex_timer_roi_edit:
+                            self._arm_capture_target("quotex_timer_roi", None)
                         elif obj is self._grid_midx_edit:
                             self._arm_capture_target("grid_midx", None)
                         elif obj is self._grid_midy_edit:
@@ -2984,6 +6362,16 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                                 if obj is ed:
                                     self._arm_capture_target("grid_base", k)
                                     break
+                            if hasattr(self, "_puma_pt_fields"):
+                                for k, ed in self._puma_pt_fields.items():
+                                    if obj is ed:
+                                        self._arm_capture_target("puma_pt", k)
+                                        break
+                            if hasattr(self, "_quotex_pt_fields"):
+                                for k, ed in self._quotex_pt_fields.items():
+                                    if obj is ed:
+                                        self._arm_capture_target("quotex_pt", k)
+                                        break
                     except Exception:
                         pass
                     try:
@@ -3001,8 +6389,56 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 elif obj is self._timer_roi_edit:
                     self._arm_capture_target("timer_roi", None)
                     self._timer_roi_stage = 0
+                elif obj is self._history_roi_edit:
+                    self._arm_capture_target("history_roi", None)
+                    self._history_roi_stage = 0
+                elif hasattr(self, "_asset_closed_header_roi_edit") and obj is self._asset_closed_header_roi_edit:
+                    self._arm_capture_target("asset_closed_header_roi", None)
+                    self._asset_closed_header_roi_stage = 0
+                elif hasattr(self, "_asset_first_result_roi_edit") and obj is self._asset_first_result_roi_edit:
+                    self._arm_capture_target("asset_first_result_roi", None)
+                    self._asset_first_result_roi_stage = 0
+                elif hasattr(self, "_asset_second_result_roi_edit") and obj is self._asset_second_result_roi_edit:
+                    self._arm_capture_target("asset_second_result_roi", None)
+                    self._asset_second_result_roi_stage = 0
                 elif hasattr(self, "_expiry_menu_roi_edit") and obj is self._expiry_menu_roi_edit:
                     self._arm_capture_target("expiry_menu_roi", None)
+                elif hasattr(self, "_expiry_menu_binary_roi_edit") and obj is self._expiry_menu_binary_roi_edit:
+                    self._arm_capture_target("expiry_menu_binary_roi", None)
+                    self._expiry_menu_binary_roi_stage = 0
+                elif hasattr(self, "_expiry_menu_binary_small_roi_edit") and obj is self._expiry_menu_binary_small_roi_edit:
+                    self._arm_capture_target("expiry_menu_binary_small_roi", None)
+                    self._expiry_menu_binary_small_roi_stage = 0
+                elif hasattr(self, "_puma_chart_roi_edit") and obj is self._puma_chart_roi_edit:
+                    self._arm_capture_target("puma_chart_roi", None)
+                    self._puma_chart_roi_stage = 0
+                elif hasattr(self, "_puma_asset_first_result_roi_edit") and obj is self._puma_asset_first_result_roi_edit:
+                    self._arm_capture_target("puma_asset_first_result_roi", None)
+                    self._puma_asset_first_result_roi_stage = 0
+                elif hasattr(self, "_puma_asset_closed_roi_edit") and obj is self._puma_asset_closed_roi_edit:
+                    self._arm_capture_target("puma_asset_closed_roi", None)
+                    self._puma_asset_closed_roi_stage = 0
+                elif hasattr(self, "_puma_expiry_menu_roi_edit") and obj is self._puma_expiry_menu_roi_edit:
+                    self._arm_capture_target("puma_expiry_menu_roi", None)
+                    self._puma_expiry_menu_roi_stage = 0
+                elif hasattr(self, "_puma_timer_roi_edit") and obj is self._puma_timer_roi_edit:
+                    self._arm_capture_target("puma_timer_roi", None)
+                    self._puma_timer_roi_stage = 0
+                elif hasattr(self, "_puma_history_roi_edit") and obj is self._puma_history_roi_edit:
+                    self._arm_capture_target("puma_history_roi", None)
+                    self._puma_history_roi_stage = 0
+                elif hasattr(self, "_quotex_name_roi_edit") and obj is self._quotex_name_roi_edit:
+                    self._arm_capture_target("quotex_name_roi", None)
+                    self._quotex_name_roi_stage = 0
+                elif hasattr(self, "_quotex_payout_roi_edit") and obj is self._quotex_payout_roi_edit:
+                    self._arm_capture_target("quotex_payout_roi", None)
+                    self._quotex_payout_roi_stage = 0
+                elif hasattr(self, "_quotex_history_roi_edit") and obj is self._quotex_history_roi_edit:
+                    self._arm_capture_target("quotex_history_roi", None)
+                    self._quotex_history_roi_stage = 0
+                elif hasattr(self, "_quotex_timer_roi_edit") and obj is self._quotex_timer_roi_edit:
+                    self._arm_capture_target("quotex_timer_roi", None)
+                    self._quotex_timer_roi_stage = 0
                 elif obj is self._grid_midx_edit:
                     self._arm_capture_target("grid_midx", None)
                 elif obj is self._grid_midy_edit:
@@ -3016,6 +6452,16 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                         if obj is ed:
                             self._arm_capture_target("grid_base", k)
                             break
+                    if hasattr(self, "_puma_pt_fields"):
+                        for k, ed in self._puma_pt_fields.items():
+                            if obj is ed:
+                                self._arm_capture_target("puma_pt", k)
+                                break
+                    if hasattr(self, "_quotex_pt_fields"):
+                        for k, ed in self._quotex_pt_fields.items():
+                            if obj is ed:
+                                self._arm_capture_target("quotex_pt", k)
+                                break
         except Exception:
             pass
         return super().eventFilter(obj, event)
@@ -3147,6 +6593,14 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
 
+    def _capture_broker_hint_for_kind(self, kind: str) -> str:
+        kind_norm = str(kind or "").strip().lower()
+        if kind_norm.startswith("puma_"):
+            return self._broker_window_hint("puma")
+        if kind_norm.startswith("quotex_"):
+            return self._broker_window_hint("quotex")
+        return self._broker_window_hint("iq_option")
+
     @QtCore.Slot()
     def _on_balloon_hotkey(self) -> None:
         now = time.monotonic()
@@ -3168,7 +6622,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         x, y = get_cursor_pos()
         try:
             from .win_input import find_window_rect
-            rect = find_window_rect("iq option")
+            rect = find_window_rect(self._capture_broker_hint_for_kind(self._capture_target_kind or ""))
         except Exception:
             rect = None
         if rect:
@@ -3210,6 +6664,20 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
             return
+        if kind == "history_p1":
+            try:
+                self._roi_history_x1.setText(str(int(x)))
+                self._roi_history_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "history_p2":
+            try:
+                self._roi_history_x2.setText(str(int(x)))
+                self._roi_history_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
         if kind == "asset_p1":
             try:
                 self._roi_asset_x1.setText(str(int(x)))
@@ -3221,6 +6689,48 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             try:
                 self._roi_asset_x2.setText(str(int(x)))
                 self._roi_asset_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "asset_closed_header_p1":
+            try:
+                self._roi_closed_header_x1.setText(str(int(x)))
+                self._roi_closed_header_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "asset_closed_header_p2":
+            try:
+                self._roi_closed_header_x2.setText(str(int(x)))
+                self._roi_closed_header_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "asset_first_result_p1":
+            try:
+                self._roi_first_result_x1.setText(str(int(x)))
+                self._roi_first_result_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "asset_first_result_p2":
+            try:
+                self._roi_first_result_x2.setText(str(int(x)))
+                self._roi_first_result_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "asset_second_result_p1":
+            try:
+                self._roi_second_result_x1.setText(str(int(x)))
+                self._roi_second_result_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "asset_second_result_p2":
+            try:
+                self._roi_second_result_x2.setText(str(int(x)))
+                self._roi_second_result_y2.setText(str(int(y)))
             except Exception:
                 pass
             return
@@ -3252,12 +6762,148 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
             return
+        if kind == "expiry_menu_binary_p1":
+            try:
+                self._roi_expiry_menu_binary_x1.setText(str(int(x)))
+                self._roi_expiry_menu_binary_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "expiry_menu_binary_p2":
+            try:
+                self._roi_expiry_menu_binary_x2.setText(str(int(x)))
+                self._roi_expiry_menu_binary_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "expiry_menu_binary_small_p1":
+            try:
+                self._roi_expiry_menu_binary_small_x1.setText(str(int(x)))
+                self._roi_expiry_menu_binary_small_y1.setText(str(int(y)))
+            except Exception:
+                pass
+            return
+        if kind == "expiry_menu_binary_small_p2":
+            try:
+                self._roi_expiry_menu_binary_small_x2.setText(str(int(x)))
+                self._roi_expiry_menu_binary_small_y2.setText(str(int(y)))
+            except Exception:
+                pass
+            return
 
         if kind == "pt" and key in self._pt_fields:
             self._pt_fields[str(key)].setText(f"{int(x)},{int(y)}")
             return
         if kind == "grid_base" and key in self._grid_base_fields:
             self._grid_base_fields[str(key)].setText(f"{int(x)},{int(y)}")
+            return
+        if kind == "puma_pt" and hasattr(self, "_puma_pt_fields") and key in self._puma_pt_fields:
+            self._puma_pt_fields[str(key)].setText(f"{int(x)},{int(y)}")
+            return
+        if kind == "quotex_pt" and hasattr(self, "_quotex_pt_fields") and key in self._quotex_pt_fields:
+            self._quotex_pt_fields[str(key)].setText(f"{int(x)},{int(y)}")
+            return
+        if kind == "puma_chart_p1":
+            self._puma_chart_x1.setText(str(int(x)))
+            self._puma_chart_y1.setText(str(int(y)))
+            return
+        if kind == "puma_chart_p2":
+            self._puma_chart_x2.setText(str(int(x)))
+            self._puma_chart_y2.setText(str(int(y)))
+            return
+        if kind == "puma_asset_first_result_p1":
+            self._puma_asset_first_result_x1.setText(str(int(x)))
+            self._puma_asset_first_result_y1.setText(str(int(y)))
+            return
+        if kind == "puma_asset_first_result_p2":
+            self._puma_asset_first_result_x2.setText(str(int(x)))
+            self._puma_asset_first_result_y2.setText(str(int(y)))
+            return
+        if kind == "puma_asset_closed_p1":
+            self._puma_asset_closed_x1.setText(str(int(x)))
+            self._puma_asset_closed_y1.setText(str(int(y)))
+            return
+        if kind == "puma_asset_closed_p2":
+            self._puma_asset_closed_x2.setText(str(int(x)))
+            self._puma_asset_closed_y2.setText(str(int(y)))
+            return
+        if kind == "puma_asset_closed_roi":
+            st = int(getattr(self, "_puma_asset_closed_roi_stage", 0) or 0)
+            if st == 0:
+                self._puma_asset_closed_x1.setText(str(int(x)))
+                self._puma_asset_closed_y1.setText(str(int(y)))
+                self._puma_asset_closed_roi_stage = 1
+            else:
+                self._puma_asset_closed_x2.setText(str(int(x)))
+                self._puma_asset_closed_y2.setText(str(int(y)))
+                self._puma_asset_closed_roi_stage = 0
+                try:
+                    self._calc_roi_edit_from_corners(
+                        self._puma_asset_closed_x1,
+                        self._puma_asset_closed_y1,
+                        self._puma_asset_closed_x2,
+                        self._puma_asset_closed_y2,
+                        self._puma_asset_closed_roi_edit,
+                        "ROI texto fechado PUMA",
+                    )
+                except Exception:
+                    pass
+            return
+        if kind == "puma_expiry_menu_p1":
+            self._puma_expiry_menu_x1.setText(str(int(x)))
+            self._puma_expiry_menu_y1.setText(str(int(y)))
+            return
+        if kind == "puma_expiry_menu_p2":
+            self._puma_expiry_menu_x2.setText(str(int(x)))
+            self._puma_expiry_menu_y2.setText(str(int(y)))
+            return
+        if kind == "puma_timer_p1":
+            self._puma_timer_x1.setText(str(int(x)))
+            self._puma_timer_y1.setText(str(int(y)))
+            return
+        if kind == "puma_timer_p2":
+            self._puma_timer_x2.setText(str(int(x)))
+            self._puma_timer_y2.setText(str(int(y)))
+            return
+        if kind == "puma_history_p1":
+            self._puma_history_x1.setText(str(int(x)))
+            self._puma_history_y1.setText(str(int(y)))
+            return
+        if kind == "puma_history_p2":
+            self._puma_history_x2.setText(str(int(x)))
+            self._puma_history_y2.setText(str(int(y)))
+            return
+        if kind == "quotex_name_p1":
+            self._quotex_name_x1.setText(str(int(x)))
+            self._quotex_name_y1.setText(str(int(y)))
+            return
+        if kind == "quotex_name_p2":
+            self._quotex_name_x2.setText(str(int(x)))
+            self._quotex_name_y2.setText(str(int(y)))
+            return
+        if kind == "quotex_payout_p1":
+            self._quotex_payout_x1.setText(str(int(x)))
+            self._quotex_payout_y1.setText(str(int(y)))
+            return
+        if kind == "quotex_payout_p2":
+            self._quotex_payout_x2.setText(str(int(x)))
+            self._quotex_payout_y2.setText(str(int(y)))
+            return
+        if kind == "quotex_history_p1":
+            self._quotex_history_x1.setText(str(int(x)))
+            self._quotex_history_y1.setText(str(int(y)))
+            return
+        if kind == "quotex_history_p2":
+            self._quotex_history_x2.setText(str(int(x)))
+            self._quotex_history_y2.setText(str(int(y)))
+            return
+        if kind == "quotex_timer_p1":
+            self._quotex_timer_x1.setText(str(int(x)))
+            self._quotex_timer_y1.setText(str(int(y)))
+            return
+        if kind == "quotex_timer_p2":
+            self._quotex_timer_x2.setText(str(int(x)))
+            self._quotex_timer_y2.setText(str(int(y)))
             return
         if kind == "grid_midx":
             self._capture_grid_midx()
@@ -3298,6 +6944,71 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._update_timer_roi_text_from_points()
             self._timer_roi_stage = 0
             return
+        if kind == "history_roi":
+            if int(getattr(self, "_history_roi_stage", 0) or 0) == 0:
+                self._roi_history_x1.setText(str(int(x)))
+                self._roi_history_y1.setText(str(int(y)))
+                self._history_roi_stage = 1
+                return
+            self._roi_history_x2.setText(str(int(x)))
+            self._roi_history_y2.setText(str(int(y)))
+            self._history_roi_stage = 0
+            self._calc_history_roi()
+            return
+        if kind == "asset_first_result_roi":
+            if int(getattr(self, "_asset_first_result_roi_stage", 0) or 0) == 0:
+                self._roi_first_result_x1.setText(str(int(x)))
+                self._roi_first_result_y1.setText(str(int(y)))
+                self._asset_first_result_roi_stage = 1
+                return
+            self._roi_first_result_x2.setText(str(int(x)))
+            self._roi_first_result_y2.setText(str(int(y)))
+            self._asset_first_result_roi_stage = 0
+            self._calc_roi_edit_from_corners(
+                self._roi_first_result_x1,
+                self._roi_first_result_y1,
+                self._roi_first_result_x2,
+                self._roi_first_result_y2,
+                self._asset_first_result_roi_edit,
+                "ROI primeiro resultado IQ",
+            )
+            return
+        if kind == "asset_closed_header_roi":
+            if int(getattr(self, "_asset_closed_header_roi_stage", 0) or 0) == 0:
+                self._roi_closed_header_x1.setText(str(int(x)))
+                self._roi_closed_header_y1.setText(str(int(y)))
+                self._asset_closed_header_roi_stage = 1
+                return
+            self._roi_closed_header_x2.setText(str(int(x)))
+            self._roi_closed_header_y2.setText(str(int(y)))
+            self._asset_closed_header_roi_stage = 0
+            self._calc_roi_edit_from_corners(
+                self._roi_closed_header_x1,
+                self._roi_closed_header_y1,
+                self._roi_closed_header_x2,
+                self._roi_closed_header_y2,
+                self._asset_closed_header_roi_edit,
+                "ROI fechado superior IQ",
+            )
+            return
+        if kind == "asset_second_result_roi":
+            if int(getattr(self, "_asset_second_result_roi_stage", 0) or 0) == 0:
+                self._roi_second_result_x1.setText(str(int(x)))
+                self._roi_second_result_y1.setText(str(int(y)))
+                self._asset_second_result_roi_stage = 1
+                return
+            self._roi_second_result_x2.setText(str(int(x)))
+            self._roi_second_result_y2.setText(str(int(y)))
+            self._asset_second_result_roi_stage = 0
+            self._calc_roi_edit_from_corners(
+                self._roi_second_result_x1,
+                self._roi_second_result_y1,
+                self._roi_second_result_x2,
+                self._roi_second_result_y2,
+                self._asset_second_result_roi_edit,
+                "ROI segundo resultado IQ",
+            )
+            return
         if kind == "expiry_menu_roi":
             try:
                 if not hasattr(self, "_expiry_menu_roi_edit"):
@@ -3322,6 +7033,190 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 self._expiry_menu_roi_stage = 0
             except Exception:
                 pass
+            return
+        if kind == "expiry_menu_binary_roi":
+            try:
+                if not hasattr(self, "_expiry_menu_binary_roi_edit"):
+                    return
+                if int(getattr(self, "_expiry_menu_binary_roi_stage", 0) or 0) == 0:
+                    self._expiry_menu_binary_roi_tl = (int(x), int(y))
+                    self._append_ui_log(f"[ui] expiry menu binaria ROI sup esq = {self._expiry_menu_binary_roi_tl}")
+                    self._expiry_menu_binary_roi_stage = 1
+                    return
+                self._expiry_menu_binary_roi_br = (int(x), int(y))
+                self._append_ui_log(f"[ui] expiry menu binaria ROI inf dir = {self._expiry_menu_binary_roi_br}")
+                try:
+                    x1, y1 = self._expiry_menu_binary_roi_tl
+                    x2, y2 = self._expiry_menu_binary_roi_br
+                    rx = min(int(x1), int(x2))
+                    ry = min(int(y1), int(y2))
+                    w = abs(int(x2) - int(x1))
+                    h = abs(int(y2) - int(y1))
+                    self._expiry_menu_binary_roi_edit.setText(f"{rx},{ry},{w},{h}")
+                except Exception:
+                    pass
+                self._expiry_menu_binary_roi_stage = 0
+            except Exception:
+                pass
+            return
+        if kind == "expiry_menu_binary_small_roi":
+            try:
+                if not hasattr(self, "_expiry_menu_binary_small_roi_edit"):
+                    return
+                if int(getattr(self, "_expiry_menu_binary_small_roi_stage", 0) or 0) == 0:
+                    self._expiry_menu_binary_small_roi_tl = (int(x), int(y))
+                    self._append_ui_log(f"[ui] expiry menu binaria menor ROI sup esq = {self._expiry_menu_binary_small_roi_tl}")
+                    self._expiry_menu_binary_small_roi_stage = 1
+                    return
+                self._expiry_menu_binary_small_roi_br = (int(x), int(y))
+                self._append_ui_log(f"[ui] expiry menu binaria menor ROI inf dir = {self._expiry_menu_binary_small_roi_br}")
+                try:
+                    x1, y1 = self._expiry_menu_binary_small_roi_tl
+                    x2, y2 = self._expiry_menu_binary_small_roi_br
+                    rx = min(int(x1), int(x2))
+                    ry = min(int(y1), int(y2))
+                    w = abs(int(x2) - int(x1))
+                    h = abs(int(y2) - int(y1))
+                    self._expiry_menu_binary_small_roi_edit.setText(f"{rx},{ry},{w},{h}")
+                except Exception:
+                    pass
+                self._expiry_menu_binary_small_roi_stage = 0
+            except Exception:
+                pass
+            return
+        if kind == "puma_chart_roi":
+            if int(getattr(self, "_puma_chart_roi_stage", 0) or 0) == 0:
+                self._puma_chart_x1.setText(str(int(x)))
+                self._puma_chart_y1.setText(str(int(y)))
+                self._puma_chart_roi_stage = 1
+                return
+            self._puma_chart_x2.setText(str(int(x)))
+            self._puma_chart_y2.setText(str(int(y)))
+            self._puma_chart_roi_stage = 0
+            self._calc_roi_edit_from_corners(self._puma_chart_x1, self._puma_chart_y1, self._puma_chart_x2, self._puma_chart_y2, self._puma_chart_roi_edit, "ROI gráfico PUMA")
+            return
+        if kind == "puma_asset_first_result_roi":
+            if int(getattr(self, "_puma_asset_first_result_roi_stage", 0) or 0) == 0:
+                self._puma_asset_first_result_x1.setText(str(int(x)))
+                self._puma_asset_first_result_y1.setText(str(int(y)))
+                self._puma_asset_first_result_roi_stage = 1
+                return
+            self._puma_asset_first_result_x2.setText(str(int(x)))
+            self._puma_asset_first_result_y2.setText(str(int(y)))
+            self._puma_asset_first_result_roi_stage = 0
+            self._calc_roi_edit_from_corners(
+                self._puma_asset_first_result_x1,
+                self._puma_asset_first_result_y1,
+                self._puma_asset_first_result_x2,
+                self._puma_asset_first_result_y2,
+                self._puma_asset_first_result_roi_edit,
+                "ROI primeiro resultado PUMA",
+            )
+            return
+        if kind == "puma_expiry_menu_roi":
+            if int(getattr(self, "_puma_expiry_menu_roi_stage", 0) or 0) == 0:
+                self._puma_expiry_menu_x1.setText(str(int(x)))
+                self._puma_expiry_menu_y1.setText(str(int(y)))
+                self._puma_expiry_menu_roi_stage = 1
+                return
+            self._puma_expiry_menu_x2.setText(str(int(x)))
+            self._puma_expiry_menu_y2.setText(str(int(y)))
+            self._puma_expiry_menu_roi_stage = 0
+            self._calc_roi_edit_from_corners(self._puma_expiry_menu_x1, self._puma_expiry_menu_y1, self._puma_expiry_menu_x2, self._puma_expiry_menu_y2, self._puma_expiry_menu_roi_edit, "ROI menu tempo PUMA")
+            return
+        if kind == "puma_timer_roi":
+            if int(getattr(self, "_puma_timer_roi_stage", 0) or 0) == 0:
+                self._puma_timer_x1.setText(str(int(x)))
+                self._puma_timer_y1.setText(str(int(y)))
+                self._puma_timer_roi_stage = 1
+                return
+            self._puma_timer_x2.setText(str(int(x)))
+            self._puma_timer_y2.setText(str(int(y)))
+            self._puma_timer_roi_stage = 0
+            self._calc_roi_edit_from_corners(self._puma_timer_x1, self._puma_timer_y1, self._puma_timer_x2, self._puma_timer_y2, self._puma_timer_roi_edit, "ROI cronômetro PUMA")
+            return
+        if kind == "puma_history_roi":
+            if int(getattr(self, "_puma_history_roi_stage", 0) or 0) == 0:
+                self._puma_history_x1.setText(str(int(x)))
+                self._puma_history_y1.setText(str(int(y)))
+                self._puma_history_roi_stage = 1
+                return
+            self._puma_history_x2.setText(str(int(x)))
+            self._puma_history_y2.setText(str(int(y)))
+            self._puma_history_roi_stage = 0
+            self._calc_roi_edit_from_corners(self._puma_history_x1, self._puma_history_y1, self._puma_history_x2, self._puma_history_y2, self._puma_history_roi_edit, "ROI histórico PUMA")
+            return
+        if kind == "quotex_name_roi":
+            if int(getattr(self, "_quotex_name_roi_stage", 0) or 0) == 0:
+                self._quotex_name_x1.setText(str(int(x)))
+                self._quotex_name_y1.setText(str(int(y)))
+                self._quotex_name_roi_stage = 1
+                return
+            self._quotex_name_x2.setText(str(int(x)))
+            self._quotex_name_y2.setText(str(int(y)))
+            self._quotex_name_roi_stage = 0
+            self._calc_roi_edit_from_corners(
+                self._quotex_name_x1,
+                self._quotex_name_y1,
+                self._quotex_name_x2,
+                self._quotex_name_y2,
+                self._quotex_name_roi_edit,
+                "ROI nome 1o resultado QUOTEX",
+            )
+            return
+        if kind == "quotex_payout_roi":
+            if int(getattr(self, "_quotex_payout_roi_stage", 0) or 0) == 0:
+                self._quotex_payout_x1.setText(str(int(x)))
+                self._quotex_payout_y1.setText(str(int(y)))
+                self._quotex_payout_roi_stage = 1
+                return
+            self._quotex_payout_x2.setText(str(int(x)))
+            self._quotex_payout_y2.setText(str(int(y)))
+            self._quotex_payout_roi_stage = 0
+            self._calc_roi_edit_from_corners(
+                self._quotex_payout_x1,
+                self._quotex_payout_y1,
+                self._quotex_payout_x2,
+                self._quotex_payout_y2,
+                self._quotex_payout_roi_edit,
+                "ROI payout 1o resultado QUOTEX",
+            )
+            return
+        if kind == "quotex_history_roi":
+            if int(getattr(self, "_quotex_history_roi_stage", 0) or 0) == 0:
+                self._quotex_history_x1.setText(str(int(x)))
+                self._quotex_history_y1.setText(str(int(y)))
+                self._quotex_history_roi_stage = 1
+                return
+            self._quotex_history_x2.setText(str(int(x)))
+            self._quotex_history_y2.setText(str(int(y)))
+            self._quotex_history_roi_stage = 0
+            self._calc_roi_edit_from_corners(
+                self._quotex_history_x1,
+                self._quotex_history_y1,
+                self._quotex_history_x2,
+                self._quotex_history_y2,
+                self._quotex_history_roi_edit,
+                "ROI histórico QUOTEX",
+            )
+            return
+        if kind == "quotex_timer_roi":
+            if int(getattr(self, "_quotex_timer_roi_stage", 0) or 0) == 0:
+                self._quotex_timer_x1.setText(str(int(x)))
+                self._quotex_timer_y1.setText(str(int(y)))
+                self._quotex_timer_roi_stage = 1
+                return
+            self._quotex_timer_x2.setText(str(int(x)))
+            self._quotex_timer_y2.setText(str(int(y)))
+            self._quotex_timer_roi_stage = 0
+            self._calc_roi_edit_from_corners(
+                self._quotex_timer_x1,
+                self._quotex_timer_y1,
+                self._quotex_timer_x2,
+                self._quotex_timer_y2,
+                self._quotex_timer_roi_edit,
+                "ROI cronômetro QUOTEX",
+            )
             return
 
     def _tick_cursor(self) -> None:
@@ -4034,9 +7929,16 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._tesseract_path.setText(str(gui_cfg.tesseract_cmd or ""))
             self._mt5_ignore_pings.setChecked(bool(gui_cfg.ignore_pings))
             self._asset_avoid_otc.setChecked(bool(gui_cfg.asset_avoid_otc))
+            self._asset_use_options_flow.blockSignals(True)
+            self._asset_use_options_flow.setChecked(bool(getattr(gui_cfg, "asset_use_options_flow", False)))
+            self._asset_use_options_flow.blockSignals(False)
             roi = gui_cfg.asset_name_roi
             if isinstance(roi, list) and len(roi) == 4:
                 self._asset_name_roi_edit.setText(",".join(map(str, roi)))
+            self._asset_name_ocr_confirm_enabled.setChecked(bool(getattr(gui_cfg, "asset_name_ocr_confirm_enabled", False)))
+            first_result_roi = getattr(gui_cfg, "asset_first_result_roi", None)
+            if isinstance(first_result_roi, list) and len(first_result_roi) == 4:
+                self._asset_first_result_roi_edit.setText(",".join(map(str, first_result_roi)))
             
             input_pt = gui_cfg.asset_input_click
             if isinstance(input_pt, list) and len(input_pt) == 2:
@@ -4360,3 +8262,15 @@ def run_ui(config_path: str) -> int:
             pass
     w.show()
     return int(app.exec())
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(argv if argv is not None else sys.argv[1:])
+    config_path = str(args[0]).strip() if args else "config.toml"
+    if not config_path:
+        config_path = "config.toml"
+    return run_ui(config_path)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

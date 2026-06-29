@@ -1,0 +1,5 @@
+(Transcrito por TurboScribe. Atualize para Ilimitado para remover esta mensagem.)
+
+Veja só, essa gestão aí, ela é baseada na mão de soro, então veja só, o robô, ele tenta, ele vai fazer a primeira entrada de R$100,00, vamos contar que ele acertou, ele vai tentar na próxima entrada a mão de soro, se ele errar, se ele errar, ele tá negativo com R$100,00, certo? Aí ele vai tentar fazer a mão de soros com R$150,00, se ele errar, ele vai tentar a mão de soro com R$200,00, correto? Se ele errar de novo, aí ele vai tentar novamente a segunda, aí ele vai iniciar o ciclo novamente, ele vai tentar R$200,00 com a mão de soro, certo? Vamos contar que ele erra de novo, aí ele vai tentar R$250,00 com a mão de soro, vamos contar que ele erra de novo, ele vai tentar R$300,00 com a mão de soro, aí mais de seis lós consecutivos, que eu brinco assim, eu acho quase impossível de acontecer, aí a gente tem que repensar, porque mais de seis lós, seis lós seguidos, aí é porque o treino tá desandado mesmo, entendeu?
+
+(Transcrito por TurboScribe. Atualize para Ilimitado para remover esta mensagem.)

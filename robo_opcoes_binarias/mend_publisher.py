@@ -26,8 +26,16 @@ _MEND_POSSIBLE_RE = re.compile(
     rf"{_MEND_PREFIX_RE}(?P<symbol>[A-Z0-9_./-]+)\s*:?\s*POSSIVEL\s+REVERSAO\s+DE\s+(?P<side>COMPRA|VENDA)\s+(?P<tf>{_MEND_TF_RE})\b",
     re.IGNORECASE,
 )
+_MEND_POSSIBLE_PARTIAL_RE = re.compile(
+    rf"{_MEND_PREFIX_RE}(?P<symbol>[A-Z0-9_./-]+)\s*:?\s*POSSIVEL\s+REVERSAO\s+DE\s+(?P<side>COMPRA|VENDA)\b",
+    re.IGNORECASE,
+)
 _MEND_CONFIRMED_RE = re.compile(
-    rf"{_MEND_PREFIX_RE}(?P<symbol>[A-Z0-9_./-]+)\s*:?\s*REVERSAO\s+CONFIRMADA\s+(?P<tf>{_MEND_TF_RE})\b",
+    rf"{_MEND_PREFIX_RE}(?P<symbol>[A-Z0-9_./-]+)\s*:?\s*REVERSAO\s+CONFIRMADA(?:\s+DE\s+(?P<side>COMPRA|VENDA))?\s+(?P<tf>{_MEND_TF_RE})\b",
+    re.IGNORECASE,
+)
+_MEND_CONFIRMED_PARTIAL_RE = re.compile(
+    rf"{_MEND_PREFIX_RE}(?P<symbol>[A-Z0-9_./-]+)\s*:?\s*REVERSAO\s+CONFIRMADA(?:\s+DE\s+(?P<side>COMPRA|VENDA))?\b",
     re.IGNORECASE,
 )
 _LINE_DATETIME_RE = re.compile(
@@ -42,6 +50,37 @@ def _normalize_symbol(value: str) -> str:
 
 def _normalize_timeframe(value: str) -> str:
     return str(value or "").strip().upper().replace(" ", "")
+
+
+def _timeframe_to_seconds(value: str) -> int | None:
+    tf = _normalize_timeframe(value)
+    if not tf:
+        return None
+    m = re.fullmatch(r"([MHDW]|MN)(\d+)", tf)
+    if not m:
+        return None
+    unit = str(m.group(1) or "").upper()
+    qty = int(m.group(2) or 0)
+    if qty <= 0:
+        return None
+    if unit == "M":
+        return qty * 60
+    if unit == "H":
+        return qty * 3600
+    if unit == "D":
+        return qty * 86400
+    if unit == "W":
+        return qty * 7 * 86400
+    if unit == "MN":
+        return qty * 30 * 86400
+    return None
+
+
+def _possible_state_ttl_seconds(timeframe: str, fallback_seconds: float) -> float:
+    tf_seconds = _timeframe_to_seconds(timeframe)
+    if tf_seconds is None:
+        return max(60.0, float(fallback_seconds))
+    return float(tf_seconds + 120)
 
 
 def _normalize_roi_rect(value: object) -> tuple[int, int, int, int] | None:
@@ -115,6 +154,8 @@ def _prepare_searchable_text(value: str) -> str:
         "POSSIVELREVERSAODECOMPRA": "POSSIVEL REVERSAO DE COMPRA",
         "POSSIVELREVERSAODEVENDA": "POSSIVEL REVERSAO DE VENDA",
         "REVERSAOCONFIRMADA": "REVERSAO CONFIRMADA",
+        "REVERSAOCONFIRMADADECOMPRA": "REVERSAO CONFIRMADA DE COMPRA",
+        "REVERSAOCONFIRMADADEVENDA": "REVERSAO CONFIRMADA DE VENDA",
     }
     for old, new in collapsed_fixes.items():
         text = text.replace(old, new)
@@ -136,6 +177,21 @@ def _prepare_searchable_text(value: str) -> str:
     text = re.sub(r"\bCONFIRMACAO\b", "CONFIRMADA", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\s*[:]\s*", ": ", text)
+    text = re.sub(
+        r"(?P<h>\d{2})\s*:\s*(?P<m>\d{2})\s*:\s*(?P<s>\d{2})",
+        r"\g<h>:\g<m>:\g<s>",
+        text,
+    )
+    return text.strip()
+
+
+def _strip_mend_line_prefix(value: str) -> str:
+    text = _prepare_searchable_text(value)
+    if not text:
+        return ""
+    text = re.sub(r"^[^A-Z0-9]+", "", text)
+    text = re.sub(r"^\d{2}:\d{2}:\d{2}\s*", "", text)
+    text = re.sub(r"^[^A-Z0-9]+", "", text)
     return text.strip()
 
 
@@ -143,7 +199,7 @@ def _parse_mend_line(line: str) -> dict[str, str] | None:
     raw = str(line or "").strip()
     if not raw:
         return None
-    searchable = _prepare_searchable_text(raw)
+    searchable = _strip_mend_line_prefix(raw)
 
     m_possible = _MEND_POSSIBLE_RE.search(searchable)
     if m_possible:
@@ -156,12 +212,36 @@ def _parse_mend_line(line: str) -> dict[str, str] | None:
             "raw": searchable,
         }
 
+    m_possible_partial = _MEND_POSSIBLE_PARTIAL_RE.search(searchable)
+    if m_possible_partial:
+        side = str(m_possible_partial.group("side") or "").strip().upper()
+        return {
+            "kind": "possible_partial",
+            "symbol": _normalize_symbol(m_possible_partial.group("symbol")),
+            "timeframe": "",
+            "direction": "call" if side == "COMPRA" else "put",
+            "raw": searchable,
+        }
+
     m_confirmed = _MEND_CONFIRMED_RE.search(searchable)
     if m_confirmed:
+        side = str(m_confirmed.group("side") or "").strip().upper()
         return {
             "kind": "confirmed",
             "symbol": _normalize_symbol(m_confirmed.group("symbol")),
             "timeframe": _normalize_timeframe(m_confirmed.group("tf")),
+            "direction": "call" if side == "COMPRA" else ("put" if side == "VENDA" else ""),
+            "raw": searchable,
+        }
+
+    m_confirmed_partial = _MEND_CONFIRMED_PARTIAL_RE.search(searchable)
+    if m_confirmed_partial:
+        side = str(m_confirmed_partial.group("side") or "").strip().upper()
+        return {
+            "kind": "confirmed",
+            "symbol": _normalize_symbol(m_confirmed_partial.group("symbol")),
+            "timeframe": "",
+            "direction": "call" if side == "COMPRA" else ("put" if side == "VENDA" else ""),
             "raw": searchable,
         }
 
@@ -315,6 +395,67 @@ def _extract_best_mend_lines_from_texts(raw_texts: list[str]) -> list[str]:
     return [str(item.get("line") or "").strip() for item in ordered[:1] if str(item.get("line") or "").strip()]
 
 
+def _history_entry_key(time_text: str, canonical_line: str) -> str:
+    return f"{str(time_text or '').strip()}|{str(canonical_line or '').strip().casefold()}"
+
+
+def _extract_mend_history_entries_from_text(raw_text: str) -> list[dict[str, str]]:
+    prepared = _prepare_searchable_text(str(raw_text or ""))
+    if not prepared:
+        return []
+    pieces: list[str] = []
+    for block in re.split(r"[\r\n]+", prepared):
+        part = str(block or "").strip()
+        if not part:
+            continue
+        subparts = re.split(r"(?=\d{2}:\d{2}:\d{2}\s+)", part)
+        for sub in subparts:
+            value = str(sub or "").strip()
+            if value:
+                pieces.append(value)
+
+    found: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+    for piece in pieces:
+        time_match = _LINE_TIME_RE.search(piece)
+        time_text = str(time_match.group(0) or "").strip() if time_match else ""
+        parsed = _parse_mend_line(piece)
+        if parsed is None:
+            continue
+        canonical_line = _canonical_mend_line(parsed)
+        entry_key = _history_entry_key(time_text, canonical_line)
+        if entry_key in seen_keys:
+            continue
+        seen_keys.add(entry_key)
+        found.append(
+            {
+                "time_text": time_text,
+                "line": canonical_line,
+                "raw": str(piece or "").strip(),
+                "key": entry_key,
+            }
+        )
+    return found
+
+
+def _extract_mend_history_entries_from_texts(raw_texts: list[str]) -> list[dict[str, str]]:
+    best_entries: list[dict[str, str]] = []
+    best_score = -1
+    for raw in raw_texts:
+        entries = _extract_mend_history_entries_from_text(raw)
+        if not entries:
+            continue
+        score = (len(entries) * 1000) + sum(len(str((entry or {}).get("line") or "")) for entry in entries)
+        if score > best_score:
+            best_score = score
+            best_entries = list(entries)
+    return best_entries
+
+
+def _extract_mend_history_lines_from_texts(raw_texts: list[str]) -> list[str]:
+    return [str((entry or {}).get("line") or "").strip() for entry in _extract_mend_history_entries_from_texts(raw_texts)]
+
+
 def _summarize_ocr_texts(raw_texts: list[str], limit: int = 400) -> str:
     parts: list[str] = []
     seen: set[str] = set()
@@ -365,6 +506,7 @@ def _run_mt4_alert_ocr(
         "raw_texts": [],
         "raw_preview": "",
         "lines": [],
+        "history_entries": [],
         "error": "",
     }
     for window_name in ("Alerta", "Alert"):
@@ -455,7 +597,7 @@ def _run_mt4_alert_ocr(
         blur = cv2.GaussianBlur(gray, (3, 3), 0)
         _, th = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         ocr_samples = [gray, th]
-        psm_values = [7] if img_height <= 48 else [7, 6]
+        psm_values = [7] if img_height <= 48 else [6, 11, 7]
         whitelist = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:-/._ "
         for sample in ocr_samples:
             for psm in psm_values:
@@ -469,7 +611,11 @@ def _run_mt4_alert_ocr(
 
         result["raw_texts"] = list(raw_texts)
         result["raw_preview"] = _summarize_ocr_texts(raw_texts)
-        result["lines"] = _extract_best_mend_lines_from_texts(raw_texts)
+        history_entries = _extract_mend_history_entries_from_texts(raw_texts)
+        history_lines = [str((entry or {}).get("line") or "").strip() for entry in history_entries]
+        result["history_entries"] = list(history_entries)
+        result["history_lines"] = list(history_lines)
+        result["lines"] = list(history_lines) or _extract_best_mend_lines_from_texts(raw_texts)
         return result
     if not result.get("error"):
         result["error"] = "janela_alerta_nao_encontrada"
@@ -487,6 +633,27 @@ def _ocr_mt4_alert_lines(
     )
     lines = result.get("lines")
     return list(lines) if isinstance(lines, list) else []
+
+
+def _history_new_entries(previous_lines: list[str], current_lines: list[str]) -> list[str]:
+    prev = [str(x or "").strip() for x in list(previous_lines or []) if str(x or "").strip()]
+    curr = [str(x or "").strip() for x in list(current_lines or []) if str(x or "").strip()]
+    if not curr:
+        return []
+    if not prev:
+        return []
+
+    max_common = min(len(prev), len(curr))
+    common_suffix = 0
+    while common_suffix < max_common:
+        if prev[-(common_suffix + 1)] != curr[-(common_suffix + 1)]:
+            break
+        common_suffix += 1
+
+    if common_suffix <= 0:
+        return []
+    new_prefix = curr[: len(curr) - common_suffix]
+    return list(reversed(new_prefix))
 
 
 def _ocr_mt4_alert_preview(
@@ -903,6 +1070,7 @@ def run_publisher(
     api_key_override: str | None = None,
     alert_popup_roi: tuple[int, int, int, int] | list[int] | None = None,
     alert_read_mode: str = "popup",
+    send_arm_signals: bool = True,
     on_signal: Callable[[dict, str], None] | None = None,
     stop_requested: Callable[[], bool] | None = None,
     log_handler: logging.Handler | None = None,
@@ -942,9 +1110,12 @@ def run_publisher(
 
     possible_state: dict[str, dict[str, object]] = {}
     last_possible_state: dict[str, dict[str, object]] = {}
+    last_emitted_possible_state: dict[str, dict[str, object]] = {}
     recent_emit: dict[str, float] = {}
     recent_processed_lines: dict[str, float] = {}
-    last_visible_alert_keys: set[str] = set()
+    last_visible_alert_counts: dict[str, int] = {}
+    history_seen_entries: dict[str, float] = {}
+    history_baseline_loaded = False
     alert_window_seeded = False
     last_alert_probe_at = 0.0
     last_alert_miss_log_at = 0.0
@@ -980,7 +1151,8 @@ def run_publisher(
             ]
         )
         now = float(time.time())
-        if (now - float(recent_emit.get(key, 0.0) or 0.0)) < 2.0:
+        min_emit_interval = 0.0 if str(stage or "").strip().lower() == "possible" else 2.0
+        if min_emit_interval > 0.0 and (now - float(recent_emit.get(key, 0.0) or 0.0)) < min_emit_interval:
             return
         recent_emit[key] = now
         try:
@@ -1016,11 +1188,198 @@ def run_publisher(
             str(signal.get("direction") or "").upper(),
             str(signal.get("timeframe") or ""),
         )
+        if str(stage or "").strip().lower() == "possible":
+            symbol_norm = str(signal.get("symbol") or "").strip().upper()
+            timeframe_norm = str(signal.get("timeframe") or "").strip().upper()
+            direction_norm = str(signal.get("direction") or "").strip().lower()
+            state_ttl = _possible_state_ttl_seconds(timeframe_norm, possible_ttl) if timeframe_norm else max(60.0, float(possible_ttl))
+            state_payload = {
+                "symbol": symbol_norm,
+                "direction": direction_norm,
+                "seen_at": float(now),
+                "timeframe": timeframe_norm,
+                "ttl_seconds": float(state_ttl),
+                "raw": str(signal.get("raw_alert") or "").strip(),
+            }
+            for state_key in _state_keys(symbol_norm, timeframe_norm):
+                payload = dict(state_payload)
+                if state_key.endswith("|*") and not timeframe_norm:
+                    payload["timeframe"] = ""
+                last_emitted_possible_state[state_key] = dict(payload)
         if on_signal is not None:
             try:
                 on_signal(dict(signal), str(stage or ""))
             except Exception:
                 logger.exception("Falha no callback on_signal")
+
+    def _state_keys(symbol: str, timeframe: str) -> list[str]:
+        keys: list[str] = []
+        symbol_norm = str(symbol or "").strip().upper()
+        timeframe_norm = str(timeframe or "").strip().upper()
+        if symbol_norm and timeframe_norm:
+            keys.append(f"{symbol_norm}|{timeframe_norm}")
+        if symbol_norm:
+            keys.append(f"{symbol_norm}|*")
+        return keys
+
+    def _remember_possible(symbol: str, timeframe: str, direction: str, raw_text: str) -> float:
+        symbol_norm = str(symbol or "").strip().upper()
+        timeframe_norm = str(timeframe or "").strip().upper()
+        direction_norm = str(direction or "").strip().lower()
+        state_ttl = _possible_state_ttl_seconds(timeframe_norm, possible_ttl) if timeframe_norm else max(60.0, float(possible_ttl))
+        state_payload = {
+            "symbol": symbol_norm,
+            "direction": direction_norm,
+            "seen_at": float(time.time()),
+            "timeframe": timeframe_norm,
+            "ttl_seconds": float(state_ttl),
+            "raw": str(raw_text or "").strip(),
+        }
+        for state_key in _state_keys(symbol_norm, timeframe_norm):
+            payload = dict(state_payload)
+            if state_key.endswith("|*") and not timeframe_norm:
+                payload["timeframe"] = ""
+            possible_state[state_key] = dict(payload)
+            last_possible_state[state_key] = dict(payload)
+        return float(state_ttl)
+
+    def _lookup_possible(symbol: str, timeframe: str) -> tuple[dict[str, object] | None, bool, bool]:
+        symbol_norm = str(symbol or "").strip().upper()
+        timeframe_norm = str(timeframe or "").strip().upper()
+        exact_key = f"{symbol_norm}|{timeframe_norm}" if symbol_norm and timeframe_norm else ""
+        wildcard_key = f"{symbol_norm}|*" if symbol_norm else ""
+
+        state = possible_state.get(exact_key) if exact_key else None
+        if state:
+            return dict(state), False, False
+        state = possible_state.get(wildcard_key) if wildcard_key else None
+        if state:
+            return dict(state), False, True
+        state = last_possible_state.get(exact_key) if exact_key else None
+        if state:
+            return dict(state), True, False
+        state = last_possible_state.get(wildcard_key) if wildcard_key else None
+        if state:
+            return dict(state), True, True
+        state = last_emitted_possible_state.get(exact_key) if exact_key else None
+        if state:
+            return dict(state), True, False
+        state = last_emitted_possible_state.get(wildcard_key) if wildcard_key else None
+        if state:
+            return dict(state), True, True
+        return None, False, False
+
+    def _clear_possible(symbol: str, timeframe: str) -> None:
+        for state_key in _state_keys(symbol, timeframe):
+            possible_state.pop(state_key, None)
+
+    def _process_parsed_alert(parsed: dict[str, str], *, source_label: str, origin: str) -> bool:
+        symbol = str(parsed.get("symbol") or "").strip().upper()
+        timeframe = str(parsed.get("timeframe") or "").strip().upper()
+
+        if parsed.get("kind") in {"possible", "possible_partial"}:
+            direction = str(parsed.get("direction") or "").strip().lower()
+            state_ttl = _remember_possible(symbol, timeframe, direction, str(parsed.get("raw") or ""))
+            if parsed.get("kind") == "possible_partial":
+                logger.info(
+                    "MEND possivel parcial detectado via %s: %s %s (timeframe pendente, ttl=%.0fs)",
+                    source_label,
+                    symbol,
+                    direction.upper(),
+                    float(state_ttl),
+                )
+                return False
+            if not bool(send_arm_signals):
+                logger.info(
+                    "MEND possivel detectado via %s (ARM desativado na UI): %s %s %s (ttl=%.0fs)",
+                    source_label,
+                    symbol,
+                    direction.upper(),
+                    timeframe,
+                    float(state_ttl),
+                )
+                return False
+            signal = _build_signal(
+                action="arm",
+                symbol=symbol,
+                direction=direction,
+                timeframe=timeframe,
+                source_name=str(source_name),
+                raw_alert=str(parsed.get("raw") or ""),
+                log_file=Path("MT4_ALERT_WINDOW.log"),
+            )
+            signal["mend_stage"] = "possible"
+            signal["origin"] = origin
+            logger.info(
+                "MEND possivel detectado via %s: %s %s %s (ttl=%.0fs)",
+                source_label,
+                symbol,
+                direction.upper(),
+                timeframe,
+                float(state_ttl),
+            )
+            _emit_signal(signal, "possible")
+            return True
+
+        direct_direction = str(parsed.get("direction") or "").strip().lower()
+        state, used_fallback_state, used_symbol_fallback = _lookup_possible(symbol, timeframe)
+        if (not state) and direct_direction not in {"call", "put"}:
+            logger.warning("Confirmacao MEND via %s sem possivel anterior: %s %s", source_label, symbol, timeframe)
+            return False
+
+        direction = str(state.get("direction") or "").strip().lower() if state else ""
+        if direct_direction in {"call", "put"}:
+            if direction in {"call", "put"} and direction != direct_direction:
+                logger.warning(
+                    "Confirmacao MEND via %s divergente do POSSIVEL salvo; usando direcao detectada. %s %s salvo=%s detectado=%s",
+                    source_label,
+                    symbol,
+                    timeframe,
+                    direction.upper(),
+                    direct_direction.upper(),
+                )
+            direction = direct_direction
+        if direction not in {"call", "put"}:
+            return False
+        _clear_possible(symbol, timeframe)
+        signal = _build_signal(
+            action="execute",
+            symbol=symbol,
+            direction=direction,
+            timeframe=timeframe,
+            source_name=str(source_name),
+            raw_alert=str(parsed.get("raw") or ""),
+            log_file=Path("MT4_ALERT_WINDOW.log"),
+        )
+        signal["mend_stage"] = "confirmed"
+        signal["origin"] = origin
+        if not state and direct_direction in {"call", "put"}:
+            logger.info(
+                "MEND confirmado direto via %s: %s %s %s",
+                source_label,
+                symbol,
+                direct_direction.upper(),
+                timeframe,
+            )
+        elif used_fallback_state:
+            logger.info(
+                "MEND confirmado reutilizando ultimo POSSIVEL valido via %s: %s %s %s",
+                source_label,
+                symbol,
+                direction.upper(),
+                timeframe,
+            )
+        elif used_symbol_fallback:
+            logger.info(
+                "MEND confirmado reaproveitando POSSIVEL parcial por simbolo via %s: %s %s %s",
+                source_label,
+                symbol,
+                direction.upper(),
+                timeframe,
+            )
+        logger.info("MEND confirmado detectado via %s: %s %s %s", source_label, symbol, direction.upper(), timeframe)
+        _emit_signal(signal, "confirmed")
+        return True
 
     logger.info("MEND Publisher iniciado: robot_id=%s base_url=%s", robot_id, base_url)
     logger.info("Publicacao painel: path=%s dry_run=%s api_key=%s", publish_path_value, str(bool(dry_run)).lower(), "ok" if api_key else "vazia")
@@ -1050,17 +1409,27 @@ def run_publisher(
         now_ts = float(time.time())
         for state_key in list(possible_state.keys()):
             state = possible_state.get(state_key) or {}
-            if (now_ts - float(state.get("seen_at", 0.0) or 0.0)) > float(possible_ttl):
+            state_ttl = float(state.get("ttl_seconds", possible_ttl) or possible_ttl)
+            if (now_ts - float(state.get("seen_at", 0.0) or 0.0)) > state_ttl:
                 possible_state.pop(state_key, None)
         for state_key in list(last_possible_state.keys()):
             state = last_possible_state.get(state_key) or {}
-            if (now_ts - float(state.get("seen_at", 0.0) or 0.0)) > float(possible_ttl):
+            state_ttl = float(state.get("ttl_seconds", possible_ttl) or possible_ttl)
+            if (now_ts - float(state.get("seen_at", 0.0) or 0.0)) > state_ttl:
                 last_possible_state.pop(state_key, None)
+        for state_key in list(last_emitted_possible_state.keys()):
+            state = last_emitted_possible_state.get(state_key) or {}
+            state_ttl = float(state.get("ttl_seconds", possible_ttl) or possible_ttl)
+            if (now_ts - float(state.get("seen_at", 0.0) or 0.0)) > state_ttl:
+                last_emitted_possible_state.pop(state_key, None)
 
         had_activity = False
-        if (now_ts - float(last_alert_probe_at)) >= (0.60 if use_ocr_popup else 0.35):
+        alert_probe_interval = 1.0 if use_ocr_popup else max(0.12, min(0.25, float(poll_interval or 0.20)))
+        if (now_ts - float(last_alert_probe_at)) >= alert_probe_interval:
             last_alert_probe_at = now_ts
             alert_lines: list[str] = []
+            history_lines: list[str] = []
+            history_entries: list[dict[str, str]] = []
             if not use_ocr_popup:
                 try:
                     alert_lines = _read_mt4_alert_lines()
@@ -1069,22 +1438,99 @@ def run_publisher(
                     alert_lines = []
             elif tesseract_cmd:
                 try:
-                    alert_lines = _ocr_mt4_alert_lines(
+                    ocr_result = _run_mt4_alert_ocr(
                         tesseract_cmd,
                         alert_popup_roi=alert_popup_roi_value,
                     )
+                    alert_lines = list(ocr_result.get("lines") or [])
+                    history_lines = list(ocr_result.get("history_lines") or [])
+                    history_entries = list(ocr_result.get("history_entries") or [])
                 except Exception as e:
                     logger.debug("Falha ao fazer OCR do popup de alerta do MT4: %s", e)
                     alert_lines = []
+                    history_lines = []
+                    history_entries = []
 
-            if alert_lines and not alert_window_seeded:
+            if (alert_lines or history_lines) and not alert_window_seeded:
                 alert_window_seeded = True
-            if alert_lines:
-                current_alert_keys: set[str] = set()
+            if history_entries:
+                cutoff_seen = now_ts - 43200.0
+                if len(history_seen_entries) > 5000:
+                    for old_key in list(history_seen_entries.keys()):
+                        if float(history_seen_entries.get(old_key, 0.0) or 0.0) < cutoff_seen:
+                            history_seen_entries.pop(old_key, None)
+                if not history_baseline_loaded:
+                    had_activity = True
+                    history_baseline_loaded = True
+                    logger.info(
+                        "Historico OCR MT4 baseline carregado com %d entrada(s); sem emitir sinais iniciais.",
+                        int(len(history_entries)),
+                    )
+                    for idx, entry in enumerate(history_entries[:20], start=1):
+                        entry_key = str(entry.get("key") or "").strip()
+                        if entry_key:
+                            history_seen_entries[entry_key] = now_ts
+                        time_text = str(entry.get("time_text") or "--:--:--")
+                        raw_history_text = str(entry.get("raw") or entry.get("line") or "").strip()
+                        logger.info(
+                            "Historico OCR MT4 baseline #%02d horario=%s raw='%s' parse='%s'",
+                            int(idx),
+                            time_text,
+                            raw_history_text,
+                            str(entry.get("line") or "").strip(),
+                        )
+                new_history_entries: list[dict[str, str]] = []
+                for entry in reversed(history_entries):
+                    entry_key = str(entry.get("key") or "").strip()
+                    if not entry_key:
+                        entry_key = _history_entry_key(
+                            str(entry.get("time_text") or ""),
+                            str(entry.get("line") or ""),
+                        )
+                    if entry_key in history_seen_entries:
+                        continue
+                    history_seen_entries[entry_key] = now_ts
+                    new_history_entries.append(dict(entry))
+                last_visible_alert_counts = {}
+                if new_history_entries:
+                    had_activity = True
+                    logger.info(
+                        "Historico OCR MT4: %d nova(s) entrada(s) detectada(s) e ainda nao processada(s).",
+                        int(len(new_history_entries)),
+                    )
+                for idx, entry in enumerate(new_history_entries, start=1):
+                    had_activity = True
+                    raw_line_stripped = str(entry.get("line") or "").strip()
+                    time_text = str(entry.get("time_text") or "--:--:--")
+                    raw_history_text = str(entry.get("raw") or raw_line_stripped).strip()
+                    logger.info(
+                        "Historico OCR MT4 processando entrada #%02d horario=%s raw='%s' parse='%s'",
+                        int(idx),
+                        time_text,
+                        raw_history_text,
+                        raw_line_stripped,
+                    )
+                    parsed = _parse_mend_line(raw_line_stripped)
+                    if parsed is None:
+                        logger.warning(
+                            "Historico OCR MT4 nao reconhecido pelo parser horario=%s raw='%s' parse='%s'",
+                            time_text,
+                            raw_history_text,
+                            raw_line_stripped,
+                        )
+                        continue
+                    _process_parsed_alert(
+                        parsed,
+                        source_label="historico OCR",
+                        origin="mend-alert-history-window",
+                    )
+            elif alert_lines:
+                current_alert_counts: dict[str, int] = {}
                 for raw_line_stripped in alert_lines:
                     alert_key = str(raw_line_stripped).casefold()
-                    current_alert_keys.add(alert_key)
-                    if alert_key in last_visible_alert_keys:
+                    current_count = int(current_alert_counts.get(alert_key, 0) or 0) + 1
+                    current_alert_counts[alert_key] = current_count
+                    if current_count <= int(last_visible_alert_counts.get(alert_key, 0) or 0):
                         continue
                     had_activity = True
                     logger.info("Popup MT4 detectado: %s", raw_line_stripped)
@@ -1092,74 +1538,14 @@ def run_publisher(
                     if parsed is None:
                         logger.warning("Popup MT4 nao reconhecido pelo parser: %s", raw_line_stripped)
                         continue
-
-                    symbol = str(parsed.get("symbol") or "").strip().upper()
-                    timeframe = str(parsed.get("timeframe") or "").strip().upper()
-                    state_key = f"{symbol}|{timeframe}"
-
-                    if parsed.get("kind") == "possible":
-                        direction = str(parsed.get("direction") or "").strip().lower()
-                        state_payload = {
-                            "direction": direction,
-                            "seen_at": float(time.time()),
-                            "raw": str(parsed.get("raw") or "").strip(),
-                        }
-                        possible_state[state_key] = dict(state_payload)
-                        last_possible_state[state_key] = dict(state_payload)
-                        signal = _build_signal(
-                            action="arm",
-                            symbol=symbol,
-                            direction=direction,
-                            timeframe=timeframe,
-                            source_name=str(source_name),
-                            raw_alert=str(parsed.get("raw") or ""),
-                            log_file=Path("MT4_ALERT_WINDOW.log"),
-                        )
-                        signal["mend_stage"] = "possible"
-                        signal["origin"] = "mend-alert-window"
-                        logger.info("MEND possivel detectado via popup: %s %s %s", symbol, direction.upper(), timeframe)
-                        _emit_signal(signal, "possible")
-                        continue
-
-                    state = possible_state.get(state_key)
-                    used_fallback_state = False
-                    if not state:
-                        fallback_state = last_possible_state.get(state_key)
-                        if fallback_state:
-                            state = dict(fallback_state)
-                            used_fallback_state = True
-                    if not state:
-                        logger.warning("Confirmacao MEND via popup sem possivel anterior: %s %s", symbol, timeframe)
-                        continue
-
-                    direction = str(state.get("direction") or "").strip().lower()
-                    if direction not in {"call", "put"}:
-                        continue
-                    possible_state.pop(state_key, None)
-                    last_possible_state.pop(state_key, None)
-                    signal = _build_signal(
-                        action="execute",
-                        symbol=symbol,
-                        direction=direction,
-                        timeframe=timeframe,
-                        source_name=str(source_name),
-                        raw_alert=str(parsed.get("raw") or ""),
-                        log_file=Path("MT4_ALERT_WINDOW.log"),
+                    _process_parsed_alert(
+                        parsed,
+                        source_label="popup OCR",
+                        origin="mend-alert-window",
                     )
-                    signal["mend_stage"] = "confirmed"
-                    signal["origin"] = "mend-alert-window"
-                    if used_fallback_state:
-                        logger.info(
-                            "MEND confirmado reutilizando ultimo POSSIVEL valido: %s %s %s",
-                            symbol,
-                            direction.upper(),
-                            timeframe,
-                        )
-                    logger.info("MEND confirmado detectado via popup: %s %s %s", symbol, direction.upper(), timeframe)
-                    _emit_signal(signal, "confirmed")
-                last_visible_alert_keys = current_alert_keys
+                last_visible_alert_counts = current_alert_counts
             else:
-                last_visible_alert_keys = set()
+                last_visible_alert_counts = {}
                 rect = None
                 for window_name in ("Alerta", "Alert"):
                     try:
@@ -1171,15 +1557,51 @@ def run_publisher(
                 if rect is not None and (now_ts - float(last_alert_miss_log_at)) >= 1.0:
                     last_alert_miss_log_at = now_ts
                     preview = ""
+                    raw_texts: list[str] = []
                     try:
-                        preview = _ocr_mt4_alert_preview(
+                        ocr_result = _run_mt4_alert_ocr(
                             tesseract_cmd,
                             alert_popup_roi=alert_popup_roi_value,
                         )
+                        lines = ocr_result.get("lines")
+                        raw_preview = str(ocr_result.get("raw_preview") or "").strip()
+                        raw_texts = list(ocr_result.get("raw_texts") or [])
+                        if isinstance(lines, list) and lines:
+                            preview = " | ".join(str(x) for x in lines[:3])[:300]
+                        else:
+                            preview = raw_preview
                     except Exception:
                         preview = ""
+                        raw_texts = []
                     if preview:
                         logger.info("Janela de alerta visivel; OCR parcial: %s", preview)
+                        candidates: list[str] = []
+                        seen_candidates: set[str] = set()
+                        for candidate in [preview, *raw_texts]:
+                            raw_candidate = str(candidate or "").strip()
+                            if not raw_candidate:
+                                continue
+                            candidate_key = raw_candidate.casefold()
+                            if candidate_key in seen_candidates:
+                                continue
+                            seen_candidates.add(candidate_key)
+                            candidates.append(raw_candidate)
+                        for candidate in candidates:
+                            parsed = _parse_mend_line(candidate)
+                            if parsed is None or parsed.get("kind") not in {"possible", "possible_partial"}:
+                                continue
+                            symbol = str(parsed.get("symbol") or "").strip().upper()
+                            timeframe = str(parsed.get("timeframe") or "").strip().upper()
+                            direction = str(parsed.get("direction") or "").strip().lower()
+                            state_ttl = _remember_possible(symbol, timeframe, direction, str(parsed.get("raw") or ""))
+                            logger.info(
+                                "MEND possivel alimentado via OCR de janela: %s %s %s (ttl=%.0fs)",
+                                symbol,
+                                direction.upper(),
+                                timeframe or "<sem_tf>",
+                                float(state_ttl),
+                            )
+                            break
                     else:
                         logger.info("Janela de alerta visivel, mas texto ainda nao foi reconhecido.")
         time.sleep(max(0.05, float(poll_interval if had_activity else max(poll_interval, 0.25))))

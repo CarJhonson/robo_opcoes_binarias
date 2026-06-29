@@ -21,12 +21,14 @@ from .broker import CsvCandleSource, PaperBroker
 from .config import load_config
 from .engine import TradingEngine
 from .gui_bot import IqOptionGuiBot
+from .puma_bot import PumaGuiBot
+from .quotex_bot import QuotexGuiBot
 from .logging_conf import configure_logging
 from .screen_capture import ScreenCapturer
 from .strategy import create_strategy
 from .vision import analyze_frame
 from .coord_wizard import run_multi_assets_wizard
-from .win_input import get_cursor_pos
+from .win_input import get_cursor_pos, send_f5
 
 logger = logging.getLogger("robo.cli")
 
@@ -76,6 +78,32 @@ def _collect_signal_source_candidates(*containers: object) -> list[str]:
     return candidates
 
 
+def _normalize_result_value(value: object) -> str:
+    s = str(value or "").strip().lower()
+    if not s:
+        return ""
+    aliases = {
+        "win": "win",
+        "loss": "loss",
+        "draw": "draw",
+        "unknown": "unknown",
+        "tie": "draw",
+    }
+    return aliases.get(s, "")
+
+
+def _compact_numeric_value(value: object) -> int | float | None:
+    if value is None:
+        return None
+    try:
+        num = float(value)
+    except Exception:
+        return None
+    if abs(num - round(num)) < 0.001:
+        return int(round(num))
+    return float(num)
+
+
 def _beep_result(result: str) -> None:
     r = str(result or "").strip().lower()
     if r not in ("win", "loss"):
@@ -97,6 +125,48 @@ def _beep_result(result: str) -> None:
             time.sleep(0.12)
     except Exception:
         pass
+
+
+def _beep_n(count: int, freq: int = 1200, duration_ms: int = 220) -> None:
+    n = max(0, int(count))
+    if n <= 0:
+        return
+    if winsound is None:
+        try:
+            for _ in range(n):
+                print("\a", end="", flush=True)
+                time.sleep(0.12)
+        except Exception:
+            pass
+        return
+    try:
+        for _ in range(n):
+            winsound.Beep(int(freq), int(duration_ms))  # type: ignore[attr-defined]
+            time.sleep(0.12)
+    except Exception:
+        pass
+
+
+def _parse_timer_text_seconds(timer_text: str | None) -> int | None:
+    txt = str(timer_text or "").strip().lower().replace(" ", "")
+    if not txt:
+        return None
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", txt)
+    if m:
+        mm = int(m.group(1))
+        ss = int(m.group(2))
+        if 0 <= ss < 60:
+            return int(mm * 60 + ss)
+        return None
+    m = re.fullmatch(r"(\d+)([ms])", txt)
+    if m:
+        val = int(m.group(1))
+        unit = str(m.group(2))
+        if unit == "m":
+            return int(val * 60)
+        if unit == "s":
+            return int(val)
+    return None
 
 
 def _prompt_manual_result(trade_id: str, symbol: str, direction: str, timeout_seconds: float) -> str | None:
@@ -148,6 +218,7 @@ def _prompt_manual_result(trade_id: str, symbol: str, direction: str, timeout_se
 
         tk.Button(btns, text="WIN", width=12, command=lambda: _set("win")).pack(side=tk.LEFT, padx=6)
         tk.Button(btns, text="LOSS", width=12, command=lambda: _set("loss")).pack(side=tk.LEFT, padx=6)
+        tk.Button(btns, text="Trade nao finalizou", width=18, command=lambda: _set("not_finished")).pack(side=tk.LEFT, padx=6)
         tk.Button(btns, text="Ignorar", width=12, command=lambda: _set(None)).pack(side=tk.LEFT, padx=6)
 
         start = time.monotonic()
@@ -185,7 +256,7 @@ def _prompt_manual_result(trade_id: str, symbol: str, direction: str, timeout_se
 
         root.mainloop()
         v = res.get("val")
-        return str(v) if v in ("win", "loss") else None
+        return str(v) if v in ("win", "loss", "not_finished") else None
     except Exception:
         return None
 
@@ -357,12 +428,36 @@ def build_parser() -> argparse.ArgumentParser:
     mt5.add_argument("--auto-adjust", action="store_true")
     mt5.add_argument("--dry-run", action="store_true")
 
+    mt5_log = sub.add_parser(
+        "mt5-log-publisher",
+        help="Lê MQL5\\Logs em tempo real e publica sinais ICEBERG sem usar EA",
+    )
+    mt5_log.add_argument("--logs-dir", type=str, default=None, help="Pasta Logs do terminal MT5 ou pasta do terminal")
+    mt5_log.add_argument("--target-url", type=str, default=None, help="Endpoint override para publicar sinais")
+    mt5_log.add_argument("--source-filter", type=str, default="CEREBRO_IA_V23_ONLINE", help="Filtro da coluna Fonte no log")
+    mt5_log.add_argument("--min-confidence", type=float, default=98.0, help="Confiança mínima (%) para publicar")
+    mt5_log.add_argument("--poll-seconds", type=float, default=0.5, help="Intervalo de polling do arquivo de log")
+    mt5_log.add_argument("--heartbeat-seconds", type=float, default=3.0, help="Intervalo do log de heartbeat do monitoramento")
+    mt5_log.add_argument("--raw-log-mode", type=str, default="all", choices=["all", "iceberg"], help="Controla se loga todas as linhas novas ou apenas as de ICEBERG")
+    mt5_log.add_argument("--from-start", action="store_true", help="Lê o log desde o início em vez de começar no final")
+    mt5_log.add_argument("--dry-run", action="store_true", help="Só imprime o payload sem publicar")
+
+    mt5_log_ui = sub.add_parser(
+        "mt5-log-publisher-ui",
+        help="Abre a interface visual do publicador de sinais ICEBERG via MQL5 Logs",
+    )
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.config:
+        try:
+            os.environ["ROBO_CONFIG_PATH"] = str(Path(args.config).resolve())
+        except Exception:
+            os.environ["ROBO_CONFIG_PATH"] = str(args.config)
 
     configure_logging(args.log_level)
     config = load_config(args.config)
@@ -391,14 +486,46 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.cmd == "mt5-log-publisher":
+        from .mt5_log_publisher import run_mt5_log_publisher
+
+        return int(
+            run_mt5_log_publisher(
+                config,
+                logs_dir=getattr(args, "logs_dir", None),
+                target_url=getattr(args, "target_url", None),
+                source_filter=str(getattr(args, "source_filter", "CEREBRO_IA_V23_ONLINE") or "CEREBRO_IA_V23_ONLINE"),
+                min_confidence_percent=float(getattr(args, "min_confidence", 98.0) or 98.0),
+                poll_seconds=float(getattr(args, "poll_seconds", 0.5) or 0.5),
+                heartbeat_seconds=float(getattr(args, "heartbeat_seconds", 3.0) or 3.0),
+                raw_log_mode=str(getattr(args, "raw_log_mode", "all") or "all"),
+                start_from_end=not bool(getattr(args, "from_start", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        )
+
+    if args.cmd == "mt5-log-publisher-ui":
+        from .mt5_log_publisher_ui import run_mt5_log_publisher_ui
+
+        return int(run_mt5_log_publisher_ui(getattr(args, "config", None)))
+
     if args.cmd == "mt5-monitor":
         import time
-        import os
         import json
-        from pathlib import Path
         from .mt5_server import Mt5SignalServer
         
-        bot = IqOptionGuiBot(config=config, dry_run=bool(args.dry_run))
+        copy_trader_broker = str(getattr(getattr(config, "gui", None), "copy_trader_broker", "iq_option") or "iq_option").strip().lower()
+        use_puma_flow = copy_trader_broker == "puma"
+        if copy_trader_broker == "quotex":
+            bot = QuotexGuiBot(config=config, dry_run=bool(args.dry_run))
+            broker_label = "QUOTEX"
+        elif use_puma_flow:
+            bot = PumaGuiBot(config=config, dry_run=bool(args.dry_run))
+            broker_label = "PUMA"
+        else:
+            bot = IqOptionGuiBot(config=config, dry_run=bool(args.dry_run))
+            broker_label = "IQ OPTION"
+        logger.info("CopyTrader: corretora selecionada = %s", broker_label)
 
         # --- PASSO 0: Verificação de Licença Antes de Iniciar ---
         logger.info("CopyTrader: Validando licença do robô...")
@@ -441,12 +568,13 @@ def main(argv: list[str] | None = None) -> int:
         trade_lock = threading.Lock()
         last_license_check = time.time()
         pause_trading = False
-        recent_events: dict[str, float] = {}
-        recent_events_order: list[str] = []
         last_batch_signal_ts: float | None = None
         last_batch_set_at: float = 0.0
         last_live_cfg = config
         pending_arm: dict[str, object] | None = None
+        pending_panel_trades: list[dict[str, object]] = []
+        last_prepared_symbol: str = ""
+        last_puma_page_refresh_at: float = time.monotonic()
 
         def _clear_pending_signals():
             """Remove todos os arquivos de sinal pendentes para evitar trades atrasados."""
@@ -462,11 +590,562 @@ def main(argv: list[str] | None = None) -> int:
                         except Exception:
                             pass
 
+        def _maybe_refresh_puma_page() -> None:
+            nonlocal last_puma_page_refresh_at, pending_arm
+            if not use_puma_flow or bool(args.dry_run):
+                return
+            now_mono = time.monotonic()
+            if (now_mono - float(last_puma_page_refresh_at)) < 1800.0:
+                return
+            if trade_lock.locked():
+                return
+            if pending_arm is not None:
+                return
+            try:
+                bot._activate_broker_window()
+                time.sleep(0.08)
+                send_f5()
+                last_puma_page_refresh_at = now_mono
+                logger.info("PUMA: Atualizacao automatica da pagina executada (F5 apos 30 min ocioso).")
+            except Exception as e:
+                logger.warning("PUMA: Falha ao atualizar a pagina com F5: %s", e)
+
         asset_step_delay = getattr(args, "asset_step_delay", None)
         asset_stage_delay = getattr(args, "asset_stage_delay", None)
 
+        def _try_result_from_history(trade_id: str, symbol: str, prefix: str) -> str | None:
+            try:
+                g = bot._gui
+                hist_roi = getattr(g, "trading_history_roi", None)
+                if g.trading_history_click is None or hist_roi is None:
+                    return None
+                tag = f"{trade_id}_{prefix}_hist_t{int(time.time())}"
+                hist = bot._detect_last_trade_from_history_roi(g, debug_tag=tag)
+                if not isinstance(hist, dict):
+                    return None
+                rr = str(hist.get("result") or "").strip().lower()
+                txt = str(hist.get("text") or "").upper()
+                sym_norm = re.sub(r"[^A-Z0-9]", "", str(symbol or "").upper())
+                sym_ok = (not sym_norm) or (sym_norm in txt)
+                if rr in ("win", "loss") and (sym_ok or use_puma_flow):
+                    if use_puma_flow:
+                        logger.info("%s: Resultado via histórico PUMA (%s). sym_ok=%s", prefix, rr.upper(), bool(sym_ok))
+                    else:
+                        logger.info("%s: Resultado via histórico (%s).", prefix, rr.upper())
+                    return rr
+                logger.warning("%s: Histórico não confirmou resultado (result=%s sym_ok=%s).", prefix, rr, bool(sym_ok))
+            except Exception:
+                pass
+            return None
+
+        def _extract_signal_context(signal_data: dict, signal_envelope: dict) -> dict:
+            signal_key = str(
+                signal_data.get("signal_key")
+                or signal_envelope.get("signal_key")
+                or ""
+            ).strip()
+            signal_ts_raw = signal_data.get("timestamp")
+            if signal_ts_raw is None:
+                signal_ts_raw = signal_data.get("signal_ts")
+            if signal_ts_raw is None:
+                signal_ts_raw = signal_envelope.get("timestamp")
+            if signal_ts_raw is None:
+                signal_ts_raw = signal_envelope.get("signal_ts")
+            signal_ts = _compact_numeric_value(signal_ts_raw)
+            fonte = str(
+                signal_data.get("fonte")
+                or signal_envelope.get("fonte")
+                or signal_data.get("source_name")
+                or signal_envelope.get("source_name")
+                or ""
+            ).strip()
+            source = str(
+                signal_data.get("source")
+                or signal_envelope.get("source")
+                or ""
+            ).strip()
+            return {
+                "signal_key": signal_key,
+                "signal_ts": signal_ts,
+                "fonte": fonte,
+                "source": source,
+            }
+
+        def _panel_payload_with_signal(payload: dict, signal_ctx: dict) -> dict:
+            obj = dict(payload or {})
+            signal_key = str(signal_ctx.get("signal_key") or "").strip()
+            signal_ts = _compact_numeric_value(signal_ctx.get("signal_ts"))
+            fonte = str(signal_ctx.get("fonte") or "").strip()
+            if signal_key:
+                obj["signal_key"] = signal_key
+            if signal_ts is not None:
+                obj["signal_ts"] = signal_ts
+            if fonte and "fonte" not in obj:
+                obj["fonte"] = fonte
+            return obj
+
+        def _emit_panel_trade_event(event_type: str, payload: dict, signal_ctx: dict, prefix: str) -> None:
+            obj = _panel_payload_with_signal(payload, signal_ctx)
+            signal_key = str(obj.get("signal_key") or "").strip()
+            if signal_key:
+                logger.info(
+                    "%s: signal_key enviado ao painel event=%s trade_id=%s signal_key=%s",
+                    prefix,
+                    str(event_type),
+                    str(obj.get("trade_id") or "").strip() or "-",
+                    signal_key,
+                )
+            bot._panel_emit(event_type, obj)
+
+        def _emit_panel_status_event(
+            stage: str,
+            message: str,
+            signal_ctx: dict | None,
+            prefix: str,
+            **payload: object,
+        ) -> None:
+            obj = dict(payload or {})
+            obj["stage"] = str(stage or "").strip()
+            obj["message"] = str(message or "").strip()
+            _emit_panel_trade_event("robot_status", obj, (signal_ctx or {}), prefix)
+
+        def _result_source_label(result_source: str) -> str:
+            src = str(result_source or "").strip().lower()
+            if not src:
+                return "corretora"
+            if src.startswith("broker_balloon"):
+                return "balão da corretora"
+            if src.startswith("broker_history"):
+                return "histórico da corretora"
+            if src.startswith("panel"):
+                return "painel/MetaTrader"
+            if src == "manual_prompt":
+                return "confirmação manual"
+            return src
+
+        def _strategy_next_hand_message(next_desc: str, next_stake: float | None = None) -> str:
+            desc = str(next_desc or "").strip()
+            desc_norm = desc.lower()
+            if "soros" in desc_norm:
+                msg = "Estratégia atualizada. Próxima entrada em Soros."
+            elif "valor base" in desc_norm or "mao base" in desc_norm or "mão base" in desc_norm or "original" in desc_norm:
+                msg = "Estratégia atualizada. Próxima entrada em mão normal."
+            elif "recupera" in desc_norm:
+                msg = "Estratégia atualizada. Próxima entrada em recuperação."
+            elif desc:
+                msg = f"Estratégia atualizada. {desc}"
+            else:
+                msg = "Estratégia atualizada."
+            try:
+                if next_stake is not None and float(next_stake) > 0:
+                    msg += f" Próximo valor: $ {float(next_stake):.2f}."
+            except Exception:
+                pass
+            return msg
+
+        def _open_asset_cancel_message(symbol: str) -> tuple[str, str]:
+            status = dict(getattr(bot, "_last_open_asset_status", {}) or {})
+            sym = str(status.get("symbol_typed") or symbol or "").strip().upper()
+            result = str(status.get("result") or "").strip().lower()
+            reason = str(status.get("reason") or "").strip().lower()
+            if result == "closed":
+                return ("asset_cancelled", f"Trade cancelado: {sym} está fechado na corretora.")
+            if result == "not_listed":
+                return ("asset_cancelled", f"Trade cancelado: {sym} não foi encontrado na lista de ativos da corretora.")
+            if result == "blocked_otc":
+                return ("asset_cancelled", f"Trade cancelado: {sym} é OTC e está bloqueado.")
+            if result == "payout_unreadable":
+                return ("asset_cancelled", f"Trade cancelado: não foi possível ler o payout do primeiro resultado para {sym}.")
+            if result == "payout_below_min":
+                payout = status.get("payout")
+                payout_min = status.get("payout_min")
+                try:
+                    return (
+                        "asset_cancelled",
+                        f"Trade cancelado: payout {float(payout):.2f}% abaixo do mínimo {float(payout_min):.2f}% para {sym}.",
+                    )
+                except Exception:
+                    return ("asset_cancelled", f"Trade cancelado: payout abaixo do mínimo configurado para {sym}.")
+            if result == "confirm_failed":
+                return ("asset_cancelled", f"Trade cancelado: {sym} não pôde ser confirmado na tela.")
+            if reason.startswith("expiry_option_unavailable"):
+                return ("asset_cancelled", f"Trade cancelado: expiração indisponível para {sym}.")
+            return ("asset_cancelled", f"Trade cancelado: não foi possível abrir {sym}.")
+
+        def _send_whatsapp_cancel_message_if_configured(message: str) -> None:
+            try:
+                from .config import load_config
+                from .mt5_log_publisher import _parse_whatsapp_targets, _send_whatsapp_via_zapi
+            except Exception:
+                return
+
+            try:
+                cfg_local = load_config(args.config)
+                gui_local = getattr(cfg_local, "gui", None)
+                if gui_local is None:
+                    return
+                targets = _parse_whatsapp_targets(str(getattr(gui_local, "soros_gale_whatsapp_numbers_csv", "") or ""))
+                if not targets:
+                    return
+                _send_whatsapp_via_zapi(
+                    base_url=str(getattr(gui_local, "soros_gale_zapi_base_url", "") or ""),
+                    verify_ssl=bool(getattr(gui_local, "soros_gale_zapi_verify_ssl", False)),
+                    instance_id=str(getattr(gui_local, "soros_gale_zapi_instance_id", "") or ""),
+                    instance_token=str(getattr(gui_local, "soros_gale_zapi_instance_token", "") or ""),
+                    client_token=str(getattr(gui_local, "soros_gale_zapi_client_token", "") or ""),
+                    target_numbers=targets,
+                    message=str(message or "").strip(),
+                    timeout_seconds=8.0,
+                )
+            except Exception as exc:
+                logger.warning("WhatsApp cancelamento: falha ao enviar aviso: %s", exc)
+
+        def _expiry_cancel_message(symbol: str, reason: str) -> str:
+            sym = str(symbol or "").strip().upper()
+            raw = str(reason or "").strip()
+            code = raw.split(":", 1)[1].strip().lower() if ":" in raw else raw.lower()
+            if code == "m1":
+                return f"Trade cancelado: o tempo M1 não foi encontrado nos ROIs configurados para {sym}."
+            if code.isdigit():
+                try:
+                    seconds = int(code)
+                    mins = max(1, int(round(float(seconds) / 60.0)))
+                    return f"Trade cancelado: a expiração de {mins} minuto(s) não foi encontrada nos ROIs configurados para {sym}."
+                except Exception:
+                    pass
+            return f"Trade cancelado: a expiração desejada não foi encontrada nos ROIs configurados para {sym}."
+
+        def _dismiss_notification_cards(prefix: str) -> None:
+            closer = getattr(bot, "dismiss_notification_cards", None)
+            if not callable(closer):
+                return
+            try:
+                closed = bool(closer(clicks=5))
+            except Exception as e:
+                logger.warning("%s: falha ao fechar cards de notificação: %s", prefix, e)
+                return
+            if closed:
+                logger.info("%s: limpeza de cards de notificação concluída.", prefix)
+
+        def _try_result_from_panel(
+            trade_id: str,
+            symbol: str,
+            direction: str,
+            signal_ctx: dict,
+            prefix: str,
+            fallback_not_before_monotonic: float = 0.0,
+        ) -> tuple[str | None, dict | None]:
+            panel_cfg = bot._panel_cfg()
+            if panel_cfg is None:
+                logger.warning("%s: fallback no painel indisponível (painel desativado).", prefix)
+                return None, None
+
+            trade_id_txt = str(trade_id or "").strip()
+            signal_key = str(signal_ctx.get("signal_key") or "").strip()
+            if not signal_key and not trade_id_txt:
+                logger.warning("%s: fallback no painel ignorado: trade_id e signal_key ausentes.", prefix)
+                return None, None
+            if not signal_key:
+                logger.warning(
+                    "%s: signal_key ausente; consultando fallback no painel apenas com trade_id=%s.",
+                    prefix,
+                    trade_id_txt or "-",
+                )
+
+            delay_seconds = max(
+                0.0,
+                float(getattr(panel_cfg, "result_fallback_delay_seconds", 12.0) or 12.0),
+            )
+            poll_seconds = max(
+                1.0,
+                float(getattr(panel_cfg, "result_fallback_poll_interval_seconds", 5.0) or 5.0),
+            )
+            max_attempts = max(
+                1,
+                int(getattr(panel_cfg, "result_fallback_max_attempts", 4) or 4),
+            )
+            not_before = max(0.0, float(fallback_not_before_monotonic))
+            now_mono = float(time.monotonic())
+            if now_mono < not_before:
+                wait_s = not_before - now_mono
+                logger.info(
+                    "%s: aguardando %.1fs antes da consulta de fallback ao painel trade_id=%s signal_key=%s",
+                    prefix,
+                    float(wait_s),
+                    trade_id,
+                    signal_key,
+                )
+                time.sleep(float(wait_s))
+            elif delay_seconds > 0.0 and fallback_not_before_monotonic <= 0.0:
+                logger.info(
+                    "%s: aguardando %.1fs antes da consulta de fallback ao painel trade_id=%s signal_key=%s",
+                    prefix,
+                    float(delay_seconds),
+                    trade_id,
+                    signal_key,
+                )
+                time.sleep(float(delay_seconds))
+
+            signal_ts = _compact_numeric_value(signal_ctx.get("signal_ts"))
+            for attempt_idx in range(1, int(max_attempts) + 1):
+                logger.warning(
+                    "%s: falha na leitura da corretora. Consultando painel (%d/%d) trade_id=%s signal_key=%s symbol=%s direction=%s",
+                    prefix,
+                    int(attempt_idx),
+                    int(max_attempts),
+                    trade_id_txt or "-",
+                    signal_key or "-",
+                    str(symbol or "").strip().upper(),
+                    str(direction or "").strip().lower(),
+                )
+                try:
+                    obj = bot._panel_fetch_signal_result(trade_id_txt, signal_key, signal_ts=signal_ts)
+                except Exception as e:
+                    logger.warning("%s: erro ao consultar fallback no painel: %s", prefix, e)
+                    obj = None
+                if isinstance(obj, dict):
+                    found = bool(obj.get("found"))
+                    trade_found = bool(obj.get("trade_found"))
+                    effective_result = _normalize_result_value(obj.get("effective_result"))
+                    result_source = str(obj.get("effective_result_source") or "").strip().lower()
+                    if found and effective_result:
+                        logger.info(
+                            "%s: resultado via painel=%s source=%s trade_found=%s signal_key=%s",
+                            prefix,
+                            effective_result.upper(),
+                            result_source or "-",
+                            bool(trade_found),
+                            signal_key,
+                        )
+                        return effective_result, obj
+                    logger.info(
+                        "%s: painel ainda sem effective_result utilizável found=%s trade_found=%s signal_key=%s",
+                        prefix,
+                        bool(found),
+                        bool(trade_found),
+                        signal_key,
+                    )
+                else:
+                    logger.warning("%s: painel não retornou resposta válida na tentativa %d/%d.", prefix, int(attempt_idx), int(max_attempts))
+                if attempt_idx < int(max_attempts):
+                    time.sleep(float(poll_seconds))
+            return None, None
+
+        def _fetch_result_from_panel_once(
+            trade_id: str,
+            symbol: str,
+            direction: str,
+            signal_ctx: dict,
+            prefix: str,
+        ) -> tuple[str | None, dict | None]:
+            panel_cfg = bot._panel_cfg()
+            if panel_cfg is None:
+                return None, None
+            trade_id_txt = str(trade_id or "").strip()
+            signal_key = str(signal_ctx.get("signal_key") or "").strip()
+            if not trade_id_txt and not signal_key:
+                return None, None
+            signal_ts = _compact_numeric_value(signal_ctx.get("signal_ts"))
+            try:
+                obj = bot._panel_fetch_signal_result(trade_id_txt, signal_key, signal_ts=signal_ts)
+            except Exception as e:
+                logger.warning("%s: erro ao consultar resultado pendente no painel: %s", prefix, e)
+                return None, None
+            if not isinstance(obj, dict):
+                return None, None
+            found = bool(obj.get("found"))
+            trade_found = bool(obj.get("trade_found"))
+            effective_result = _normalize_result_value(obj.get("effective_result"))
+            result_source = str(obj.get("effective_result_source") or "").strip().lower()
+            if found and effective_result:
+                logger.info(
+                    "%s: resultado pendente via painel=%s source=%s trade_found=%s signal_key=%s",
+                    prefix,
+                    effective_result.upper(),
+                    result_source or "-",
+                    bool(trade_found),
+                    signal_key or "-",
+                )
+                return effective_result, obj
+            logger.info(
+                "%s: painel ainda sem resultado pendente trade_found=%s signal_key=%s",
+                prefix,
+                bool(trade_found),
+                signal_key or "-",
+            )
+            return None, obj
+
+        def _finalize_pending_panel_trade(tr: dict[str, object], result: str, result_source: str, panel_result_obj: dict | None) -> None:
+            symbol = str(tr.get("symbol") or "").strip()
+            direction = str(tr.get("direction") or "").strip().lower()
+            trade_id = str(tr.get("trade_id") or "").strip()
+            signal_ctx = dict(tr.get("signal_ctx") or {})
+            stake_used = tr.get("stake_used")
+            payout_rate = tr.get("payout_rate")
+            overlap_prefix = str(tr.get("prefix") or "MT5 Sobreposicao").strip() or "MT5 Sobreposicao"
+
+            _beep_result(result)
+
+            stake_used_num = None
+            try:
+                if stake_used is not None:
+                    stake_used_num = float(stake_used)
+            except Exception:
+                stake_used_num = None
+
+            if result in ("win", "loss"):
+                try:
+                    bot._update_strategy_after_result(result, stake_used=stake_used_num)
+                except Exception:
+                    logger.exception("%s: falha ao atualizar estrategia apos resultado pendente.", overlap_prefix)
+            else:
+                logger.info("%s: resultado %s nao altera a estrategia.", overlap_prefix, str(result).upper())
+
+            from .config import load_config
+
+            updated_cfg = load_config(args.config)
+            st = updated_cfg.strategy_state
+
+            used = float(stake_used_num) if stake_used_num is not None else float(getattr(st, "current_stake", 0.0) or 0.0)
+            try:
+                pr = float(payout_rate) if payout_rate is not None else float(updated_cfg.payout or 0.85)
+            except Exception:
+                pr = float(updated_cfg.payout or 0.85)
+            if result == "win":
+                profit_val = float(used) * float(pr)
+            elif result == "loss":
+                profit_val = -float(used)
+            else:
+                profit_val = 0.0
+
+            result_msg = (
+                f"Resultado confirmado na {_result_source_label(result_source)}: "
+                f"{str(result).upper()} em {symbol.upper()}."
+            )
+
+            if not str(result_source or "").startswith("panel"):
+                _emit_panel_status_event(
+                    "trade_result",
+                    result_msg,
+                    signal_ctx,
+                    overlap_prefix,
+                    trade_id=trade_id,
+                    iq_symbol=symbol,
+                    direction=direction,
+                    result=result,
+                    result_source=result_source or "broker",
+                    is_gale=False,
+                )
+                _emit_panel_trade_event(
+                    "trade_result",
+                    {
+                        "trade_id": trade_id,
+                        "iq_symbol": symbol,
+                        "direction": direction,
+                        "result": result,
+                        "is_gale": False,
+                        "status": "fechado / " + str(result).lower(),
+                        "lucro": profit_val,
+                        "profit_estimate": profit_val,
+                        "session_profit": st.session_profit,
+                        "stop_win": st.stop_win_target,
+                        "stop_loss": st.stop_loss_target,
+                        "stage": "trade_result",
+                        "message": result_msg,
+                        "result_source": result_source or "broker",
+                    },
+                    signal_ctx,
+                    overlap_prefix,
+                )
+            else:
+                logger.info("%s: resultado vindo do painel sera usado internamente; nao sera reenviado ao painel.", overlap_prefix)
+                _emit_panel_status_event(
+                    "trade_result_fallback",
+                    f"Resultado confirmado via painel/MetaTrader: {str(result).upper()} em {symbol.upper()}.",
+                    signal_ctx,
+                    overlap_prefix,
+                    trade_id=trade_id,
+                    iq_symbol=symbol,
+                    direction=direction,
+                    result=result,
+                    result_source=result_source or "panel",
+                    is_gale=False,
+                )
+
+            _emit_panel_status_event(
+                "strategy_updated",
+                _strategy_next_hand_message(
+                    str(getattr(st, "next_step_description", "") or ""),
+                    float(getattr(st, "current_stake", 0.0) or 0.0),
+                ),
+                signal_ctx,
+                overlap_prefix,
+                trade_id=trade_id,
+                iq_symbol=symbol,
+                direction=direction,
+                result=result,
+                next_step_description=str(getattr(st, "next_step_description", "") or ""),
+                next_stake=float(getattr(st, "current_stake", 0.0) or 0.0),
+                is_gale=False,
+            )
+            _dismiss_notification_cards(overlap_prefix)
+
+            try:
+                gale1_ok = bool(getattr(st, "gale1_enabled", True))
+            except Exception:
+                gale1_ok = True
+            if result == "loss" and gale1_ok:
+                logger.warning(
+                    "%s: LOSS confirmado com sobreposicao ativa. Gale 1 automatico nao sera executado neste modo.",
+                    overlap_prefix,
+                )
+
+        def _process_pending_panel_trades() -> None:
+            if not pending_panel_trades:
+                return
+            panel_cfg = bot._panel_cfg()
+            if panel_cfg is None:
+                return
+            poll_seconds = max(
+                1.0,
+                float(getattr(panel_cfg, "result_fallback_poll_interval_seconds", 5.0) or 5.0),
+            )
+            now_mono = float(time.monotonic())
+            done_ids: list[str] = []
+            for tr in pending_panel_trades:
+                trade_id = str(tr.get("trade_id") or "").strip()
+                symbol = str(tr.get("symbol") or "").strip().upper()
+                if not trade_id:
+                    done_ids.append(trade_id)
+                    continue
+                ready_at = float(tr.get("ready_at_monotonic") or 0.0)
+                next_poll_at = float(tr.get("next_poll_at_monotonic") or 0.0)
+                if now_mono < ready_at or now_mono < next_poll_at:
+                    continue
+                tr["next_poll_at_monotonic"] = now_mono + float(poll_seconds)
+                result, obj = _fetch_result_from_panel_once(
+                    trade_id,
+                    str(tr.get("symbol") or ""),
+                    str(tr.get("direction") or ""),
+                    dict(tr.get("signal_ctx") or {}),
+                    str(tr.get("prefix") or "MT5 Sobreposicao"),
+                )
+                if result in ("win", "loss", "draw"):
+                    result_source = "panel"
+                    if isinstance(obj, dict):
+                        panel_source = str(obj.get("effective_result_source") or "").strip().lower()
+                        if panel_source:
+                            result_source = "panel_" + panel_source
+                    _finalize_pending_panel_trade(tr, result, result_source, obj)
+                    done_ids.append(trade_id)
+                    logger.info("MT5 Sobreposicao: trade pendente finalizado trade_id=%s symbol=%s.", trade_id, symbol)
+            if done_ids:
+                pending_panel_trades[:] = [
+                    tr for tr in pending_panel_trades if str(tr.get("trade_id") or "").strip() not in set(done_ids)
+                ]
+
         def process_signal(data: dict):
-            nonlocal last_license_check, pause_trading, last_live_cfg, pending_arm
+            nonlocal last_license_check, pause_trading, last_live_cfg, pending_arm, last_prepared_symbol
             
             # Verificação de licença a cada 5 minutos (300 segundos)
             now_ts = time.time()
@@ -487,42 +1166,27 @@ def main(argv: list[str] | None = None) -> int:
                 _clear_pending_signals()
                 return
 
+            lock_acquired = False
             try:
-                symbol0 = str(data.get("symbol") or "").strip().upper()
-                direction0 = str(data.get("direction") or "").strip().lower()
-                timeframe0 = str(data.get("timeframe") or "").strip().upper()
-                expiry0 = str(data.get("expiry") or "").strip()
-                ts0 = str(data.get("timestamp") or "").strip()
-                event_key = f"{symbol0}|{direction0}|{timeframe0}|{expiry0}|{ts0}"
-                now_ev = time.monotonic()
-                last_ev = recent_events.get(event_key)
-                if last_ev is not None and (now_ev - float(last_ev)) < 3.0:
-                    logger.warning("MT5 sinal DUPLICADO ignorado: %s", event_key)
+                live_cfg_for_lock = load_config(args.config)
+                if live_cfg_for_lock is not None:
+                    last_live_cfg = live_cfg_for_lock
+            except Exception:
+                live_cfg_for_lock = None
+            cfg_for_lock = live_cfg_for_lock or last_live_cfg or config
+            allow_overlap_trades = not bool(
+                getattr(getattr(cfg_for_lock, "gui", None), "prevent_overlapping_trades", True)
+            )
+
+            if allow_overlap_trades:
+                trade_lock.acquire()
+                lock_acquired = True
+            else:
+                if not trade_lock.acquire(blocking=False):
+                    logger.warning("MT5 sinal IGNORADO: O robô já está processando um trade.")
                     _clear_pending_signals()
                     return
-                recent_events[event_key] = float(now_ev)
-                recent_events_order.append(event_key)
-                if len(recent_events_order) > 250:
-                    old = recent_events_order.pop(0)
-                    recent_events.pop(old, None)
-                if len(recent_events_order) > 10:
-                    cutoff = now_ev - 180.0
-                    while recent_events_order:
-                        k0 = recent_events_order[0]
-                        t0 = recent_events.get(k0)
-                        if t0 is None or float(t0) < cutoff:
-                            recent_events_order.pop(0)
-                            recent_events.pop(k0, None)
-                            continue
-                        break
-            except Exception:
-                pass
-
-            # Se já houver um trade em andamento, ignora este sinal e limpa os arquivos
-            if not trade_lock.acquire(blocking=False):
-                logger.warning("MT5 sinal IGNORADO: O robô já está processando um trade.")
-                _clear_pending_signals()
-                return
+                lock_acquired = True
 
             try:
                 orig_gui = bot._gui
@@ -550,6 +1214,7 @@ def main(argv: list[str] | None = None) -> int:
                 # Normalização de direção (call/put/buy/sell/up/down)
                 if direction in ("buy", "up"): direction = "call"
                 if direction in ("sell", "down"): direction = "put"
+                signal_ctx = _extract_signal_context(data, signal_envelope)
                 
                 if action == "ping":
                     # Verifica se o robô deve ignorar pings
@@ -561,6 +1226,22 @@ def main(argv: list[str] | None = None) -> int:
                 if not symbol or direction not in ("call", "put"):
                     logger.warning("MT5 sinal: Dados inválidos ou direção não suportada: %s", data)
                     return
+
+                if str(signal_ctx.get("signal_key") or "").strip():
+                    logger.info(
+                        "MT5 sinal: signal_key recebido=%s symbol=%s direction=%s action=%s",
+                        str(signal_ctx.get("signal_key") or "").strip(),
+                        symbol.upper(),
+                        direction,
+                        action,
+                    )
+                else:
+                    logger.warning(
+                        "MT5 sinal: signal_key ausente no sinal recebido symbol=%s direction=%s action=%s",
+                        symbol.upper(),
+                        direction,
+                        action,
+                    )
 
                 def _tf_to_expiry(tf: str) -> tuple[int, str] | None:
                     s = str(tf or "").strip().lower()
@@ -619,9 +1300,9 @@ def main(argv: list[str] | None = None) -> int:
                     now_epoch = float(time.time())
                     if sig_ts is not None:
                         try:
-                            max_age = float(getattr(getattr(last_live_cfg, "gui", None), "signal_max_age_seconds", 20.0) or 20.0)
+                            max_age = float(getattr(getattr(last_live_cfg, "gui", None), "signal_max_age_seconds", 50.0) or 50.0)
                         except Exception:
-                            max_age = 20.0
+                            max_age = 50.0
                         signal_age = float(now_epoch - float(sig_ts))
                         if signal_age > float(max_age):
                             if skip_signal_age_check:
@@ -643,14 +1324,21 @@ def main(argv: list[str] | None = None) -> int:
                                 _clear_pending_signals()
                                 return
                         if last_batch_signal_ts is not None and int(float(sig_ts)) == int(float(last_batch_signal_ts)):
-                            logger.warning(
-                                "MT5 sinal IGNORADO: lote de sinais (timestamp) já consumido: %s %s ts=%s",
-                                symbol,
-                                direction,
-                                str(sig_ts_raw),
-                            )
-                            _clear_pending_signals()
-                            return
+                            if skip_signal_age_check:
+                                logger.info(
+                                    "MT5 sinal EXECUTE: ignorando dedupe por timestamp porque ha ARM pendente para %s %s.",
+                                    str(symbol or "").strip().upper(),
+                                    str(tf_raw or "").strip().upper() or "-",
+                                )
+                            else:
+                                logger.warning(
+                                    "MT5 sinal IGNORADO: lote de sinais (timestamp) já consumido: %s %s ts=%s",
+                                    symbol,
+                                    direction,
+                                    str(sig_ts_raw),
+                                )
+                                _clear_pending_signals()
+                                return
                 except Exception:
                     pass
                 
@@ -665,6 +1353,21 @@ def main(argv: list[str] | None = None) -> int:
                     live_cfg = None
 
                 cfg_use = live_cfg or last_live_cfg or config
+                current_symbol_upper = str(symbol or "").strip().upper()
+                single_active_mode_enabled = False
+                if cfg_use is not None:
+                    try:
+                        single_active_mode_enabled = bool(
+                            getattr(cfg_use.strategy_state, "single_active_mode", False)
+                        )
+                    except Exception:
+                        single_active_mode_enabled = False
+                iq_single_active_mode = bool((not use_puma_flow) and single_active_mode_enabled)
+                same_last_prepared_symbol = bool(
+                    single_active_mode_enabled
+                    and current_symbol_upper
+                    and str(last_prepared_symbol or "").strip().upper() == current_symbol_upper
+                )
 
                 if cfg_use is not None:
                     try:
@@ -768,7 +1471,12 @@ def main(argv: list[str] | None = None) -> int:
                             pending_tf or "-",
                         )
                         try:
-                            bot._panel_emit(
+                            pending_signal_ctx = {
+                                "signal_key": pending_arm.get("signal_key"),
+                                "signal_ts": pending_arm.get("signal_ts"),
+                                "fonte": pending_arm.get("fonte"),
+                            }
+                            _emit_panel_trade_event(
                                 "trade_result",
                                 {
                                     "trade_id": pending_trade_id,
@@ -778,7 +1486,10 @@ def main(argv: list[str] | None = None) -> int:
                                     "is_gale": False,
                                     "status": "cancelado / timeout_execute",
                                     "lucro": 0.0,
+                                    "profit_estimate": 0.0,
                                 },
+                                pending_signal_ctx,
+                                "MT5",
                             )
                         except Exception:
                             pass
@@ -799,6 +1510,27 @@ def main(argv: list[str] | None = None) -> int:
                         or incoming_timeframe == pending_timeframe
                     )
                     if action == "arm" and same_pending_symbol and same_pending_timeframe:
+                        if single_active_mode_enabled:
+                            try:
+                                prepared_stake = float(bot._prepare_trade_current_asset_only())
+                                if iq_single_active_mode:
+                                    logger.info(
+                                        "IQ ativo unico: renovando preparacao no ativo atual (%s) com tempo + valor.",
+                                        pending_symbol,
+                                    )
+                                pending_arm["stake"] = float(prepared_stake)
+                                logger.info(
+                                    "MT5 sinal ARM RENOVADO: %s em modo ativo unico; reaproveitando ativo %s e preparando tempo + valor.",
+                                    ("PUMA" if use_puma_flow else "IQ"),
+                                    pending_symbol,
+                                )
+                                if not use_puma_flow:
+                                    logger.info("IQ ativo unico reaproveitado: %s", pending_symbol)
+                            except Exception as e:
+                                logger.warning(
+                                    "MT5 sinal ARM RENOVADO: falha ao atualizar apenas o valor no modo ativo unico (%s).",
+                                    e,
+                                )
                         wait_expiry_seconds = int(max(60, _resolve_signal_expiry_seconds()))
                         wait_timeout_seconds = int(wait_expiry_seconds + 60)
                         pending_arm["deadline_monotonic"] = float(time.monotonic()) + float(wait_timeout_seconds)
@@ -815,7 +1547,12 @@ def main(argv: list[str] | None = None) -> int:
                             str(pending_arm.get("direction") or "").strip().lower() or "-",
                         )
                         try:
-                            bot._panel_emit(
+                            pending_signal_ctx = {
+                                "signal_key": pending_arm.get("signal_key"),
+                                "signal_ts": pending_arm.get("signal_ts"),
+                                "fonte": pending_arm.get("fonte"),
+                            }
+                            _emit_panel_trade_event(
                                 "trade_step",
                                 {
                                     "step": "signal_rearmed",
@@ -825,6 +1562,8 @@ def main(argv: list[str] | None = None) -> int:
                                     "execute_timeout_seconds": float(wait_timeout_seconds),
                                     "expiry_seconds": float(wait_expiry_seconds),
                                 },
+                                pending_signal_ctx,
+                                "MT5",
                             )
                         except Exception:
                             pass
@@ -877,32 +1616,73 @@ def main(argv: list[str] | None = None) -> int:
                     # Limpa sinais que possam ter acumulado antes de começar a preparação.
                     _clear_pending_signals()
 
-                    # ARM prepara somente o ativo atual, valor, tempo e botão +.
-                    ok_open = bot._open_asset(symbol, step_delay_seconds=asset_step_delay, stage_delay_seconds=asset_stage_delay)
-                    if not ok_open:
-                        logger.warning("MT5 sinal IGNORADO: não foi possível abrir o ativo (fechado/indisponível): %s", symbol)
-                        _clear_pending_signals()
-                        return
-
-                    time.sleep(1.0)
-                    active_asset = bot._get_active_asset_name()
-                    if active_asset:
-                        logger.info("Ativo detectado na tela (Informativo): %s", active_asset)
-
                     try:
-                        prepared_stake = float(bot._prepare_trade())
+                        if single_active_mode_enabled:
+                            logger.info(
+                                "MT5 sinal ARM: %s em modo ativo unico; mantendo o ativo atual %s e preparando apenas tempo + valor.",
+                                ("PUMA" if use_puma_flow else "IQ"),
+                                current_symbol_upper or symbol.upper(),
+                            )
+                            if not use_puma_flow:
+                                logger.info("IQ ativo unico reaproveitado: %s", current_symbol_upper or symbol.upper())
+                            prepared_stake = float(bot._prepare_trade_current_asset_only())
+                        else:
+                            # ARM prepara somente o ativo atual, valor, tempo e botao +.
+                            _emit_panel_status_event(
+                                "asset_open_start",
+                                f"Abrindo {symbol.upper()} na corretora para preparar a entrada.",
+                                signal_ctx,
+                                "MT5",
+                                trade_id=trade_id,
+                                iq_symbol=symbol,
+                                direction=direction,
+                                action=action,
+                                is_gale=False,
+                            )
+                            ok_open = bot._open_asset(symbol, step_delay_seconds=asset_step_delay, stage_delay_seconds=asset_stage_delay)
+                            if not ok_open:
+                                cancel_stage, cancel_msg = _open_asset_cancel_message(symbol)
+                                logger.warning("MT5 sinal IGNORADO: %s", cancel_msg)
+                                _send_whatsapp_cancel_message_if_configured(cancel_msg)
+                                _emit_panel_status_event(
+                                    cancel_stage,
+                                    cancel_msg,
+                                    signal_ctx,
+                                    "MT5",
+                                    trade_id=trade_id,
+                                    iq_symbol=symbol,
+                                    direction=direction,
+                                    action=action,
+                                    is_gale=False,
+                                )
+                                last_prepared_symbol = ""
+                                _clear_pending_signals()
+                                return
+
+                            if bool(getattr(getattr(bot, "_gui", None), "asset_name_ocr_confirm_enabled", False)):
+                                time.sleep(1.0)
+                                active_asset = bot._get_active_asset_name()
+                                if active_asset:
+                                    logger.info("Ativo detectado na tela: %s", active_asset)
+
+                            prepared_stake = float(bot._prepare_trade())
+                        if current_symbol_upper:
+                            last_prepared_symbol = current_symbol_upper
                         wait_expiry_seconds = int(max(60, _resolve_signal_expiry_seconds()))
                         wait_timeout_seconds = int(wait_expiry_seconds + 60)
                         pending_arm = {
                             "trade_id": trade_id,
-                            "symbol": symbol.upper(),
+                            "symbol": current_symbol_upper,
                             "direction": direction,
                             "timeframe": str(tf_raw or "").strip().upper(),
                             "expiry_seconds": int(wait_expiry_seconds),
                             "deadline_monotonic": float(time.monotonic()) + float(wait_timeout_seconds),
                             "stake": float(prepared_stake),
+                            "signal_key": str(signal_ctx.get("signal_key") or "").strip(),
+                            "signal_ts": signal_ctx.get("signal_ts"),
+                            "fonte": str(signal_ctx.get("fonte") or "").strip(),
                         }
-                        bot._panel_emit(
+                        _emit_panel_trade_event(
                             "trade_step",
                             {
                                 "step": "signal_armed",
@@ -913,13 +1693,47 @@ def main(argv: list[str] | None = None) -> int:
                                 "expiry_seconds": float(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0),
                                 "execute_timeout_seconds": float(wait_timeout_seconds),
                             },
+                            signal_ctx,
+                            "MT5",
                         )
                     except RuntimeError as e:
                         if "expiry_option_unavailable:" in str(e):
                             reason = str(e).strip()
+                            cancel_msg = _expiry_cancel_message(symbol, reason)
                             logger.warning(
                                 "MT5 sinal ARM IGNORADO: não foi possível preparar a expiração (%s).",
                                 reason,
+                            )
+                            _emit_panel_status_event(
+                                "trade_cancelled",
+                                cancel_msg,
+                                signal_ctx,
+                                "MT5",
+                                trade_id=trade_id,
+                                iq_symbol=symbol,
+                                direction=direction,
+                                action=action,
+                                result="cancelled",
+                                cancel_reason=reason,
+                                is_gale=False,
+                            )
+                            _emit_panel_trade_event(
+                                "trade_result",
+                                {
+                                    "trade_id": trade_id,
+                                    "iq_symbol": symbol,
+                                    "direction": direction,
+                                    "result": "cancelled",
+                                    "is_gale": False,
+                                    "status": f"cancelado / {reason}",
+                                    "lucro": 0.0,
+                                    "profit_estimate": 0.0,
+                                    "stage": "trade_cancelled",
+                                    "message": cancel_msg,
+                                    "cancel_reason": reason,
+                                },
+                                signal_ctx,
+                                "MT5",
                             )
                             _clear_pending_signals()
                             return
@@ -936,29 +1750,114 @@ def main(argv: list[str] | None = None) -> int:
                     if pending_arm is None:
                         # Sem ARM pendente, qualquer sinal não-ARM executa o fluxo completo.
                         _clear_pending_signals()
-                        ok_open = bot._open_asset(symbol, step_delay_seconds=asset_step_delay, stage_delay_seconds=asset_stage_delay)
-                        if not ok_open:
-                            logger.warning("MT5 sinal IGNORADO: não foi possível abrir o ativo (fechado/indisponível): %s", symbol)
-                            _clear_pending_signals()
-                            return
+                        if single_active_mode_enabled:
+                            logger.info(
+                                "MT5 sinal EXECUTE: %s em modo ativo unico; mantendo o ativo atual %s e preparando tempo + valor antes do clique.",
+                                ("PUMA" if use_puma_flow else "IQ"),
+                                current_symbol_upper or symbol.upper(),
+                            )
+                            if not use_puma_flow:
+                                logger.info("IQ ativo unico reaproveitado: %s", current_symbol_upper or symbol.upper())
+                            if current_symbol_upper:
+                                last_prepared_symbol = current_symbol_upper
+                        else:
+                            _emit_panel_status_event(
+                                "asset_open_start",
+                                f"Abrindo {symbol.upper()} na corretora para executar o trade.",
+                                signal_ctx,
+                                "MT5",
+                                trade_id=trade_id,
+                                iq_symbol=symbol,
+                                direction=direction,
+                                action=action,
+                                is_gale=False,
+                            )
+                            ok_open = bot._open_asset(symbol, step_delay_seconds=asset_step_delay, stage_delay_seconds=asset_stage_delay)
+                            if not ok_open:
+                                cancel_stage, cancel_msg = _open_asset_cancel_message(symbol)
+                                logger.warning("MT5 sinal IGNORADO: %s", cancel_msg)
+                                _send_whatsapp_cancel_message_if_configured(cancel_msg)
+                                _emit_panel_status_event(
+                                    cancel_stage,
+                                    cancel_msg,
+                                    signal_ctx,
+                                    "MT5",
+                                    trade_id=trade_id,
+                                    iq_symbol=symbol,
+                                    direction=direction,
+                                    action=action,
+                                    is_gale=False,
+                                )
+                                last_prepared_symbol = ""
+                                _clear_pending_signals()
+                                return
 
-                        time.sleep(1.0)
-                        active_asset = bot._get_active_asset_name()
-                        if active_asset:
-                            logger.info("Ativo detectado na tela (Informativo): %s", active_asset)
+                            if bool(getattr(getattr(bot, "_gui", None), "asset_name_ocr_confirm_enabled", False)):
+                                time.sleep(1.0)
+                                active_asset = bot._get_active_asset_name()
+                                if active_asset:
+                                    logger.info("Ativo detectado na tela: %s", active_asset)
+                            _emit_panel_status_event(
+                                "asset_opened",
+                                f"Ativo {symbol.upper()} confirmado e aberto. Prosseguindo com o trade.",
+                                signal_ctx,
+                                "MT5",
+                                trade_id=trade_id,
+                                iq_symbol=symbol,
+                                direction=direction,
+                                action=action,
+                                is_gale=False,
+                            )
+                            if current_symbol_upper:
+                                last_prepared_symbol = current_symbol_upper
                     else:
                         logger.info(
                             "MT5 sinal EXECUTE: ativo ja preparado no modo ARM para %s; realizando somente CALL/PUT.",
                             str(pending_arm.get("symbol") or "").strip().upper(),
                         )
 
-                    bot._panel_emit("trade_opened", {
-                        "trade_id": trade_id,
-                        "iq_symbol": symbol,
-                        "direction": direction,
-                        "status": "aberto",
-                        "is_gale": False
-                    })
+                    if pending_arm is not None:
+                        if not str(signal_ctx.get("signal_key") or "").strip():
+                            signal_ctx["signal_key"] = str(pending_arm.get("signal_key") or "").strip()
+                        if signal_ctx.get("signal_ts") is None:
+                            signal_ctx["signal_ts"] = pending_arm.get("signal_ts")
+                        if not str(signal_ctx.get("fonte") or "").strip():
+                            signal_ctx["fonte"] = str(pending_arm.get("fonte") or "").strip()
+
+                    _emit_panel_trade_event(
+                        "trade_started",
+                        {
+                            "trade_id": trade_id,
+                            "iq_symbol": symbol,
+                            "direction": direction,
+                            "action": action,
+                            "status": "iniciado",
+                            "is_gale": False,
+                            "stage": "trade_started",
+                            "message": f"Trade iniciado para {symbol.upper()} {direction.upper()}.",
+                        },
+                        signal_ctx,
+                        "MT5",
+                    )
+
+                    _emit_panel_trade_event(
+                        "trade_opened",
+                        {
+                            "trade_id": trade_id,
+                            "iq_symbol": symbol,
+                            "direction": direction,
+                            "status": "aberto",
+                            "is_gale": False,
+                        },
+                        signal_ctx,
+                        "MT5",
+                    )
+
+                    logger.info(
+                        "MT5: trade_id=%s signal_key=%s pronto para execução.",
+                        trade_id,
+                        str(signal_ctx.get("signal_key") or "").strip() or "-",
+                    )
 
                     if pending_arm is not None:
                         logger.info(
@@ -997,19 +1896,54 @@ def main(argv: list[str] | None = None) -> int:
                         if pending_arm is not None:
                             armed_stake = pending_arm.get("stake")
                             stake_used = float(armed_stake) if armed_stake is not None else None
-                            bot._apply_trade_expiry()
+                            if use_puma_flow:
+                                logger.info(
+                                    "MT5 sinal EXECUTE: PUMA com ARM pendente; mantendo expiracao ja preparada e clicando somente em %s.",
+                                    direction.upper(),
+                                )
+                            elif single_active_mode_enabled:
+                                logger.info(
+                                    "MT5 sinal EXECUTE: IQ em modo ativo unico com ARM pendente; mantendo o ativo atual e clicando somente em %s.",
+                                    direction.upper(),
+                                )
+                            else:
+                                bot._apply_trade_expiry()
                             bot._click_trade_direction(direction, stake_value=stake_used)
                         else:
-                            stake_used = float(bot._execute_trade(direction))
+                            if single_active_mode_enabled:
+                                logger.info(
+                                    "MT5 sinal EXECUTE: %s em modo ativo unico; mantendo o ativo atual, selecionando tempo, preenchendo valor e clicando em %s.",
+                                    ("PUMA" if use_puma_flow else "IQ"),
+                                    direction.upper(),
+                                )
+                                if not use_puma_flow:
+                                    logger.info("IQ ativo unico reaproveitado: %s", current_symbol_upper or symbol.upper())
+                                stake_used = float(bot._prepare_trade_current_asset_only())
+                                bot._click_trade_direction(direction, stake_value=stake_used)
+                            else:
+                                stake_used = float(bot._execute_trade(direction))
                     except RuntimeError as e:
                         if "expiry_option_unavailable:" in str(e):
                             reason = str(e).strip()
+                            cancel_msg = _expiry_cancel_message(symbol, reason)
                             logger.warning(
                                 "MT5 sinal IGNORADO: não foi possível selecionar a expiração (%s). Trade cancelado.",
                                 reason,
                             )
                             try:
-                                bot._panel_emit(
+                                _emit_panel_status_event(
+                                    "trade_cancelled",
+                                    cancel_msg,
+                                    signal_ctx,
+                                    "MT5",
+                                    trade_id=trade_id,
+                                    iq_symbol=symbol,
+                                    direction=direction,
+                                    result="cancelled",
+                                    cancel_reason=reason,
+                                    is_gale=False,
+                                )
+                                _emit_panel_trade_event(
                                     "trade_result",
                                     {
                                         "trade_id": trade_id,
@@ -1019,496 +1953,1355 @@ def main(argv: list[str] | None = None) -> int:
                                         "is_gale": False,
                                         "status": f"cancelado / {reason}",
                                         "lucro": 0.0,
+                                        "profit_estimate": 0.0,
+                                        "stage": "trade_cancelled",
+                                        "message": cancel_msg,
+                                        "cancel_reason": reason,
                                     },
+                                    signal_ctx,
+                                    "MT5",
                                 )
                             except Exception:
                                 pass
                             _clear_pending_signals()
                             return
                         raise
+
+                    _emit_panel_status_event(
+                        "trade_executed",
+                        f"Entrada enviada para {symbol.upper()} {direction.upper()}. Aguardando resultado.",
+                        signal_ctx,
+                        "MT5",
+                        trade_id=trade_id,
+                        iq_symbol=symbol,
+                        direction=direction,
+                        stake=(None if stake_used is None else float(stake_used)),
+                        is_gale=False,
+                    )
+                    _emit_panel_trade_event(
+                        "trade_executed",
+                        {
+                            "trade_id": trade_id,
+                            "iq_symbol": symbol,
+                            "direction": direction,
+                            "entry_at": time.time(),
+                            "stake": (None if stake_used is None else float(stake_used)),
+                            "expiry_seconds": float(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0),
+                            "status": "executado",
+                            "is_gale": False,
+                            "stage": "trade_executed",
+                            "message": f"Entrada executada em {symbol.upper()} {direction.upper()}.",
+                        },
+                        signal_ctx,
+                        "MT5",
+                    )
+
                     pending_arm = None
+                    if allow_overlap_trades:
+                        expiry_seconds_async = int(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0)
+                        if expiry_seconds_async <= 0:
+                            expiry_seconds_async = int(getattr(config, "order_duration_seconds", 0) or 0)
+                        if expiry_seconds_async <= 0:
+                            expiry_seconds_async = 60
+                        ready_at = float(time.monotonic()) + float(expiry_seconds_async)
+                        pending_panel_trades.append(
+                            {
+                                "trade_id": str(trade_id),
+                                "symbol": str(symbol),
+                                "direction": str(direction),
+                                "signal_ctx": dict(signal_ctx),
+                                "stake_used": (None if stake_used is None else float(stake_used)),
+                                "payout_rate": (None if payout_rate is None else float(payout_rate)),
+                                "expiry_seconds": int(expiry_seconds_async),
+                                "ready_at_monotonic": ready_at,
+                                "next_poll_at_monotonic": ready_at,
+                                "prefix": "MT5 Sobreposicao",
+                            }
+                        )
+                        _emit_panel_status_event(
+                            "trade_result_pending",
+                            (
+                                f"Trade executado em {symbol.upper()} {direction.upper()}. "
+                                "Sobreposição ativa: o resultado sera consultado no painel após o vencimento."
+                            ),
+                            signal_ctx,
+                            "MT5 Sobreposicao",
+                            trade_id=trade_id,
+                            iq_symbol=symbol,
+                            direction=direction,
+                            stake=(None if stake_used is None else float(stake_used)),
+                            expiry_seconds=float(expiry_seconds_async),
+                            is_gale=False,
+                        )
+                        logger.info(
+                            "MT5 Sobreposicao: trade agendado para consulta no painel trade_id=%s symbol=%s direction=%s expiry=%ss.",
+                            trade_id,
+                            symbol.upper(),
+                            direction,
+                            int(expiry_seconds_async),
+                        )
+                        return
                     trade_open_dt = datetime.datetime.now()
-                    
-                    # 2. Busca ativa por Balão ou Cronômetro Vermelho
-                    logger.info("MT5: Iniciando monitoramento IMEDIATO (Balão/Top Timer)...")
-                    
-                    result = None
-                    start_wait = time.monotonic()
-                    attempt = 0
-                    timer_was_red = False
+                    if not use_puma_flow:
+                        initial_monitor_delay = 3.0
+                        logger.info(
+                            "MT5: IQ/Bullex aguardando %.1fs apos CALL/PUT antes da primeira leitura do cronometro.",
+                            float(initial_monitor_delay),
+                        )
+                        time.sleep(float(initial_monitor_delay))
+
+                    logger.info("MT5: Iniciando monitoramento (Balão/Top Timer)...")
                     expected_dur = int(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0)
                     if expected_dur <= 0:
                         expected_dur = int(getattr(config, "order_duration_seconds", 0) or 0)
                     if expected_dur <= 0:
                         expected_dur = 300
-                    grace_after_expiry = 120
-                    max_wait = int(max(120, min(1800, expected_dur + grace_after_expiry)))
-                    end_deadline = float(start_wait) + float(max_wait)
-                    last_timer_txt = None
-                    red_hits = 0
-                    red_lost_hits = 0
-                    red_started_at = 0.0
-                    result_phase_started_at = 0.0
-                    result_phase = False
-                    last_status_log_at = 0.0
-                    
-                    while time.monotonic() < end_deadline:
-                        attempt += 1
-                        
-                        # NOVO: Ping do cronômetro no console (se ROI configurado)
-                        timer_txt = bot._read_timer_text()
-                        if timer_txt and timer_txt != last_timer_txt:
-                            last_timer_txt = timer_txt
-                            logger.info("MT5: Cronômetro detectado: %s", timer_txt)
-                        elapsed = time.monotonic() - start_wait
+                    manual_recheck_delay_seconds = 2.0
+                    monitor_retry_count = 0
+                    result = None
+                    result_source = ""
+                    panel_result_obj = None
 
-                        try:
-                            is_red = bool(bot._detect_top_timer_is_red())
-                        except Exception:
-                            is_red = False
-                        if is_red:
-                            red_hits += 1
-                            red_lost_hits = 0
-                            if (not timer_was_red) and red_hits >= 2:
-                                timer_was_red = True
-                                if red_started_at <= 0.0:
-                                    red_started_at = float(time.monotonic())
-                                logger.info("MT5: Cronômetro superior está VERMELHO (contagem regressiva).")
+                    while True:
+                        if monitor_retry_count > 0:
+                            logger.info(
+                                "MT5: Recomeçando rotina de apuração do resultado após confirmação do usuário. Tentativa=%d trade_id=%s",
+                                int(monitor_retry_count + 1),
+                                trade_id,
+                            )
+                        start_wait = time.monotonic()
+                        attempt = 0
+                        timer_was_red = False
+                        last_timer_txt = None
+                        last_valid_timer_seconds = None
+                        last_puma_timer_seconds = None
+                        red_hits = 0
+                        red_lost_hits = 0
+                        red_started_at = 0.0
+                        result_phase_started_at = 0.0
+                        result_phase = False
+                        last_history_check_at = 0.0
+                        last_status_log_at = 0.0
+                        puma_zero_detected_at = 0.0
+                        puma_history_not_before = 0.0
+                        puma_history_attempts = 0
+                        valid_timer_mode = False
+                        result = None
+                        result_source = ""
+                        panel_result_obj = None
+                        initial_timer_txt = bot._read_timer_text()
+                        initial_timer_seconds = _parse_timer_text_seconds(initial_timer_txt)
+                        monitor_expected_dur = int(expected_dur)
+                        if initial_timer_seconds is not None:
+                            monitor_expected_dur = max(15, int(initial_timer_seconds))
+                        if use_puma_flow and initial_timer_seconds is not None:
+                            monitor_expected_dur = max(int(monitor_expected_dur), int(initial_timer_seconds))
+                        grace_after_expiry = 120
+                        max_wait = int(max(120, min(1800, monitor_expected_dur + grace_after_expiry)))
+                        end_deadline = float(start_wait) + float(max_wait)
+                        panel_cfg_current = getattr(getattr(cfg_use, "api", None), "panel", None)
+                        fallback_delay_seconds = max(
+                            0.0,
+                            float(getattr(panel_cfg_current, "result_fallback_delay_seconds", 12.0) or 12.0),
+                        )
+                        panel_fallback_not_before = float(start_wait) + float(monitor_expected_dur) + float(fallback_delay_seconds)
+                        if initial_timer_seconds is None:
+                            logger.warning(
+                                "MT5: Cronometro inicial ausente/invalido (%s). Emitindo 5 bipes e mantendo fallback de monitoramento.",
+                                str(initial_timer_txt or "<vazio>"),
+                            )
+                            logger.info(
+                                "MT5: Modo monitoramento= %s",
+                                "fallback_tempo_maximo_puma" if use_puma_flow else "fallback_vermelho",
+                            )
+                            if monitor_retry_count <= 0:
+                                _beep_n(5, freq=1500, duration_ms=180)
                         else:
-                            red_hits = 0
-                            if timer_was_red:
-                                red_lost_hits += 1
-                        red_ready = bool(timer_was_red) and (red_started_at > 0.0) and ((time.monotonic() - float(red_started_at)) >= 30.0)
-                        trade_over = elapsed >= float(expected_dur)
-                        if (not result_phase) and (time.monotonic() - float(last_status_log_at)) >= 30.0:
-                            last_status_log_at = float(time.monotonic())
-                            rem = max(0, int(float(expected_dur) - float(elapsed)))
-                            if timer_was_red and red_started_at > 0.0 and (not red_ready):
-                                waited = max(0, int(time.monotonic() - float(red_started_at)))
+                            valid_timer_mode = True
+                            if use_puma_flow:
+                                logger.info("MT5: Modo monitoramento= cronometro_total_puma")
                                 logger.info(
-                                    "MT5: Vermelho detectado. Aguardando janela mínima (30s). waited=%ds faltam=%ds p/ habilitar verificação.",
-                                    int(waited),
-                                    max(0, 30 - int(waited)),
-                                )
-                            elif not timer_was_red:
-                                logger.info("MT5: Aguardando cronômetro ficar vermelho... faltam~%ds p/ expiração.", int(rem))
-                        if (not result_phase) and (red_ready or trade_over):
-                            result_phase = True
-                            result_phase_started_at = float(time.monotonic())
-                            if trade_over and (not timer_was_red):
-                                logger.warning(
-                                    "MT5: Tempo máximo do trade atingido (expiração=%ds) sem detectar cronômetro vermelho. Iniciando verificação de resultado...",
-                                    int(expected_dur),
+                                    "MT5: Cronometro total inicial valido: %s (%ds). Busca no histórico inicia quando o contador estiver proximo de zero.",
+                                    str(initial_timer_txt),
+                                    int(initial_timer_seconds),
                                 )
                             else:
-                                logger.info("MT5: Janela de verificação habilitada (vermelho>=30s ou expiração atingida).")
+                                logger.info("MT5: Modo monitoramento= timer_valido")
+                                logger.info(
+                                    "MT5: Cronometro inicial valido: %s (%ds). Busca de resultado so inicia apos vermelho<=30s + 30s.",
+                                    str(initial_timer_txt),
+                                    int(initial_timer_seconds),
+                                )
 
-                        if result_phase:
-                            visual_res = bot._detect_visual_result(bot._gui)
-                            if visual_res:
-                                logger.info("MT5: Balão detectado (%s) na tentativa %d.", visual_res.upper(), attempt)
-                                result = visual_res
-                                break
-                            if (time.monotonic() - float(result_phase_started_at)) >= 70.0:
-                                break
-                        
-                        if attempt % 5 == 0:
-                            logger.info("MT5: Monitorando trade... (%ds decorridos)", int(time.monotonic() - start_wait))
+                        while time.monotonic() < end_deadline:
+                            attempt += 1
+                            prev_puma_timer_seconds = last_puma_timer_seconds
                             
-                        if result_phase:
-                            sleep_s = 1.0
-                        elif timer_was_red or is_red:
-                            sleep_s = 1.0
-                        else:
-                            sleep_s = 2.0
-                        time.sleep(float(sleep_s))
-
-                    if not result:
-                        try:
-                            tag = f"{trade_id}_t{int(time.time())}"
-                            res_dbg = bot._detect_result_balloon_cv_only(bot._gui, debug_tag=tag)
-                            if res_dbg:
-                                result = res_dbg
-                        except Exception:
-                            pass
-
-                    if not result:
-                        try:
-                            g = bot._gui
-                            hist_roi = getattr(g, "trading_history_roi", None)
-                            if g.trading_history_click is not None and hist_roi is not None:
-                                tag = f"{trade_id}_hist_t{int(time.time())}"
-                                hist = bot._detect_last_trade_from_history_roi(g, debug_tag=tag)
-                                if isinstance(hist, dict):
-                                    rr = str(hist.get("result") or "").strip().lower()
-                                    txt = str(hist.get("text") or "").upper()
-                                    sym_norm = re.sub(r"[^A-Z0-9]", "", str(symbol or "").upper())
-                                    if rr in ("win", "loss") and (not sym_norm or sym_norm in txt):
-                                        logger.info("MT5: Resultado via histórico (%s).", rr.upper())
-                                        result = rr
-                                    else:
-                                        logger.warning("MT5: Histórico não confirmou resultado (result=%s sym_ok=%s).", rr, bool(sym_norm and sym_norm in txt))
-                        except Exception:
-                            pass
-
-                    if not result:
-                        try:
-                            g = bot._gui
-                            if bool(getattr(g, "manual_result_prompt_enabled", True)):
-                                timeout_s = float(getattr(g, "manual_result_prompt_timeout_seconds", 120.0) or 120.0)
-                                logger.warning(
-                                    "MT5: Resultado não confirmado. Aguardando confirmação manual (até %.0fs)...",
-                                    float(timeout_s),
-                                )
-                                manual = _prompt_manual_result(trade_id, symbol, direction, timeout_s)
-                                if manual in ("win", "loss"):
-                                    result = manual
-                        except Exception:
-                            pass
-
-                    if result:
-                        _beep_result(result)
-                        bot._update_strategy_after_result(result, stake_used=float(stake_used))
-
-                        from .config import load_config
-
-                        updated_cfg = load_config(args.config)
-                        st = updated_cfg.strategy_state
-
-                        used = float(stake_used) if stake_used is not None else float(st.current_stake)
-                        pr = payout_rate if payout_rate is not None else float(updated_cfg.payout or 0.85)
-                        profit_val = (float(used) * float(pr)) if result == "win" else -float(used)
-
-                        bot._panel_emit(
-                            "trade_result",
-                            {
-                                "trade_id": trade_id,
-                                "iq_symbol": symbol,
-                                "direction": direction,
-                                "result": result,
-                                "is_gale": False,
-                                "status": "fechado / " + result.lower(),
-                                "lucro": profit_val,
-                                "session_profit": st.session_profit,
-                                "stop_win": st.stop_win_target,
-                                "stop_loss": st.stop_loss_target,
-                            },
-                        )
-
-                        try:
-                            prof = float(st.session_profit)
-                            stop_hit = False
-                            if st.stop_win_target is not None and prof >= float(st.stop_win_target):
-                                stop_hit = True
-                            if st.stop_loss_target is not None and prof <= -abs(float(st.stop_loss_target)):
-                                stop_hit = True
-                            if stop_hit:
-                                logger.warning("MT5: Meta atingida. Ignorando próximos sinais até religar.")
-                                _clear_pending_signals()
-                                return
-                        except Exception:
-                            pass
-
-                        if result == "loss":
-                            try:
-                                live_cfg_after = load_config(args.config)
-                                st_after = live_cfg_after.strategy_state
-                                gale1_ok = bool(getattr(st_after, "gale1_enabled", True))
-                            except Exception:
-                                gale1_ok = True
-
-                            if not gale1_ok:
-                                logger.info("MT5: LOSS confirmado. Re-entrada (Gale 1) desativada nas estratégias.")
-                                return
-
-                            logger.info("MT5: LOSS confirmado. Executando Re-entrada (Gale 1)...")
-                            logger.info("MT5 (Gale): mantendo ativo atual (sem reabrir) para Re-entrada.")
-
-                            finish_time_gale = bot._find_expiry_finish_time(bot._gui)
-
-                            bot._panel_emit(
-                                "trade_opened",
-                                {
-                                    "trade_id": trade_id,
-                                    "iq_symbol": symbol,
-                                    "direction": direction,
-                                    "status": "gale 1",
-                                    "is_gale": True,
-                                    "gale_step": 1,
-                                },
-                            )
-
-                            stake_gale_used = float(stake_used) if stake_used is not None else None
-                            payout_gale = None
-                            try:
-                                live_cfg_g = load_config(args.config)
-                            except Exception:
-                                live_cfg_g = None
-                            if live_cfg_g is not None:
-                                try:
-                                    payout_gale = float(live_cfg_g.payout or 0.85)
-                                except Exception:
-                                    payout_gale = 0.85
-                            if stake_gale_used is None:
-                                try:
-                                    stake_gale_used = float(live_cfg_g.gui.stake_value) if live_cfg_g is not None else None
-                                except Exception:
-                                    stake_gale_used = None
-                            try:
-                                stake_gale_used = float(bot._execute_trade(direction, stake_override=stake_gale_used))
-                            except RuntimeError as e:
-                                if "expiry_option_unavailable:" in str(e):
-                                    reason = str(e).strip()
-                                    logger.warning(
-                                        "MT5 (Gale) CANCELADO: não foi possível selecionar a expiração (%s).",
-                                        reason,
-                                    )
-                                    try:
-                                        bot._panel_emit(
-                                            "trade_result",
-                                            {
-                                                "trade_id": trade_id,
-                                                "iq_symbol": symbol,
-                                                "direction": direction,
-                                                "result": "cancelled",
-                                                "is_gale": True,
-                                                "gale_step": 1,
-                                                "status": f"cancelado / {reason}",
-                                                "lucro": 0.0,
-                                            },
-                                        )
-                                    except Exception:
-                                        pass
-                                    _clear_pending_signals()
-                                    return
-                                raise
-                            trade_open_dt_gale = datetime.datetime.now()
-
-                            logger.info(
-                                "MT5 (Gale): Iniciando busca ativa IMEDIATA de resultado (Balão/Top Timer)..."
-                            )
-                            final_res = None
-                            start_wait_gale = time.monotonic()
-                            attempt_gale = 0
-                            timer_was_red_gale = False
-                            expected_dur_gale = int(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0)
-                            if expected_dur_gale <= 0:
-                                expected_dur_gale = int(getattr(config, "order_duration_seconds", 0) or 0)
-                            if expected_dur_gale <= 0:
-                                expected_dur_gale = 300
-                            grace_after_expiry_gale = 120
-                            max_wait_gale = int(max(120, min(1800, expected_dur_gale + grace_after_expiry_gale)))
-                            end_deadline_gale = float(start_wait_gale) + float(max_wait_gale)
-                            red_hits_gale = 0
-                            red_lost_hits_gale = 0
-                            red_started_at_gale = 0.0
-                            result_phase_started_at_gale = 0.0
-                            result_phase_gale = False
-                            last_status_log_at_gale = 0.0
-
-                            while time.monotonic() < end_deadline_gale:
-                                attempt_gale += 1
-
+                            # NOVO: Ping do cronômetro no console (se ROI configurado)
+                            if use_puma_flow and puma_history_not_before > 0.0:
+                                timer_txt = None
+                                timer_seconds = None
+                            else:
                                 timer_txt = bot._read_timer_text()
-                                if timer_txt:
-                                    logger.info("MT5 (Gale): Cronômetro detectado: %s", timer_txt)
-                                elapsed_gale = time.monotonic() - start_wait_gale
-
-                                try:
-                                    is_red_gale = bool(bot._detect_top_timer_is_red())
-                                except Exception:
-                                    is_red_gale = False
-                                if is_red_gale:
-                                    red_hits_gale += 1
-                                    red_lost_hits_gale = 0
-                                    if (not timer_was_red_gale) and red_hits_gale >= 2:
-                                        timer_was_red_gale = True
-                                        if red_started_at_gale <= 0.0:
-                                            red_started_at_gale = float(time.monotonic())
-                                        logger.info("MT5 (Gale): Cronômetro superior está VERMELHO.")
-                                else:
-                                    red_hits_gale = 0
-                                    if timer_was_red_gale:
-                                        red_lost_hits_gale += 1
-                                red_ready_gale = bool(timer_was_red_gale) and (red_started_at_gale > 0.0) and (
-                                    (time.monotonic() - float(red_started_at_gale)) >= 30.0
-                                )
-                                trade_over_gale = elapsed_gale >= float(expected_dur_gale)
-                                if (not result_phase_gale) and (time.monotonic() - float(last_status_log_at_gale)) >= 30.0:
-                                    last_status_log_at_gale = float(time.monotonic())
-                                    rem = max(0, int(float(expected_dur_gale) - float(elapsed_gale)))
-                                    if timer_was_red_gale and red_started_at_gale > 0.0 and (not red_ready_gale):
-                                        waited = max(0, int(time.monotonic() - float(red_started_at_gale)))
+                                timer_seconds = _parse_timer_text_seconds(timer_txt)
+                                if timer_seconds is not None:
+                                    last_valid_timer_seconds = int(timer_seconds)
+                                    last_puma_timer_seconds = int(timer_seconds)
+                                if timer_txt and timer_txt != last_timer_txt:
+                                    last_timer_txt = timer_txt
+                                    if timer_seconds is not None:
+                                        logger.info("MT5: Cronômetro detectado: %s", timer_txt)
+                                    else:
+                                        logger.warning("MT5: Cronômetro lido em formato invalido: %s", timer_txt)
+                            elapsed = time.monotonic() - start_wait
+    
+                            if use_puma_flow:
+                                is_red = False
+                                red_ready = False
+                                timer_gate_seconds = timer_seconds if timer_seconds is not None else last_valid_timer_seconds
+                                if (
+                                    valid_timer_mode
+                                    and puma_zero_detected_at <= 0.0
+                                    and timer_seconds is not None
+                                    and prev_puma_timer_seconds is not None
+                                    and int(prev_puma_timer_seconds) <= 90
+                                    and int(timer_seconds) >= int(prev_puma_timer_seconds) + 45
+                                ):
+                                    timer_was_red = True
+                                    puma_zero_detected_at = float(time.monotonic())
+                                    puma_history_not_before = float(puma_zero_detected_at) + 3.0
+                                    logger.info(
+                                        "MT5: PUMA detectou reset do cronômetro (%ss -> %ss). Trade anterior considerado encerrado; aguardando 3s para consultar histórico.",
+                                        int(prev_puma_timer_seconds),
+                                        int(timer_seconds),
+                                    )
+                                if valid_timer_mode and timer_gate_seconds is not None and timer_gate_seconds < 5:
+                                    timer_was_red = True
+                                    if puma_zero_detected_at <= 0.0:
+                                        puma_zero_detected_at = float(time.monotonic())
+                                        puma_history_not_before = float(puma_zero_detected_at) + 5.0
                                         logger.info(
-                                            "MT5 (Gale): Vermelho detectado. Aguardando janela mínima (30s). waited=%ds faltam=%ds p/ habilitar verificação.",
-                                            int(waited),
-                                            max(0, 30 - int(waited)),
+                                            "MT5: PUMA cronômetro na janela final (%s). Parando leitura do cronômetro e aguardando 5s antes de buscar resultado no histórico.",
+                                            str(timer_txt or f"{int(timer_gate_seconds)}s"),
                                         )
-                                    elif not timer_was_red_gale:
-                                        logger.info("MT5 (Gale): Aguardando cronômetro ficar vermelho... faltam~%ds p/ expiração.", int(rem))
-                                if (not result_phase_gale) and (red_ready_gale or trade_over_gale):
-                                    result_phase_gale = True
-                                    result_phase_started_at_gale = float(time.monotonic())
-                                    if trade_over_gale and (not timer_was_red_gale):
-                                        logger.warning(
-                                            "MT5 (Gale): Tempo máximo do trade atingido (expiração=%ds) sem detectar cronômetro vermelho. Iniciando verificação de resultado...",
-                                            int(expected_dur_gale),
+                                if puma_history_not_before > 0.0 and float(time.monotonic()) >= float(puma_history_not_before):
+                                    red_ready = True
+                            else:
+                                try:
+                                    is_red = bool(bot._detect_top_timer_is_red())
+                                except Exception:
+                                    is_red = False
+                                if is_red:
+                                    red_hits += 1
+                                    red_lost_hits = 0
+                                    if (not timer_was_red) and red_hits >= 2:
+                                        timer_was_red = True
+                                        if (not valid_timer_mode) and red_started_at <= 0.0:
+                                            red_started_at = float(time.monotonic())
+                                        logger.info("MT5: Cronômetro superior está VERMELHO (contagem regressiva).")
+                                else:
+                                    red_hits = 0
+                                    if timer_was_red:
+                                        red_lost_hits += 1
+                                if valid_timer_mode:
+                                    timer_gate_seconds = timer_seconds if timer_seconds is not None else last_valid_timer_seconds
+                                    if is_red and timer_gate_seconds is not None and timer_gate_seconds <= 30 and red_started_at <= 0.0:
+                                        red_started_at = float(time.monotonic())
+                                        logger.info(
+                                            "MT5: Cronometro vermelho com <=30s detectado (%s). Aguardando 30s para iniciar busca de resultado.",
+                                            str(timer_txt or f"{int(timer_gate_seconds)}s"),
+                                        )
+                                    red_ready = (red_started_at > 0.0) and ((time.monotonic() - float(red_started_at)) >= 30.0)
+                                else:
+                                    red_ready = bool(timer_was_red) and (red_started_at > 0.0) and ((time.monotonic() - float(red_started_at)) >= 30.0)
+                            trade_over = elapsed >= float(monitor_expected_dur)
+                            if use_puma_flow:
+                                trade_over_grace = (not valid_timer_mode) and (elapsed >= float(monitor_expected_dur + 60))
+                            else:
+                                trade_over_grace = elapsed >= float(monitor_expected_dur + 60)
+                            if (not result_phase) and (time.monotonic() - float(last_status_log_at)) >= 30.0:
+                                last_status_log_at = float(time.monotonic())
+                                rem = max(0, int(float(monitor_expected_dur) - float(elapsed)))
+                                rem_display = int(timer_seconds) if timer_seconds is not None else int(rem)
+                                if use_puma_flow:
+                                    if timer_seconds is not None:
+                                        logger.info(
+                                            "MT5: PUMA aguardando cronômetro total encerrar... faltam~%ds (OCR=%s).",
+                                            int(rem_display),
+                                            str(timer_txt),
                                         )
                                     else:
-                                        logger.info("MT5 (Gale): Janela de verificação habilitada (vermelho>=30s ou expiração atingida).")
-
-                                if result_phase_gale:
-                                    visual_res_gale = bot._detect_visual_result(bot._gui)
-                                    if visual_res_gale:
                                         logger.info(
-                                            "MT5 (Gale): Balão detectado (%s) na tentativa %d.",
-                                            visual_res_gale.upper(),
-                                            attempt_gale,
+                                            "MT5: PUMA aguardando cronômetro total encerrar... faltam~%ds.",
+                                            int(rem_display),
                                         )
-                                        final_res = visual_res_gale
-                                        break
-                                    if (time.monotonic() - float(result_phase_started_at_gale)) >= 70.0:
-                                        break
-
-                                if result_phase_gale:
-                                    sleep_s = 1.0
-                                elif timer_was_red_gale or is_red_gale:
-                                    sleep_s = 1.0
+                                    if puma_history_not_before > 0.0 and (not red_ready):
+                                        wait_hist = max(0, int(round(float(puma_history_not_before) - float(time.monotonic()))))
+                                        logger.info(
+                                            "MT5: PUMA cronômetro zerado. Aguardando %ds para consultar histórico.",
+                                            int(wait_hist),
+                                        )
+                                elif red_started_at > 0.0 and (not red_ready):
+                                    waited = max(0, int(time.monotonic() - float(red_started_at)))
+                                    logger.info(
+                                        "MT5: Gatilho do cronometro detectado. Aguardando janela minima (30s). waited=%ds faltam=%ds p/ habilitar verificacao.",
+                                        int(waited),
+                                        max(0, 30 - int(waited)),
+                                    )
+                                elif valid_timer_mode and timer_was_red:
+                                    if timer_seconds is not None:
+                                        logger.info(
+                                            "MT5: Cronometro vermelho detectado, aguardando atingir <=30s. leitura=%s.",
+                                            str(timer_txt),
+                                        )
+                                    else:
+                                        logger.info("MT5: Cronometro vermelho detectado, mas OCR do tempo esta invalido.")
+                                elif not timer_was_red:
+                                    if timer_seconds is not None:
+                                        logger.info(
+                                            "MT5: Aguardando cronometro ficar vermelho... faltam~%ds p/ expiracao (OCR=%s).",
+                                            int(rem_display),
+                                            str(timer_txt),
+                                        )
+                                    else:
+                                        logger.info("MT5: Aguardando cronometro ficar vermelho... faltam~%ds p/ expiracao.", int(rem_display))
+                            should_start_result_phase = red_ready or trade_over_grace
+                            if (not result_phase) and should_start_result_phase:
+                                result_phase = True
+                                result_phase_started_at = float(time.monotonic())
+                                if monitor_retry_count > 0:
+                                    logger.info(
+                                        "MT5: Trade finalmente encerrou. Recomeçando a rotina de apuração do resultado trade_id=%s",
+                                        trade_id,
+                                    )
+                                if trade_over_grace and (not red_ready):
+                                    logger.warning(
+                                        "MT5: Tempo maximo do trade excedido em mais de %ss (expiracao=%ds). Iniciando verificacao de resultado por fallback.",
+                                        "60",
+                                        int(monitor_expected_dur),
+                                    )
+                                elif use_puma_flow:
+                                    logger.info("MT5: Janela de verificacao habilitada. modo=historico_puma")
                                 else:
-                                    sleep_s = 2.0
-                                time.sleep(float(sleep_s))
+                                    logger.info(
+                                        "MT5: Janela de verificacao habilitada. modo=%s",
+                                        "timer_valido" if valid_timer_mode else "fallback_vermelho",
+                                    )
+    
+                            if result_phase:
+                                if use_puma_flow:
+                                    now_mono = float(time.monotonic())
+                                    if (now_mono - float(last_history_check_at)) >= 3.0:
+                                        last_history_check_at = now_mono
+                                        puma_history_attempts += 1
+                                        hist_res = _try_result_from_history(trade_id, symbol, "MT5")
+                                        if hist_res in ("win", "loss"):
+                                            result = hist_res
+                                            result_source = "broker_history"
+                                            break
+                                    if puma_history_attempts >= 12 or (time.monotonic() - float(result_phase_started_at)) >= 40.0:
+                                        break
+                                else:
+                                    visual_res = bot._detect_visual_result(bot._gui)
+                                    if visual_res:
+                                        logger.info("MT5: Balão detectado (%s) na tentativa %d.", visual_res.upper(), attempt)
+                                        result = visual_res
+                                        result_source = "broker_balloon"
+                                        break
+                                    if (time.monotonic() - float(result_phase_started_at)) >= 70.0:
+                                        break
+                            
+                            if attempt % 5 == 0:
+                                logger.info("MT5: Monitorando trade... (%ds decorridos)", int(time.monotonic() - start_wait))
+                                
+                            if result_phase:
+                                sleep_s = 1.0
+                            elif timer_was_red or is_red:
+                                sleep_s = 1.0
+                            else:
+                                sleep_s = 2.0
+                            time.sleep(float(sleep_s))
 
-                            if not final_res:
+                        if not result:
+                            if not use_puma_flow:
                                 try:
-                                    tag = f"{trade_id}_g1_t{int(time.time())}"
+                                    tag = f"{trade_id}_t{int(time.time())}"
                                     res_dbg = bot._detect_result_balloon_cv_only(bot._gui, debug_tag=tag)
                                     if res_dbg:
-                                        final_res = res_dbg
+                                        result = res_dbg
+                                        result_source = "broker_balloon_cv"
                                 except Exception:
                                     pass
-
-                            if not final_res:
-                                try:
-                                    g = bot._gui
-                                    hist_roi = getattr(g, "trading_history_roi", None)
-                                    if g.trading_history_click is not None and hist_roi is not None:
-                                        tag = f"{trade_id}_g1_hist_t{int(time.time())}"
-                                        hist = bot._detect_last_trade_from_history_roi(g, debug_tag=tag)
-                                        if isinstance(hist, dict):
-                                            rr = str(hist.get("result") or "").strip().lower()
-                                            txt = str(hist.get("text") or "").upper()
-                                            sym_norm = re.sub(r"[^A-Z0-9]", "", str(symbol or "").upper())
-                                            if rr in ("win", "loss") and (not sym_norm or sym_norm in txt):
-                                                logger.info("MT5 (Gale): Resultado via histórico (%s).", rr.upper())
-                                                final_res = rr
-                                            else:
-                                                logger.warning(
-                                                    "MT5 (Gale): Histórico não confirmou resultado (result=%s sym_ok=%s).",
-                                                    rr,
-                                                    bool(sym_norm and sym_norm in txt),
-                                                )
-                                except Exception:
-                                    pass
-
-                            if not final_res:
-                                try:
-                                    g = bot._gui
-                                    if bool(getattr(g, "manual_result_prompt_enabled", True)):
-                                        timeout_s = float(
-                                            getattr(g, "manual_result_prompt_timeout_seconds", 120.0) or 120.0
-                                        )
+    
+                        if not result:
+                            hist_result = _try_result_from_history(trade_id, symbol, "MT5")
+                            if hist_result in ("win", "loss"):
+                                result = hist_result
+                                result_source = "broker_history"
+    
+                        if not result:
+                            logger.warning(
+                                "MT5: Falha na leitura da corretora apos balão e histórico. Iniciando fallback no painel."
+                            )
+                            panel_res, panel_result_obj = _try_result_from_panel(
+                                trade_id,
+                                symbol,
+                                direction,
+                                signal_ctx,
+                                "MT5",
+                                fallback_not_before_monotonic=panel_fallback_not_before,
+                            )
+                            if panel_res in ("win", "loss", "draw"):
+                                result = panel_res
+                                panel_source = ""
+                                if isinstance(panel_result_obj, dict):
+                                    panel_source = str(panel_result_obj.get("effective_result_source") or "").strip().lower()
+                                result_source = ("panel_" + panel_source) if panel_source else "panel"
+                            elif panel_res == "unknown":
+                                logger.warning("MT5: painel retornou UNKNOWN; solicitando confirmação manual ao usuário.")
+    
+                        if not result:
+                            try:
+                                g = bot._gui
+                                if bool(getattr(g, "manual_result_prompt_enabled", True)):
+                                    timeout_s = float(getattr(g, "manual_result_prompt_timeout_seconds", 120.0) or 120.0)
+                                    logger.warning(
+                                        "MT5: Resultado não confirmado. Exibindo confirmação manual (até %.0fs)...",
+                                        float(timeout_s),
+                                    )
+                                    manual = _prompt_manual_result(trade_id, symbol, direction, timeout_s)
+                                    if manual in ("win", "loss"):
+                                        result = manual
+                                        result_source = "manual_prompt"
+                                    elif manual == "not_finished":
                                         logger.warning(
-                                            "MT5 (Gale): Resultado não confirmado. Aguardando confirmação manual (até %.0fs)...",
-                                            float(timeout_s),
+                                            "MT5: Usuário informou que o trade ainda não finalizou trade_id=%s signal_key=%s",
+                                            trade_id,
+                                            str(signal_ctx.get("signal_key") or "").strip() or "-",
                                         )
-                                        manual = _prompt_manual_result(trade_id, symbol, direction, timeout_s)
-                                        if manual in ("win", "loss"):
-                                            final_res = manual
-                                except Exception:
-                                    pass
-
-                            if final_res:
-                                _beep_result(final_res)
-                                bot._update_strategy_after_result(final_res, stake_used=float(stake_gale_used))
-
-                                updated_cfg = load_config(args.config)
-                                st = updated_cfg.strategy_state
-
-                                used_g = (
-                                    float(stake_gale_used)
-                                    if stake_gale_used is not None
-                                    else float(st.current_stake)
+                                        logger.info(
+                                            "MT5: Voltando ao modo de monitoramento do trade por %.1fs antes da nova checagem.",
+                                            float(manual_recheck_delay_seconds),
+                                        )
+                                        time.sleep(float(manual_recheck_delay_seconds))
+                                        monitor_retry_count += 1
+                                        continue
+                            except Exception:
+                                pass
+    
+                        if result in ("win", "loss"):
+                            logger.info(
+                                "MT5: resultado final escolhido=%s source=%s trade_id=%s signal_key=%s",
+                                result.upper(),
+                                result_source or "broker",
+                                trade_id,
+                                str(signal_ctx.get("signal_key") or "").strip() or "-",
+                            )
+                            _beep_result(result)
+                            bot._update_strategy_after_result(result, stake_used=float(stake_used))
+    
+                            from .config import load_config
+    
+                            updated_cfg = load_config(args.config)
+                            st = updated_cfg.strategy_state
+    
+                            used = float(stake_used) if stake_used is not None else float(st.current_stake)
+                            pr = payout_rate if payout_rate is not None else float(updated_cfg.payout or 0.85)
+                            profit_val = (float(used) * float(pr)) if result == "win" else -float(used)
+                            result_msg = (
+                                f"Resultado confirmado na {_result_source_label(result_source)}: "
+                                f"{result.upper()} em {symbol.upper()}."
+                            )
+    
+                            if not result_source.startswith("panel"):
+                                _emit_panel_status_event(
+                                    "trade_result",
+                                    result_msg,
+                                    signal_ctx,
+                                    "MT5",
+                                    trade_id=trade_id,
+                                    iq_symbol=symbol,
+                                    direction=direction,
+                                    result=result,
+                                    result_source=result_source or "broker",
+                                    is_gale=False,
                                 )
-                                pr_g = payout_gale if payout_gale is not None else float(updated_cfg.payout or 0.85)
-                                profit_gale = (float(used_g) * float(pr_g)) if final_res == "win" else -float(used_g)
-
-                                bot._panel_emit(
+                                _emit_panel_trade_event(
                                     "trade_result",
                                     {
                                         "trade_id": trade_id,
                                         "iq_symbol": symbol,
                                         "direction": direction,
-                                        "result": final_res,
-                                        "is_gale": True,
-                                        "gale_step": 1,
-                                        "status": "fechado / " + final_res.lower(),
-                                        "lucro": profit_gale,
+                                        "result": result,
+                                        "is_gale": False,
+                                        "status": "fechado / " + result.lower(),
+                                        "lucro": profit_val,
+                                        "profit_estimate": profit_val,
                                         "session_profit": st.session_profit,
                                         "stop_win": st.stop_win_target,
                                         "stop_loss": st.stop_loss_target,
+                                        "stage": "trade_result",
+                                        "message": result_msg,
+                                        "result_source": result_source or "broker",
                                     },
+                                    signal_ctx,
+                                    "MT5",
                                 )
                             else:
+                                logger.info("MT5: resultado vindo do painel será usado apenas internamente; não será reenviado ao painel.")
+                                _emit_panel_status_event(
+                                    "trade_result_fallback",
+                                    f"Leitura local falhou. Resultado confirmado via painel/MetaTrader: {result.upper()} em {symbol.upper()}.",
+                                    signal_ctx,
+                                    "MT5",
+                                    trade_id=trade_id,
+                                    iq_symbol=symbol,
+                                    direction=direction,
+                                    result=result,
+                                    result_source=result_source or "panel",
+                                    is_gale=False,
+                                )
+                            _emit_panel_status_event(
+                                "strategy_updated",
+                                _strategy_next_hand_message(
+                                    str(getattr(st, "next_step_description", "") or ""),
+                                    float(getattr(st, "current_stake", 0.0) or 0.0),
+                                ),
+                                signal_ctx,
+                                "MT5",
+                                trade_id=trade_id,
+                                iq_symbol=symbol,
+                                direction=direction,
+                                result=result,
+                                next_step_description=str(getattr(st, "next_step_description", "") or ""),
+                                next_stake=float(getattr(st, "current_stake", 0.0) or 0.0),
+                                is_gale=False,
+                            )
+                            _dismiss_notification_cards("MT5")
+    
+                            try:
+                                prof = float(st.session_profit)
+                                stop_hit = False
+                                if st.stop_win_target is not None and prof >= float(st.stop_win_target):
+                                    stop_hit = True
+                                if st.stop_loss_target is not None and prof <= -abs(float(st.stop_loss_target)):
+                                    stop_hit = True
+                                if stop_hit:
+                                    logger.warning("MT5: Meta atingida. Ignorando próximos sinais até religar.")
+                                    _clear_pending_signals()
+                                    return
+                            except Exception:
+                                pass
+    
+                            if result == "loss":
                                 try:
+                                    live_cfg_after = load_config(args.config)
+                                    st_after = live_cfg_after.strategy_state
+                                    gale1_ok = bool(getattr(st_after, "gale1_enabled", True))
+                                except Exception:
+                                    gale1_ok = True
+    
+                                if not gale1_ok:
+                                    logger.info("MT5: LOSS confirmado. Re-entrada (Gale 1) desativada nas estratégias.")
+                                    return
+    
+                                logger.info("MT5: LOSS confirmado. Executando Re-entrada (Gale 1)...")
+                                logger.info("MT5 (Gale): mantendo ativo atual (sem reabrir) para Re-entrada.")
+    
+                                finish_time_gale = bot._find_expiry_finish_time(bot._gui)
+    
+                                _emit_panel_trade_event(
+                                    "trade_started",
+                                    {
+                                        "trade_id": trade_id,
+                                        "iq_symbol": symbol,
+                                        "direction": direction,
+                                        "status": "gale_1_iniciado",
+                                        "is_gale": True,
+                                        "gale_step": 1,
+                                        "stage": "trade_started",
+                                        "message": f"Gale 1 iniciado para {symbol.upper()} {direction.upper()}.",
+                                    },
+                                    signal_ctx,
+                                    "MT5 (Gale)",
+                                )
+    
+                                _emit_panel_trade_event(
+                                    "trade_opened",
+                                    {
+                                        "trade_id": trade_id,
+                                        "iq_symbol": symbol,
+                                        "direction": direction,
+                                        "status": "gale 1",
+                                        "is_gale": True,
+                                        "gale_step": 1,
+                                    },
+                                    signal_ctx,
+                                    "MT5 (Gale)",
+                                )
+    
+                                stake_gale_used = float(stake_used) if stake_used is not None else None
+                                payout_gale = None
+                                try:
+                                    live_cfg_g = load_config(args.config)
+                                except Exception:
+                                    live_cfg_g = None
+                                if live_cfg_g is not None:
+                                    try:
+                                        payout_gale = float(live_cfg_g.payout or 0.85)
+                                    except Exception:
+                                        payout_gale = 0.85
+                                if stake_gale_used is None:
+                                    try:
+                                        stake_gale_used = float(live_cfg_g.gui.stake_value) if live_cfg_g is not None else None
+                                    except Exception:
+                                        stake_gale_used = None
+                                try:
+                                    if single_active_mode_enabled:
+                                        logger.info(
+                                            "MT5 (Gale): %s em modo ativo unico; mantendo o ativo atual, selecionando tempo, preenchendo valor e clicando em %s.",
+                                            ("PUMA" if use_puma_flow else "IQ"),
+                                            direction.upper(),
+                                        )
+                                        stake_gale_used = float(bot._prepare_trade_current_asset_only(stake_override=stake_gale_used))
+                                        bot._click_trade_direction(direction, stake_value=stake_gale_used)
+                                    else:
+                                        stake_gale_used = float(bot._execute_trade(direction, stake_override=stake_gale_used))
+                                except RuntimeError as e:
+                                    if "expiry_option_unavailable:" in str(e):
+                                        reason = str(e).strip()
+                                        cancel_msg = _expiry_cancel_message(symbol, reason)
+                                        logger.warning(
+                                            "MT5 (Gale) CANCELADO: não foi possível selecionar a expiração (%s).",
+                                            reason,
+                                        )
+                                        try:
+                                            _emit_panel_status_event(
+                                                "trade_cancelled",
+                                                cancel_msg,
+                                                signal_ctx,
+                                                "MT5 (Gale)",
+                                                trade_id=trade_id,
+                                                iq_symbol=symbol,
+                                                direction=direction,
+                                                result="cancelled",
+                                                cancel_reason=reason,
+                                                is_gale=True,
+                                                gale_step=1,
+                                            )
+                                            _emit_panel_trade_event(
+                                                "trade_result",
+                                                {
+                                                    "trade_id": trade_id,
+                                                    "iq_symbol": symbol,
+                                                    "direction": direction,
+                                                    "result": "cancelled",
+                                                    "is_gale": True,
+                                                    "gale_step": 1,
+                                                    "status": f"cancelado / {reason}",
+                                                    "lucro": 0.0,
+                                                    "profit_estimate": 0.0,
+                                                    "stage": "trade_cancelled",
+                                                    "message": cancel_msg,
+                                                    "cancel_reason": reason,
+                                                },
+                                                signal_ctx,
+                                                "MT5 (Gale)",
+                                            )
+                                        except Exception:
+                                            pass
+                                        _clear_pending_signals()
+                                        return
+                                    raise
+    
+                                _emit_panel_status_event(
+                                    "trade_executed",
+                                    f"Gale 1 enviado para {symbol.upper()} {direction.upper()}. Aguardando resultado.",
+                                    signal_ctx,
+                                    "MT5 (Gale)",
+                                    trade_id=trade_id,
+                                    iq_symbol=symbol,
+                                    direction=direction,
+                                    stake=(None if stake_gale_used is None else float(stake_gale_used)),
+                                    is_gale=True,
+                                    gale_step=1,
+                                )
+                                _emit_panel_trade_event(
+                                    "trade_executed",
+                                    {
+                                        "trade_id": trade_id,
+                                        "iq_symbol": symbol,
+                                        "direction": direction,
+                                        "entry_at": time.time(),
+                                        "stake": (None if stake_gale_used is None else float(stake_gale_used)),
+                                        "expiry_seconds": float(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0),
+                                        "status": "gale_1_executado",
+                                        "is_gale": True,
+                                        "gale_step": 1,
+                                        "stage": "trade_executed",
+                                        "message": f"Gale 1 executado em {symbol.upper()} {direction.upper()}.",
+                                    },
+                                    signal_ctx,
+                                    "MT5 (Gale)",
+                                )
+                                trade_open_dt_gale = datetime.datetime.now()
+                                if not use_puma_flow:
+                                    initial_monitor_delay_gale = 3.0
+                                    logger.info(
+                                        "MT5 (Gale): IQ/Bullex aguardando %.1fs apos CALL/PUT antes da primeira leitura do cronometro.",
+                                        float(initial_monitor_delay_gale),
+                                    )
+                                    time.sleep(float(initial_monitor_delay_gale))
+    
+                                logger.info(
+                                    "MT5 (Gale): Iniciando busca ativa de resultado (Balão/Top Timer)..."
+                                )
+                                final_res = None
+                                final_res_source = ""
+                                panel_result_obj_gale = None
+                                expected_dur_gale = int(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0)
+                                if expected_dur_gale <= 0:
+                                    expected_dur_gale = int(getattr(config, "order_duration_seconds", 0) or 0)
+                                if expected_dur_gale <= 0:
+                                    expected_dur_gale = 300
+                                manual_recheck_delay_seconds_gale = 2.0
+                                monitor_retry_count_gale = 0
+    
+                                while True:
+                                    if monitor_retry_count_gale > 0:
+                                        logger.info(
+                                            "MT5 (Gale): Recomeçando rotina de apuração do resultado após confirmação do usuário. Tentativa=%d trade_id=%s",
+                                            int(monitor_retry_count_gale + 1),
+                                            trade_id,
+                                        )
+                                    start_wait_gale = time.monotonic()
+                                    final_res = None
+                                    final_res_source = ""
+                                    panel_result_obj_gale = None
+                                    attempt_gale = 0
+                                    timer_was_red_gale = False
+                                    red_hits_gale = 0
+                                    red_lost_hits_gale = 0
+                                    red_started_at_gale = 0.0
+                                    result_phase_started_at_gale = 0.0
+                                    result_phase_gale = False
+                                    last_history_check_at_gale = 0.0
+                                    last_status_log_at_gale = 0.0
+                                    puma_zero_detected_at_gale = 0.0
+                                    puma_history_not_before_gale = 0.0
+                                    puma_history_attempts_gale = 0
+                                    valid_timer_mode_gale = False
+                                    last_timer_txt_gale = None
+                                    last_valid_timer_seconds_gale = None
+                                    last_puma_timer_seconds_gale = None
+                                    initial_timer_txt_gale = bot._read_timer_text()
+                                    initial_timer_seconds_gale = _parse_timer_text_seconds(initial_timer_txt_gale)
+                                    monitor_expected_dur_gale = int(expected_dur_gale)
+                                    if initial_timer_seconds_gale is not None:
+                                        monitor_expected_dur_gale = max(15, int(initial_timer_seconds_gale))
+                                    if use_puma_flow and initial_timer_seconds_gale is not None:
+                                        monitor_expected_dur_gale = max(int(monitor_expected_dur_gale), int(initial_timer_seconds_gale))
+                                    grace_after_expiry_gale = 120
+                                    max_wait_gale = int(max(120, min(1800, monitor_expected_dur_gale + grace_after_expiry_gale)))
+                                    end_deadline_gale = float(start_wait_gale) + float(max_wait_gale)
+                                    panel_fallback_not_before_gale = float(start_wait_gale) + float(monitor_expected_dur_gale) + float(fallback_delay_seconds)
+                                    if initial_timer_seconds_gale is None:
+                                        logger.warning(
+                                            "MT5 (Gale): Cronometro inicial ausente/invalido (%s). Emitindo 5 bipes e mantendo fallback de monitoramento.",
+                                            str(initial_timer_txt_gale or "<vazio>"),
+                                        )
+                                        logger.info(
+                                            "MT5 (Gale): Modo monitoramento= %s",
+                                            "fallback_tempo_maximo_puma" if use_puma_flow else "fallback_vermelho",
+                                        )
+                                        if monitor_retry_count_gale <= 0:
+                                            _beep_n(5, freq=1500, duration_ms=180)
+                                    else:
+                                        valid_timer_mode_gale = True
+                                        if use_puma_flow:
+                                            logger.info("MT5 (Gale): Modo monitoramento= cronometro_total_puma")
+                                            logger.info(
+                                                "MT5 (Gale): Cronometro total inicial valido: %s (%ds). Busca no histórico inicia quando o contador estiver proximo de zero.",
+                                                str(initial_timer_txt_gale),
+                                                int(initial_timer_seconds_gale),
+                                            )
+                                        else:
+                                            logger.info("MT5 (Gale): Modo monitoramento= timer_valido")
+                                            logger.info(
+                                                "MT5 (Gale): Cronometro inicial valido: %s (%ds). Busca de resultado so inicia apos vermelho<=30s + 30s.",
+                                                str(initial_timer_txt_gale),
+                                                int(initial_timer_seconds_gale),
+                                            )
+    
+                                    while time.monotonic() < end_deadline_gale:
+                                        attempt_gale += 1
+                                        prev_puma_timer_seconds_gale = last_puma_timer_seconds_gale
+        
+                                        if use_puma_flow and puma_history_not_before_gale > 0.0:
+                                            timer_txt = None
+                                            timer_seconds_gale = None
+                                        else:
+                                            timer_txt = bot._read_timer_text()
+                                            timer_seconds_gale = _parse_timer_text_seconds(timer_txt)
+                                            if timer_seconds_gale is not None:
+                                                last_valid_timer_seconds_gale = int(timer_seconds_gale)
+                                                last_puma_timer_seconds_gale = int(timer_seconds_gale)
+                                            if timer_txt and timer_txt != last_timer_txt_gale:
+                                                last_timer_txt_gale = timer_txt
+                                                if timer_seconds_gale is not None:
+                                                    logger.info("MT5 (Gale): Cronometro detectado: %s", timer_txt)
+                                                else:
+                                                    logger.warning("MT5 (Gale): Cronometro lido em formato invalido: %s", timer_txt)
+                                        elapsed_gale = time.monotonic() - start_wait_gale
+        
+                                        if use_puma_flow:
+                                            is_red_gale = False
+                                            red_ready_gale = False
+                                            timer_gate_seconds_gale = (
+                                                timer_seconds_gale if timer_seconds_gale is not None else last_valid_timer_seconds_gale
+                                            )
+                                            if (
+                                                valid_timer_mode_gale
+                                                and puma_zero_detected_at_gale <= 0.0
+                                                and timer_seconds_gale is not None
+                                                and prev_puma_timer_seconds_gale is not None
+                                                and int(prev_puma_timer_seconds_gale) <= 90
+                                                and int(timer_seconds_gale) >= int(prev_puma_timer_seconds_gale) + 45
+                                            ):
+                                                timer_was_red_gale = True
+                                                puma_zero_detected_at_gale = float(time.monotonic())
+                                                puma_history_not_before_gale = float(puma_zero_detected_at_gale) + 3.0
+                                                logger.info(
+                                                    "MT5 (Gale): PUMA detectou reset do cronômetro (%ss -> %ss). Trade anterior considerado encerrado; aguardando 3s para consultar histórico.",
+                                                    int(prev_puma_timer_seconds_gale),
+                                                    int(timer_seconds_gale),
+                                                )
+                                            if valid_timer_mode_gale and timer_gate_seconds_gale is not None and timer_gate_seconds_gale < 5:
+                                                timer_was_red_gale = True
+                                                if puma_zero_detected_at_gale <= 0.0:
+                                                    puma_zero_detected_at_gale = float(time.monotonic())
+                                                    puma_history_not_before_gale = float(puma_zero_detected_at_gale) + 5.0
+                                                    logger.info(
+                                                        "MT5 (Gale): PUMA cronômetro na janela final (%s). Parando leitura do cronômetro e aguardando 5s antes de buscar resultado no histórico.",
+                                                        str(timer_txt or f"{int(timer_gate_seconds_gale)}s"),
+                                                    )
+                                            if puma_history_not_before_gale > 0.0 and float(time.monotonic()) >= float(puma_history_not_before_gale):
+                                                red_ready_gale = True
+                                        else:
+                                            try:
+                                                is_red_gale = bool(bot._detect_top_timer_is_red())
+                                            except Exception:
+                                                is_red_gale = False
+                                            if is_red_gale:
+                                                red_hits_gale += 1
+                                                red_lost_hits_gale = 0
+                                                if (not timer_was_red_gale) and red_hits_gale >= 2:
+                                                    timer_was_red_gale = True
+                                                    if (not valid_timer_mode_gale) and red_started_at_gale <= 0.0:
+                                                        red_started_at_gale = float(time.monotonic())
+                                                    logger.info("MT5 (Gale): Cronômetro superior está VERMELHO.")
+                                            else:
+                                                red_hits_gale = 0
+                                                if timer_was_red_gale:
+                                                    red_lost_hits_gale += 1
+                                            if valid_timer_mode_gale:
+                                                timer_gate_seconds_gale = (
+                                                    timer_seconds_gale if timer_seconds_gale is not None else last_valid_timer_seconds_gale
+                                                )
+                                                if (
+                                                    is_red_gale
+                                                    and timer_gate_seconds_gale is not None
+                                                    and timer_gate_seconds_gale <= 30
+                                                    and red_started_at_gale <= 0.0
+                                                ):
+                                                    red_started_at_gale = float(time.monotonic())
+                                                    logger.info(
+                                                        "MT5 (Gale): Cronometro vermelho com <=30s detectado (%s). Aguardando 30s para iniciar busca de resultado.",
+                                                        str(timer_txt or f"{int(timer_gate_seconds_gale)}s"),
+                                                    )
+                                                red_ready_gale = (red_started_at_gale > 0.0) and (
+                                                    (time.monotonic() - float(red_started_at_gale)) >= 30.0
+                                                )
+                                            else:
+                                                red_ready_gale = bool(timer_was_red_gale) and (red_started_at_gale > 0.0) and (
+                                                    (time.monotonic() - float(red_started_at_gale)) >= 30.0
+                                                )
+                                        trade_over_gale = elapsed_gale >= float(monitor_expected_dur_gale)
+                                        if use_puma_flow:
+                                            trade_over_grace_gale = (not valid_timer_mode_gale) and (
+                                                elapsed_gale >= float(monitor_expected_dur_gale + 60)
+                                            )
+                                        else:
+                                            trade_over_grace_gale = elapsed_gale >= float(monitor_expected_dur_gale + 60)
+                                        if (not result_phase_gale) and (time.monotonic() - float(last_status_log_at_gale)) >= 30.0:
+                                            last_status_log_at_gale = float(time.monotonic())
+                                            rem = max(0, int(float(monitor_expected_dur_gale) - float(elapsed_gale)))
+                                            rem_display = int(timer_seconds_gale) if timer_seconds_gale is not None else int(rem)
+                                            if use_puma_flow:
+                                                if timer_seconds_gale is not None:
+                                                    logger.info(
+                                                        "MT5 (Gale): PUMA aguardando cronômetro total encerrar... faltam~%ds (OCR=%s).",
+                                                        int(rem_display),
+                                                        str(timer_txt),
+                                                    )
+                                                else:
+                                                    logger.info(
+                                                        "MT5 (Gale): PUMA aguardando cronômetro total encerrar... faltam~%ds.",
+                                                        int(rem_display),
+                                                    )
+                                                if puma_history_not_before_gale > 0.0 and (not red_ready_gale):
+                                                    wait_hist = max(
+                                                        0, int(round(float(puma_history_not_before_gale) - float(time.monotonic())))
+                                                    )
+                                                    logger.info(
+                                                        "MT5 (Gale): PUMA cronômetro zerado. Aguardando %ds para consultar histórico.",
+                                                        int(wait_hist),
+                                                    )
+                                            elif red_started_at_gale > 0.0 and (not red_ready_gale):
+                                                waited = max(0, int(time.monotonic() - float(red_started_at_gale)))
+                                                logger.info(
+                                                    "MT5 (Gale): Gatilho do cronometro detectado. Aguardando janela minima (30s). waited=%ds faltam=%ds p/ habilitar verificacao.",
+                                                    int(waited),
+                                                    max(0, 30 - int(waited)),
+                                                )
+                                            elif valid_timer_mode_gale and timer_was_red_gale:
+                                                if timer_seconds_gale is not None:
+                                                    logger.info(
+                                                        "MT5 (Gale): Cronometro vermelho detectado, aguardando atingir <=30s. leitura=%s.",
+                                                        str(timer_txt),
+                                                    )
+                                                else:
+                                                    logger.info("MT5 (Gale): Cronometro vermelho detectado, mas OCR do tempo esta invalido.")
+                                            elif not timer_was_red_gale:
+                                                if timer_seconds_gale is not None:
+                                                    logger.info(
+                                                        "MT5 (Gale): Aguardando cronometro ficar vermelho... faltam~%ds p/ expiracao (OCR=%s).",
+                                                        int(rem_display),
+                                                        str(timer_txt),
+                                                    )
+                                                else:
+                                                    logger.info(
+                                                        "MT5 (Gale): Aguardando cronometro ficar vermelho... faltam~%ds p/ expiracao.",
+                                                        int(rem_display),
+                                                    )
+                                        should_start_result_phase_gale = red_ready_gale or trade_over_grace_gale
+                                        if (not result_phase_gale) and should_start_result_phase_gale:
+                                            result_phase_gale = True
+                                            result_phase_started_at_gale = float(time.monotonic())
+                                            if monitor_retry_count_gale > 0:
+                                                logger.info(
+                                                    "MT5 (Gale): Trade finalmente encerrou. Recomeçando a rotina de apuração do resultado trade_id=%s",
+                                                    trade_id,
+                                                )
+                                            if trade_over_grace_gale and (not red_ready_gale):
+                                                logger.warning(
+                                                    "MT5 (Gale): Tempo maximo do trade excedido em mais de %ss (expiracao=%ds). Iniciando verificacao de resultado por fallback.",
+                                                    "60",
+                                                    int(monitor_expected_dur_gale),
+                                                )
+                                            elif use_puma_flow:
+                                                logger.info("MT5 (Gale): Janela de verificacao habilitada. modo=historico_puma")
+                                            else:
+                                                logger.info(
+                                                    "MT5 (Gale): Janela de verificacao habilitada. modo=%s",
+                                                    "timer_valido" if valid_timer_mode_gale else "fallback_vermelho",
+                                                )
+        
+                                        if result_phase_gale:
+                                            if use_puma_flow:
+                                                now_mono = float(time.monotonic())
+                                                if (now_mono - float(last_history_check_at_gale)) >= 3.0:
+                                                    last_history_check_at_gale = now_mono
+                                                    puma_history_attempts_gale += 1
+                                                    hist_res = _try_result_from_history(trade_id, symbol, "MT5 (Gale)")
+                                                    if hist_res in ("win", "loss"):
+                                                        final_res = hist_res
+                                                        final_res_source = "broker_history"
+                                                        break
+                                                if puma_history_attempts_gale >= 12 or (
+                                                    time.monotonic() - float(result_phase_started_at_gale)
+                                                ) >= 40.0:
+                                                    break
+                                            else:
+                                                visual_res_gale = bot._detect_visual_result(bot._gui)
+                                                if visual_res_gale:
+                                                    logger.info(
+                                                        "MT5 (Gale): Balão detectado (%s) na tentativa %d.",
+                                                        visual_res_gale.upper(),
+                                                        attempt_gale,
+                                                    )
+                                                    final_res = visual_res_gale
+                                                    final_res_source = "broker_balloon"
+                                                    break
+                                                if (time.monotonic() - float(result_phase_started_at_gale)) >= 70.0:
+                                                    break
+        
+                                        if result_phase_gale:
+                                            sleep_s = 1.0
+                                        elif timer_was_red_gale or is_red_gale:
+                                            sleep_s = 1.0
+                                        else:
+                                            sleep_s = 2.0
+                                        time.sleep(float(sleep_s))
+    
+                                    if not final_res:
+                                        if not use_puma_flow:
+                                            try:
+                                                tag = f"{trade_id}_g1_t{int(time.time())}"
+                                                res_dbg = bot._detect_result_balloon_cv_only(bot._gui, debug_tag=tag)
+                                                if res_dbg:
+                                                    final_res = res_dbg
+                                                    final_res_source = "broker_balloon_cv"
+                                            except Exception:
+                                                pass
+        
+                                    if not final_res:
+                                        hist_res = _try_result_from_history(trade_id, symbol, "MT5 (Gale)")
+                                        if hist_res in ("win", "loss"):
+                                            final_res = hist_res
+                                            final_res_source = "broker_history"
+        
+                                    if not final_res:
+                                        logger.warning(
+                                            "MT5 (Gale): Falha na leitura da corretora apos balão e histórico. Iniciando fallback no painel."
+                                        )
+                                        panel_res_gale, panel_result_obj_gale = _try_result_from_panel(
+                                            trade_id,
+                                            symbol,
+                                            direction,
+                                            signal_ctx,
+                                            "MT5 (Gale)",
+                                            fallback_not_before_monotonic=panel_fallback_not_before_gale,
+                                        )
+                                        if panel_res_gale in ("win", "loss", "draw"):
+                                            final_res = panel_res_gale
+                                            panel_source_gale = ""
+                                            if isinstance(panel_result_obj_gale, dict):
+                                                panel_source_gale = str(panel_result_obj_gale.get("effective_result_source") or "").strip().lower()
+                                            final_res_source = ("panel_" + panel_source_gale) if panel_source_gale else "panel"
+                                        elif panel_res_gale == "unknown":
+                                            logger.warning("MT5 (Gale): painel retornou UNKNOWN; solicitando confirmação manual ao usuário.")
+        
+                                    if not final_res:
+                                        try:
+                                            g = bot._gui
+                                            if bool(getattr(g, "manual_result_prompt_enabled", True)):
+                                                timeout_s = float(
+                                                    getattr(g, "manual_result_prompt_timeout_seconds", 120.0) or 120.0
+                                                )
+                                                logger.warning(
+                                                    "MT5 (Gale): Resultado não confirmado. Exibindo confirmação manual (até %.0fs)...",
+                                                    float(timeout_s),
+                                                )
+                                                manual = _prompt_manual_result(trade_id, symbol, direction, timeout_s)
+                                                if manual in ("win", "loss"):
+                                                    final_res = manual
+                                                    final_res_source = "manual_prompt"
+                                                elif manual == "not_finished":
+                                                    logger.warning(
+                                                        "MT5 (Gale): Usuário informou que o trade ainda não finalizou trade_id=%s signal_key=%s",
+                                                        trade_id,
+                                                        str(signal_ctx.get("signal_key") or "").strip() or "-",
+                                                    )
+                                                    logger.info(
+                                                        "MT5 (Gale): Voltando ao modo de monitoramento do trade por %.1fs antes da nova checagem.",
+                                                        float(manual_recheck_delay_seconds_gale),
+                                                    )
+                                                    time.sleep(float(manual_recheck_delay_seconds_gale))
+                                                    monitor_retry_count_gale += 1
+                                                    continue
+                                        except Exception:
+                                            pass
+        
+                                    if final_res in ("win", "loss"):
+                                        logger.info(
+                                            "MT5 (Gale): resultado final escolhido=%s source=%s trade_id=%s signal_key=%s",
+                                            final_res.upper(),
+                                            final_res_source or "broker",
+                                            trade_id,
+                                            str(signal_ctx.get("signal_key") or "").strip() or "-",
+                                        )
+                                        _beep_result(final_res)
+                                        bot._update_strategy_after_result(final_res, stake_used=float(stake_gale_used))
+        
+                                        updated_cfg = load_config(args.config)
+                                        st = updated_cfg.strategy_state
+        
+                                        used_g = (
+                                            float(stake_gale_used)
+                                            if stake_gale_used is not None
+                                            else float(st.current_stake)
+                                        )
+                                        pr_g = payout_gale if payout_gale is not None else float(updated_cfg.payout or 0.85)
+                                        profit_gale = (float(used_g) * float(pr_g)) if final_res == "win" else -float(used_g)
+                                        result_msg_gale = (
+                                            f"Resultado confirmado na {_result_source_label(final_res_source)}: "
+                                            f"{final_res.upper()} em {symbol.upper()} (Gale 1)."
+                                        )
+        
+                                        if not final_res_source.startswith("panel"):
+                                            _emit_panel_status_event(
+                                                "trade_result",
+                                                result_msg_gale,
+                                                signal_ctx,
+                                                "MT5 (Gale)",
+                                                trade_id=trade_id,
+                                                iq_symbol=symbol,
+                                                direction=direction,
+                                                result=final_res,
+                                                result_source=final_res_source or "broker",
+                                                is_gale=True,
+                                                gale_step=1,
+                                            )
+                                            _emit_panel_trade_event(
+                                                "trade_result",
+                                                {
+                                                    "trade_id": trade_id,
+                                                    "iq_symbol": symbol,
+                                                    "direction": direction,
+                                                    "result": final_res,
+                                                    "is_gale": True,
+                                                    "gale_step": 1,
+                                                    "status": "fechado / " + final_res.lower(),
+                                                    "lucro": profit_gale,
+                                                    "profit_estimate": profit_gale,
+                                                    "session_profit": st.session_profit,
+                                                    "stop_win": st.stop_win_target,
+                                                    "stop_loss": st.stop_loss_target,
+                                                    "stage": "trade_result",
+                                                    "message": result_msg_gale,
+                                                    "result_source": final_res_source or "broker",
+                                                },
+                                                signal_ctx,
+                                                "MT5 (Gale)",
+                                            )
+                                        else:
+                                            logger.info("MT5 (Gale): resultado vindo do painel será usado apenas internamente; não será reenviado ao painel.")
+                                            _emit_panel_status_event(
+                                                "trade_result_fallback",
+                                                f"Leitura local falhou. Resultado confirmado via painel/MetaTrader: {final_res.upper()} em {symbol.upper()} (Gale 1).",
+                                                signal_ctx,
+                                                "MT5 (Gale)",
+                                                trade_id=trade_id,
+                                                iq_symbol=symbol,
+                                                direction=direction,
+                                                result=final_res,
+                                                result_source=final_res_source or "panel",
+                                                is_gale=True,
+                                                gale_step=1,
+                                            )
+                                        _emit_panel_status_event(
+                                            "strategy_updated",
+                                            _strategy_next_hand_message(
+                                                str(getattr(st, "next_step_description", "") or ""),
+                                                float(getattr(st, "current_stake", 0.0) or 0.0),
+                                            ),
+                                            signal_ctx,
+                                            "MT5 (Gale)",
+                                            trade_id=trade_id,
+                                            iq_symbol=symbol,
+                                            direction=direction,
+                                            result=final_res,
+                                            next_step_description=str(getattr(st, "next_step_description", "") or ""),
+                                            next_stake=float(getattr(st, "current_stake", 0.0) or 0.0),
+                                            is_gale=True,
+                                            gale_step=1,
+                                        )
+                                        _dismiss_notification_cards("MT5 (Gale)")
+                                    elif final_res in ("draw", "unknown"):
+                                        logger.warning(
+                                            "MT5 (Gale): resultado final escolhido=%s source=%s trade_id=%s signal_key=%s",
+                                            final_res.upper(),
+                                            final_res_source or "panel",
+                                            trade_id,
+                                            str(signal_ctx.get("signal_key") or "").strip() or "-",
+                                        )
+                                        try:
+                                            bot._reset_strategy_after_unknown()
+                                        except Exception:
+                                            pass
+                                        _emit_panel_status_event(
+                                            "strategy_updated",
+                                            "Resultado não confirmado com segurança. Próxima entrada voltou para mão normal.",
+                                            signal_ctx,
+                                            "MT5 (Gale)",
+                                            trade_id=trade_id,
+                                            iq_symbol=symbol,
+                                            direction=direction,
+                                            result=final_res,
+                                            result_source=final_res_source or "panel",
+                                            is_gale=True,
+                                            gale_step=1,
+                                        )
+                                        if not final_res_source.startswith("panel"):
+                                            try:
+                                                updated_cfg = load_config(args.config)
+                                                st = updated_cfg.strategy_state
+                                                _emit_panel_trade_event(
+                                                    "trade_result",
+                                                    {
+                                                        "trade_id": trade_id,
+                                                        "iq_symbol": symbol,
+                                                        "direction": direction,
+                                                        "result": final_res,
+                                                        "is_gale": True,
+                                                        "gale_step": 1,
+                                                        "status": "fechado / " + final_res.lower(),
+                                                        "lucro": 0.0,
+                                                        "profit_estimate": 0.0,
+                                                        "session_profit": st.session_profit,
+                                                        "stop_win": st.stop_win_target,
+                                                        "stop_loss": st.stop_loss_target,
+                                                    },
+                                                    signal_ctx,
+                                                    "MT5 (Gale)",
+                                                )
+                                            except Exception:
+                                                pass
+                                        _dismiss_notification_cards("MT5 (Gale)")
+                                    else:
+                                        try:
+                                            updated_cfg = load_config(args.config)
+                                            st = updated_cfg.strategy_state
+                                            _emit_panel_trade_event(
+                                                "trade_result",
+                                                {
+                                                    "trade_id": trade_id,
+                                                    "iq_symbol": symbol,
+                                                    "direction": direction,
+                                                    "result": "unknown",
+                                                    "is_gale": True,
+                                                    "gale_step": 1,
+                                                    "status": "fechado / unknown",
+                                                    "lucro": 0.0,
+                                                    "profit_estimate": 0.0,
+                                                    "session_profit": st.session_profit,
+                                                    "stop_win": st.stop_win_target,
+                                                    "stop_loss": st.stop_loss_target,
+                                                },
+                                                signal_ctx,
+                                                "MT5 (Gale)",
+                                            )
+                                        except Exception:
+                                            pass
+                                        logger.warning(
+                                            "MT5 (Gale): Resultado não confirmado. Gale ignorado e robô liberado para novos sinais."
+                                        )
+                                        try:
+                                            bot._reset_strategy_after_unknown()
+                                        except Exception:
+                                            pass
+                                        _emit_panel_status_event(
+                                            "strategy_updated",
+                                            "Resultado não confirmado. Estratégia redefinida para mão normal.",
+                                            signal_ctx,
+                                            "MT5 (Gale)",
+                                            trade_id=trade_id,
+                                            iq_symbol=symbol,
+                                            direction=direction,
+                                            result="unknown",
+                                            is_gale=True,
+                                            gale_step=1,
+                                        )
+                                        _dismiss_notification_cards("MT5 (Gale)")
+                                    break
+                        elif result in ("draw", "unknown"):
+                            logger.warning(
+                                "MT5: resultado final escolhido=%s source=%s trade_id=%s signal_key=%s",
+                                result.upper(),
+                                result_source or "panel",
+                                trade_id,
+                                str(signal_ctx.get("signal_key") or "").strip() or "-",
+                            )
+                            try:
+                                bot._reset_strategy_after_unknown()
+                            except Exception:
+                                pass
+                            _emit_panel_status_event(
+                                "strategy_updated",
+                                "Resultado não confirmado com segurança. Próxima entrada voltou para mão normal.",
+                                signal_ctx,
+                                "MT5",
+                                trade_id=trade_id,
+                                iq_symbol=symbol,
+                                direction=direction,
+                                result=result,
+                                result_source=result_source or "panel",
+                                is_gale=False,
+                            )
+                            if not result_source.startswith("panel"):
+                                try:
+                                    from .config import load_config
+    
                                     updated_cfg = load_config(args.config)
                                     st = updated_cfg.strategy_state
-                                    bot._panel_emit(
+                                    _emit_panel_trade_event(
                                         "trade_result",
                                         {
                                             "trade_id": trade_id,
                                             "iq_symbol": symbol,
                                             "direction": direction,
-                                            "result": "unknown",
-                                            "is_gale": True,
-                                            "gale_step": 1,
-                                            "status": "fechado / unknown",
+                                            "result": result,
+                                            "is_gale": False,
+                                            "status": "fechado / " + result.lower(),
                                             "lucro": 0.0,
+                                            "profit_estimate": 0.0,
                                             "session_profit": st.session_profit,
                                             "stop_win": st.stop_win_target,
                                             "stop_loss": st.stop_loss_target,
                                         },
+                                        signal_ctx,
+                                        "MT5",
                                     )
                                 except Exception:
                                     pass
-                                logger.warning(
-                                    "MT5 (Gale): Resultado não confirmado. Gale ignorado e robô liberado para novos sinais."
+                            _dismiss_notification_cards("MT5")
+                        else:
+                            try:
+                                from .config import load_config
+    
+                                updated_cfg = load_config(args.config)
+                                st = updated_cfg.strategy_state
+                                _emit_panel_trade_event(
+                                    "trade_result",
+                                    {
+                                        "trade_id": trade_id,
+                                        "iq_symbol": symbol,
+                                        "direction": direction,
+                                        "result": "unknown",
+                                        "is_gale": False,
+                                        "status": "fechado / unknown",
+                                        "lucro": 0.0,
+                                        "profit_estimate": 0.0,
+                                        "session_profit": st.session_profit,
+                                        "stop_win": st.stop_win_target,
+                                        "stop_loss": st.stop_loss_target,
+                                    },
+                                    signal_ctx,
+                                    "MT5",
                                 )
-                    else:
-                        try:
-                            from .config import load_config
-
-                            updated_cfg = load_config(args.config)
-                            st = updated_cfg.strategy_state
-                            bot._panel_emit(
-                                "trade_result",
-                                {
-                                    "trade_id": trade_id,
-                                    "iq_symbol": symbol,
-                                    "direction": direction,
-                                    "result": "unknown",
-                                    "is_gale": False,
-                                    "status": "fechado / unknown",
-                                    "lucro": 0.0,
-                                    "session_profit": st.session_profit,
-                                    "stop_win": st.stop_win_target,
-                                    "stop_loss": st.stop_loss_target,
-                                },
+                            except Exception:
+                                pass
+                            logger.warning(
+                                "MT5: Resultado não confirmado. Trade ignorado e robô liberado para novos sinais."
                             )
-                        except Exception:
-                            pass
-                        logger.warning(
-                            "MT5: Resultado não confirmado. Trade ignorado e robô liberado para novos sinais."
-                        )
+                            try:
+                                bot._reset_strategy_after_unknown()
+                            except Exception:
+                                pass
+                            _emit_panel_status_event(
+                                "strategy_updated",
+                                "Resultado não confirmado. Estratégia redefinida para mão normal.",
+                                signal_ctx,
+                                "MT5",
+                                trade_id=trade_id,
+                                iq_symbol=symbol,
+                                direction=direction,
+                                result="unknown",
+                                is_gale=False,
+                            )
+                            _dismiss_notification_cards("MT5")
+                        break
                 
                 # FIM DO CICLO: Limpa qualquer sinal que tenha chegado durante a operação
                 _clear_pending_signals()
@@ -1523,9 +3316,8 @@ def main(argv: list[str] | None = None) -> int:
                         bot._gui = orig_gui
                 except Exception:
                     pass
-                # O release só acontece aqui, garantindo que o robô ignore sinais 
-                # durante todo o processo (incluindo leitura do histórico)
-                trade_lock.release()
+                if lock_acquired:
+                    trade_lock.release()
 
         # Inicia o servidor HTTP de backup
         server.start(process_signal)
@@ -1596,11 +3388,15 @@ def main(argv: list[str] | None = None) -> int:
                     logger.error("O cliente WebSocket não pôde ser iniciado. Verifique se a biblioteca 'pysher' está instalada.")
                     logger.error("O robô ficará em espera e NÃO monitorará pastas locais por segurança.")
                     while True:
+                        _process_pending_panel_trades()
+                        _maybe_refresh_puma_page()
                         time.sleep(30)
                 
                 logger.info("CopyTrader: >>> MODO NUVEM ATIVO <<< Ignorando pastas locais.")
                 logger.info("Ouvindo sinais apenas via WebSockets.")
                 while True:
+                    _process_pending_panel_trades()
+                    _maybe_refresh_puma_page()
                     time.sleep(10) # Mantém o loop vivo apenas para o WebSocket
             else:
                 # --- MODO LOCAL: Configura pastas locais APENAS se não for nuvem ---
@@ -1636,6 +3432,8 @@ def main(argv: list[str] | None = None) -> int:
                 logger.info("Ouvindo sinais (Rede + Arquivo Local)...")
                 
                 while True:
+                    _process_pending_panel_trades()
+                    _maybe_refresh_puma_page()
                     # Agora monitoramos TODAS as pastas detectadas (caso o usuário tenha vários MT4 abertos)
                     found_any = False
                     for d in all_dirs:
@@ -1877,12 +3675,12 @@ def main(argv: list[str] | None = None) -> int:
                             logger.warning("Ativo %s IGNORADO: não foi possível abrir (fechado/indisponível).", sym)
                             continue
                         
-                        # NOVO: Apenas informativo no modo de teste
-                        logger.info("Verificando ativo aberto (Informativo)...")
-                        time.sleep(1.0)
-                        active_asset = bot._get_active_asset_name()
-                        if active_asset:
-                            logger.info("Ativo na tela: %s", active_asset)
+                        if bool(getattr(getattr(bot, "_gui", None), "asset_name_ocr_confirm_enabled", False)):
+                            logger.info("Verificando ativo aberto...")
+                            time.sleep(1.0)
+                            active_asset = bot._get_active_asset_name()
+                            if active_asset:
+                                logger.info("Ativo na tela: %s", active_asset)
                         
                         # 3. Executa ciclo de trade completo (sem travas de OCR)
                         logger.info("Executando ciclo de trade completo (TESTE)...")
@@ -2062,7 +3860,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "asset-open":
-        bot = IqOptionGuiBot(config=config, dry_run=bool(args.dry_run))
+        broker_name = str(getattr(getattr(config, "gui", None), "copy_trader_broker", "iq_option") or "iq_option").strip().lower()
+        if broker_name == "quotex":
+            bot = QuotexGuiBot(config=config, dry_run=bool(args.dry_run))
+        elif broker_name == "puma":
+            bot = PumaGuiBot(config=config, dry_run=bool(args.dry_run))
+        else:
+            bot = IqOptionGuiBot(config=config, dry_run=bool(args.dry_run))
         sym = str(getattr(args, "symbol", "") or "").strip()
         if not sym:
             raise RuntimeError("--symbol está vazio")

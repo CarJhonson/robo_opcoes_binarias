@@ -6,6 +6,65 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+def _merge_named_singleton_section(doc: str, section_name: str) -> str:
+    hdr = f"[{str(section_name or '').strip()}]"
+    if hdr == "[]":
+        return doc
+    lines = doc.splitlines()
+    ranges: list[tuple[int, int]] = []
+    for i, ln in enumerate(lines):
+        if ln.strip() != hdr:
+            continue
+        end = len(lines)
+        for j in range(i + 1, len(lines)):
+            s = lines[j].strip()
+            if s.startswith("[") and s.endswith("]"):
+                end = j
+                break
+        ranges.append((i, end))
+    if len(ranges) <= 1:
+        return doc
+
+    merged_kv: dict[str, str] = {}
+    for start, end in ranges:
+        for ln in lines[start + 1 : end]:
+            s = ln.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            key = s.split("=", 1)[0].strip()
+            if key:
+                merged_kv[key] = s
+
+    skip_lines: set[int] = set()
+    for start, end in ranges:
+        skip_lines.update(range(start, end))
+    kept = [ln for idx, ln in enumerate(lines) if idx not in skip_lines]
+    while kept and not kept[-1].strip():
+        kept.pop()
+    if kept:
+        kept.append("")
+    kept.append(hdr)
+    kept.extend(merged_kv.values())
+    out = "\n".join(kept)
+    if doc.endswith("\n") or out:
+        out += "\n"
+    return out
+
+
+def _safe_toml_loads(doc: str) -> dict:
+    try:
+        raw = tomllib.loads(doc)
+        return raw if isinstance(raw, dict) else {}
+    except tomllib.TOMLDecodeError as e:
+        if "strategy_state" not in str(e).lower():
+            raise
+        sanitized = _merge_named_singleton_section(doc, "strategy_state")
+        if sanitized == doc:
+            raise
+        raw = tomllib.loads(sanitized)
+        return raw if isinstance(raw, dict) else {}
+
+
 @dataclass(frozen=True)
 class RiskConfig:
     initial_stake: float = 2.0
@@ -50,6 +109,7 @@ class GuiMultiAssetConfig:
 
 @dataclass(frozen=True)
 class GuiConfig:
+    copy_trader_broker: str = "iq_option"
     roi: Rect | None = None
     grid_roi: Rect | None = None
     grid_seam_px: int = 4
@@ -77,17 +137,31 @@ class GuiConfig:
     options_plus_click: Point | None = None
     asset_search_click: Point | None = None
     asset_input_click: Point | None = None
+    asset_options_click: Point | None = None
+    asset_trends_click: Point | None = None
+    asset_digital_click: Point | None = None
+    asset_binary_click: Point | None = None
     asset_watchlist_click: Point | None = None
     asset_first_result_click: Point | None = None
+    asset_second_result_click: Point | None = None
     trading_history_click: Point | None = None # Ícone de histórico (relógio) à esquerda
+    notification_close_click: Point | None = None
     trading_history_roi: Rect | None = None # ROI da lista/detalhe do histórico para leitura do último trade
     asset_sidebar_roi: list[int] = field(default_factory=lambda: [0, 100, 300, 600]) # Área do menu lateral (Tendências, Digital, Watchlist)
     asset_name_roi: list[int] = field(default_factory=lambda: [0, 0, 350, 60]) # Área do nome do ativo (topo esquerdo)
+    asset_name_ocr_confirm_enabled: bool = False
+    asset_closed_header_roi: list[int] = field(default_factory=lambda: [0, 0, 0, 0]) # Área superior onde pode aparecer "Abre em" fora da linha do resultado
+    asset_first_result_roi: list[int] = field(default_factory=lambda: [0, 0, 350, 60]) # Área do primeiro resultado da busca de ativo
+    asset_second_result_roi: list[int] = field(default_factory=lambda: [0, 0, 0, 0]) # Área do segundo resultado da busca de ativo
     asset_avoid_otc: bool = True # Se True, tenta evitar ativos que contenham (OTC) se o sinal não pedir OTC
+    asset_use_options_flow: bool = False
     asset_use_watchlist: bool = True
     asset_select_by_keyboard: bool = True
+    iq_asset_mode: str = "digital"
     timer_roi: Rect | None = None # ROI do cronômetro (ex: [x, y, w, h])
     expiry_menu_roi: Rect | None = None # ROI do menu de expiração (lista de tempos) para OCR
+    expiry_menu_roi_binary: Rect | None = None # ROI do menu de expiração binária (lista de horários HH:MM)
+    expiry_menu_roi_binary_small: Rect | None = None # ROI menor do menu de expiração binária (layout compacto)
     alerts_enabled: bool = False
     alerts_roi: Rect | None = None
     alerts_icon_hsv_lower: tuple[int, int, int] = (5, 70, 80)
@@ -107,11 +181,45 @@ class GuiConfig:
     expiry_label: str = "5 min"
     manual_result_prompt_enabled: bool = True
     manual_result_prompt_timeout_seconds: float = 120.0
+    puma_window_title: str = "Puma Broker"
+    puma_chart_roi: Rect | None = None
+    puma_asset_first_result_roi: Rect | None = None
+    puma_asset_closed_roi: Rect | None = None
+    puma_asset_search_click: Point | None = None
+    puma_asset_result_click: Point | None = None
+    puma_invest_click: Point | None = None
+    puma_expiry_click: Point | None = None
+    puma_expiry_m1_click: Point | None = None
+    puma_expiry_m2_click: Point | None = None
+    puma_expiry_m3_click: Point | None = None
+    puma_expiry_m4_click: Point | None = None
+    puma_expiry_m5_click: Point | None = None
+    puma_expiry_m15_click: Point | None = None
+    puma_call_click: Point | None = None
+    puma_put_click: Point | None = None
+    puma_timer_roi: Rect | None = None
+    puma_expiry_menu_roi: Rect | None = None
+    puma_history_click: Point | None = None
+    puma_history_roi: Rect | None = None
+    quotex_window_title: str = "Quotex"
+    quotex_chart_roi: Rect | None = None
+    quotex_assets_button_click: Point | None = None
+    quotex_asset_input_click: Point | None = None
+    quotex_invest_click: Point | None = None
+    quotex_expiry_click: Point | None = None
+    quotex_call_click: Point | None = None
+    quotex_put_click: Point | None = None
+    quotex_history_click: Point | None = None
+    quotex_asset_first_result_name_roi: Rect | None = None
+    quotex_asset_first_result_payout_roi: Rect | None = None
+    quotex_history_roi: Rect | None = None
+    quotex_timer_roi: Rect | None = None
+    quotex_min_payout_percent: float = 85.0
     tesseract_cmd: str = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
     alert_popup_ocr_roi: Rect | None = None
     mt5_bridge_path: str = ""
     ignore_pings: bool = False
-    signal_max_age_seconds: float = 20.0
+    signal_max_age_seconds: float = 50.0
     expiry_ocr_left_offset: int = 380
     expiry_ocr_top_offset: int = 20
     expiry_ocr_width: int = 460
@@ -121,6 +229,12 @@ class GuiConfig:
     line_update_min_distance_px: int = 12
     prevent_overlapping_trades: bool = True
     restart_after_trade: bool = False
+    soros_gale_whatsapp_numbers_csv: str = ""
+    soros_gale_zapi_base_url: str = ""
+    soros_gale_zapi_verify_ssl: bool = False
+    soros_gale_zapi_instance_id: str = ""
+    soros_gale_zapi_instance_token: str = ""
+    soros_gale_zapi_client_token: str = ""
     cooldown_seconds: float = 10.0
     click_delay_seconds: float = 0.0
     fps: float = 8.0
@@ -199,9 +313,13 @@ class ApiPanelConfig:
     levels_path: str = "/api/robot/levels"
     signals_path: str = "/api/robot/signals"
     events_path: str = "/api/robot/events"
+    signal_result_path: str = "/api/robot/signals/result"
     license_path: str = "/api/robot/check-license"
     timeout_seconds: float = 1.5
     levels_poll_interval_seconds: float = 2.0
+    result_fallback_delay_seconds: float = 12.0
+    result_fallback_poll_interval_seconds: float = 5.0
+    result_fallback_max_attempts: int = 4
     fetch_remote_config: bool = False
     send_price_events: bool = False
     send_verbose_events: bool = False
@@ -228,12 +346,20 @@ class ApiConfig:
 @dataclass(frozen=True)
 class StrategyState:
     enabled: bool = False
+    strategy_mode: str = "classic"
     gale1_enabled: bool = True
     recovery_enabled: bool = False
+    soros_gale_enabled: bool = False
+    single_active_mode: bool = False
     first_half_hour_only: bool = False
     signal_source_filter: str = ""
     timeframe_preference: str = "auto"
     initial_stake: float = 2.0
+    soros_gale_levels: int = 1
+    soros_gale_current_level: int = 1
+    soros_gale_current_hand: int = 1
+    soros100_negative_cycles: int = 0
+    soros100_pending: bool = False
     current_stake: float = 2.0
     consecutive_losses: int = 0
     consecutive_wins: int = 0
@@ -389,7 +515,7 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
     if not path.exists():
         return BotConfig()
 
-    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    raw = _safe_toml_loads(path.read_text(encoding="utf-8"))
     bot = raw.get("bot", {})
     gui = raw.get("gui", {})
     api_raw = raw.get("api", {})
@@ -461,6 +587,9 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
             )
 
     gui_cfg = GuiConfig(
+        copy_trader_broker=_coerce_str(gui.get("copy_trader_broker"), GuiConfig.copy_trader_broker)
+        if isinstance(gui, dict)
+        else GuiConfig.copy_trader_broker,
         roi=_parse_rect(gui.get("roi")) if isinstance(gui, dict) else None,
         grid_roi=_parse_rect(gui.get("grid_roi")) if isinstance(gui, dict) else None,
         grid_seam_px=_coerce_int(gui.get("grid_seam_px"), GuiConfig.grid_seam_px) if isinstance(gui, dict) else GuiConfig.grid_seam_px,
@@ -505,11 +634,22 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         put_click=_parse_point(gui.get("put_click")) if isinstance(gui, dict) else None,
         options_plus_click=_parse_point(gui.get("options_plus_click")) if isinstance(gui, dict) else None,
         asset_search_click=_parse_point(gui.get("asset_search_click")) if isinstance(gui, dict) else None,
+        asset_input_click=_parse_point(gui.get("asset_input_click")) if isinstance(gui, dict) else None,
+        asset_options_click=_parse_point(gui.get("asset_options_click")) if isinstance(gui, dict) else None,
+        asset_trends_click=_parse_point(gui.get("asset_trends_click")) if isinstance(gui, dict) else None,
+        asset_digital_click=_parse_point(gui.get("asset_digital_click")) if isinstance(gui, dict) else None,
+        asset_binary_click=_parse_point(gui.get("asset_binary_click")) if isinstance(gui, dict) else None,
         asset_watchlist_click=_parse_point(gui.get("asset_watchlist_click")) if isinstance(gui, dict) else None,
         asset_first_result_click=_parse_point(gui.get("asset_first_result_click"))
         if isinstance(gui, dict)
         else None,
+        asset_second_result_click=_parse_point(gui.get("asset_second_result_click"))
+        if isinstance(gui, dict)
+        else None,
         trading_history_click=_parse_point(gui.get("trading_history_click"))
+        if isinstance(gui, dict)
+        else None,
+        notification_close_click=_parse_point(gui.get("notification_close_click"))
         if isinstance(gui, dict)
         else None,
         trading_history_roi=_parse_rect(gui.get("trading_history_roi")) if isinstance(gui, dict) else None,
@@ -519,17 +659,41 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         asset_name_roi=_coerce_list_int(gui.get("asset_name_roi"), [0, 0, 300, 50])
         if isinstance(gui, dict)
         else [0, 0, 300, 50],
+        asset_name_ocr_confirm_enabled=_coerce_bool(
+            gui.get("asset_name_ocr_confirm_enabled"), GuiConfig.asset_name_ocr_confirm_enabled
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.asset_name_ocr_confirm_enabled,
+        asset_closed_header_roi=_coerce_list_int(gui.get("asset_closed_header_roi"), [0, 0, 0, 0])
+        if isinstance(gui, dict)
+        else [0, 0, 0, 0],
+        asset_first_result_roi=_coerce_list_int(gui.get("asset_first_result_roi"), [0, 0, 300, 50])
+        if isinstance(gui, dict)
+        else [0, 0, 300, 50],
+        asset_second_result_roi=_coerce_list_int(gui.get("asset_second_result_roi"), [0, 0, 0, 0])
+        if isinstance(gui, dict)
+        else [0, 0, 0, 0],
         asset_avoid_otc=_coerce_bool(gui.get("asset_avoid_otc"), True)
         if isinstance(gui, dict)
         else True,
+        asset_use_options_flow=_coerce_bool(gui.get("asset_use_options_flow"), GuiConfig.asset_use_options_flow)
+        if isinstance(gui, dict)
+        else GuiConfig.asset_use_options_flow,
         asset_use_watchlist=_coerce_bool(gui.get("asset_use_watchlist"), GuiConfig.asset_use_watchlist)
         if isinstance(gui, dict)
         else GuiConfig.asset_use_watchlist,
         asset_select_by_keyboard=_coerce_bool(gui.get("asset_select_by_keyboard"), GuiConfig.asset_select_by_keyboard)
         if isinstance(gui, dict)
         else GuiConfig.asset_select_by_keyboard,
+        iq_asset_mode=(
+            (_coerce_str(gui.get("iq_asset_mode"), GuiConfig.iq_asset_mode).strip().lower() or GuiConfig.iq_asset_mode)
+            if isinstance(gui, dict)
+            else GuiConfig.iq_asset_mode
+        ),
         timer_roi=_parse_rect(gui.get("timer_roi")) if isinstance(gui, dict) else None,
         expiry_menu_roi=_parse_rect(gui.get("expiry_menu_roi")) if isinstance(gui, dict) else None,
+        expiry_menu_roi_binary=_parse_rect(gui.get("expiry_menu_roi_binary")) if isinstance(gui, dict) else None,
+        expiry_menu_roi_binary_small=_parse_rect(gui.get("expiry_menu_roi_binary_small")) if isinstance(gui, dict) else None,
         alerts_enabled=_coerce_bool(gui.get("alerts_enabled"), GuiConfig.alerts_enabled)
         if isinstance(gui, dict)
         else GuiConfig.alerts_enabled,
@@ -601,6 +765,52 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         )
         if isinstance(gui, dict)
         else GuiConfig.manual_result_prompt_timeout_seconds,
+        puma_window_title=_coerce_str(gui.get("puma_window_title"), GuiConfig.puma_window_title)
+        if isinstance(gui, dict)
+        else GuiConfig.puma_window_title,
+        puma_chart_roi=_parse_rect(gui.get("puma_chart_roi")) if isinstance(gui, dict) else None,
+        puma_asset_first_result_roi=_parse_rect(gui.get("puma_asset_first_result_roi")) if isinstance(gui, dict) else None,
+        puma_asset_closed_roi=_parse_rect(gui.get("puma_asset_closed_roi")) if isinstance(gui, dict) else None,
+        puma_asset_search_click=_parse_point(gui.get("puma_asset_search_click")) if isinstance(gui, dict) else None,
+        puma_asset_result_click=_parse_point(gui.get("puma_asset_result_click")) if isinstance(gui, dict) else None,
+        puma_invest_click=_parse_point(gui.get("puma_invest_click")) if isinstance(gui, dict) else None,
+        puma_expiry_click=_parse_point(gui.get("puma_expiry_click")) if isinstance(gui, dict) else None,
+        puma_expiry_m1_click=_parse_point(gui.get("puma_expiry_m1_click")) if isinstance(gui, dict) else None,
+        puma_expiry_m2_click=_parse_point(gui.get("puma_expiry_m2_click")) if isinstance(gui, dict) else None,
+        puma_expiry_m3_click=_parse_point(gui.get("puma_expiry_m3_click")) if isinstance(gui, dict) else None,
+        puma_expiry_m4_click=_parse_point(gui.get("puma_expiry_m4_click")) if isinstance(gui, dict) else None,
+        puma_expiry_m5_click=_parse_point(gui.get("puma_expiry_m5_click")) if isinstance(gui, dict) else None,
+        puma_expiry_m15_click=_parse_point(gui.get("puma_expiry_m15_click")) if isinstance(gui, dict) else None,
+        puma_call_click=_parse_point(gui.get("puma_call_click")) if isinstance(gui, dict) else None,
+        puma_put_click=_parse_point(gui.get("puma_put_click")) if isinstance(gui, dict) else None,
+        puma_timer_roi=_parse_rect(gui.get("puma_timer_roi")) if isinstance(gui, dict) else None,
+        puma_expiry_menu_roi=_parse_rect(gui.get("puma_expiry_menu_roi")) if isinstance(gui, dict) else None,
+        puma_history_click=_parse_point(gui.get("puma_history_click")) if isinstance(gui, dict) else None,
+        puma_history_roi=_parse_rect(gui.get("puma_history_roi")) if isinstance(gui, dict) else None,
+        quotex_window_title=_coerce_str(gui.get("quotex_window_title"), GuiConfig.quotex_window_title)
+        if isinstance(gui, dict)
+        else GuiConfig.quotex_window_title,
+        quotex_chart_roi=_parse_rect(gui.get("quotex_chart_roi")) if isinstance(gui, dict) else None,
+        quotex_assets_button_click=_parse_point(gui.get("quotex_assets_button_click")) if isinstance(gui, dict) else None,
+        quotex_asset_input_click=_parse_point(gui.get("quotex_asset_input_click")) if isinstance(gui, dict) else None,
+        quotex_invest_click=_parse_point(gui.get("quotex_invest_click")) if isinstance(gui, dict) else None,
+        quotex_expiry_click=_parse_point(gui.get("quotex_expiry_click")) if isinstance(gui, dict) else None,
+        quotex_call_click=_parse_point(gui.get("quotex_call_click")) if isinstance(gui, dict) else None,
+        quotex_put_click=_parse_point(gui.get("quotex_put_click")) if isinstance(gui, dict) else None,
+        quotex_history_click=_parse_point(gui.get("quotex_history_click")) if isinstance(gui, dict) else None,
+        quotex_asset_first_result_name_roi=_parse_rect(gui.get("quotex_asset_first_result_name_roi"))
+        if isinstance(gui, dict)
+        else None,
+        quotex_asset_first_result_payout_roi=_parse_rect(gui.get("quotex_asset_first_result_payout_roi"))
+        if isinstance(gui, dict)
+        else None,
+        quotex_history_roi=_parse_rect(gui.get("quotex_history_roi")) if isinstance(gui, dict) else None,
+        quotex_timer_roi=_parse_rect(gui.get("quotex_timer_roi")) if isinstance(gui, dict) else None,
+        quotex_min_payout_percent=_coerce_float(
+            gui.get("quotex_min_payout_percent"), GuiConfig.quotex_min_payout_percent
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.quotex_min_payout_percent,
         tesseract_cmd=_coerce_str(gui.get("tesseract_cmd"), GuiConfig.tesseract_cmd)
         if isinstance(gui, dict)
         else GuiConfig.tesseract_cmd,
@@ -649,6 +859,36 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         )
         if isinstance(gui, dict)
         else GuiConfig.restart_after_trade,
+        soros_gale_whatsapp_numbers_csv=_coerce_str(
+            gui.get("soros_gale_whatsapp_numbers_csv"), GuiConfig.soros_gale_whatsapp_numbers_csv
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.soros_gale_whatsapp_numbers_csv,
+        soros_gale_zapi_base_url=_coerce_str(
+            gui.get("soros_gale_zapi_base_url"), GuiConfig.soros_gale_zapi_base_url
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.soros_gale_zapi_base_url,
+        soros_gale_zapi_verify_ssl=_coerce_bool(
+            gui.get("soros_gale_zapi_verify_ssl"), GuiConfig.soros_gale_zapi_verify_ssl
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.soros_gale_zapi_verify_ssl,
+        soros_gale_zapi_instance_id=_coerce_str(
+            gui.get("soros_gale_zapi_instance_id"), GuiConfig.soros_gale_zapi_instance_id
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.soros_gale_zapi_instance_id,
+        soros_gale_zapi_instance_token=_coerce_str(
+            gui.get("soros_gale_zapi_instance_token"), GuiConfig.soros_gale_zapi_instance_token
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.soros_gale_zapi_instance_token,
+        soros_gale_zapi_client_token=_coerce_str(
+            gui.get("soros_gale_zapi_client_token"), GuiConfig.soros_gale_zapi_client_token
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.soros_gale_zapi_client_token,
         cooldown_seconds=_coerce_float(gui.get("cooldown_seconds"), GuiConfig.cooldown_seconds)
         if isinstance(gui, dict)
         else GuiConfig.cooldown_seconds,
@@ -815,6 +1055,10 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
                 (panel_raw.get("events_path") if isinstance(panel_raw, dict) else None),
                 ApiPanelConfig.events_path,
             ),
+            signal_result_path=_coerce_str(
+                (panel_raw.get("signal_result_path") if isinstance(panel_raw, dict) else None),
+                ApiPanelConfig.signal_result_path,
+            ),
             license_path=_coerce_str(
                 (panel_raw.get("license_path") if isinstance(panel_raw, dict) else None),
                 ApiPanelConfig.license_path,
@@ -826,6 +1070,18 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
             levels_poll_interval_seconds=_coerce_float(
                 (panel_raw.get("levels_poll_interval_seconds") if isinstance(panel_raw, dict) else None),
                 ApiPanelConfig.levels_poll_interval_seconds,
+            ),
+            result_fallback_delay_seconds=_coerce_float(
+                (panel_raw.get("result_fallback_delay_seconds") if isinstance(panel_raw, dict) else None),
+                ApiPanelConfig.result_fallback_delay_seconds,
+            ),
+            result_fallback_poll_interval_seconds=_coerce_float(
+                (panel_raw.get("result_fallback_poll_interval_seconds") if isinstance(panel_raw, dict) else None),
+                ApiPanelConfig.result_fallback_poll_interval_seconds,
+            ),
+            result_fallback_max_attempts=_coerce_int(
+                (panel_raw.get("result_fallback_max_attempts") if isinstance(panel_raw, dict) else None),
+                ApiPanelConfig.result_fallback_max_attempts,
             ),
             fetch_remote_config=_coerce_bool(
                 (panel_raw.get("fetch_remote_config") if isinstance(panel_raw, dict) else None),
@@ -963,14 +1219,27 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
 
     # Carrega estado da estratégia se existir
     strategy_state_raw = raw.get("strategy_state", {})
+    strategy_mode_raw = _coerce_str(strategy_state_raw.get("strategy_mode"), "").strip().lower()
+    soros_gale_enabled_raw = _coerce_bool(strategy_state_raw.get("soros_gale_enabled"), False)
+    if strategy_mode_raw not in {"classic", "soros_gale", "soros_100"}:
+        strategy_mode_raw = "soros_gale" if soros_gale_enabled_raw else "classic"
+
     strategy_state = StrategyState(
         enabled=_coerce_bool(strategy_state_raw.get("enabled"), False),
+        strategy_mode=strategy_mode_raw,
         gale1_enabled=_coerce_bool(strategy_state_raw.get("gale1_enabled"), True),
         recovery_enabled=_coerce_bool(strategy_state_raw.get("recovery_enabled"), False),
+        soros_gale_enabled=soros_gale_enabled_raw,
+        single_active_mode=_coerce_bool(strategy_state_raw.get("single_active_mode"), False),
         first_half_hour_only=_coerce_bool(strategy_state_raw.get("first_half_hour_only"), False),
         signal_source_filter=_coerce_str(strategy_state_raw.get("signal_source_filter"), ""),
         timeframe_preference=_coerce_str(strategy_state_raw.get("timeframe_preference"), "auto"),
         initial_stake=_coerce_float(strategy_state_raw.get("initial_stake"), 2.0),
+        soros_gale_levels=max(1, _coerce_int(strategy_state_raw.get("soros_gale_levels"), 1)),
+        soros_gale_current_level=max(1, _coerce_int(strategy_state_raw.get("soros_gale_current_level"), 1)),
+        soros_gale_current_hand=max(1, min(2, _coerce_int(strategy_state_raw.get("soros_gale_current_hand"), 1))),
+        soros100_negative_cycles=max(0, _coerce_int(strategy_state_raw.get("soros100_negative_cycles"), 0)),
+        soros100_pending=_coerce_bool(strategy_state_raw.get("soros100_pending"), False),
         current_stake=_coerce_float(strategy_state_raw.get("current_stake"), 2.0),
         consecutive_losses=_coerce_int(strategy_state_raw.get("consecutive_losses"), 0),
         consecutive_wins=_coerce_int(strategy_state_raw.get("consecutive_wins"), 0),

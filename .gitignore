@@ -1,6 +1,5 @@
 
 # build outputs
 /dist/
-/build/
 *.exe
 *.pkg

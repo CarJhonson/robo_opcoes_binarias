@@ -48,7 +48,9 @@ input bool   InpEnableSignalAlert = true;
 input bool   InpEnableSignalSound = true;
 input string InpSignalSoundFile = "alert.wav";
 input bool   InpVerboseSignals = true;
-input bool   InpSkipUntilLossCycleEnabled = true;
+input bool   InpEnableArmSignal = true;
+input int    InpArmDistancePoints = 10;
+input bool   InpSkipUntilLossCycleEnabled = false;
 input bool   InpSkipUntilLossVerbose = true;
 input bool   InpShowSkipUntilLossStatus = true;
 input bool   InpDebugTouchBlocks = false;
@@ -68,6 +70,16 @@ datetime g_callLastSent[];
 datetime g_putLastSent[];
 datetime g_callLastBarSent[];
 datetime g_putLastBarSent[];
+datetime g_callArmLastAt[];
+datetime g_putArmLastAt[];
+bool     g_callArmActive[];
+bool     g_putArmActive[];
+datetime g_callArmSignalTs[];
+datetime g_putArmSignalTs[];
+string   g_callArmSignalKeys[];
+string   g_putArmSignalKeys[];
+string   g_callArmSignalTf[];
+string   g_putArmSignalTf[];
 string   g_callLevelIds[];
 string   g_putLevelIds[];
 datetime g_lastStatusLog = 0;
@@ -96,6 +108,10 @@ datetime g_cyclePendingBarTime = 0;
 string   g_cyclePendingLevelId = "";
 string   g_cyclePendingSymbol = "";
 int      g_cyclePendingTf = 0;
+datetime g_cyclePendingSignalTs = 0;
+string   g_cyclePendingSignalKey = "";
+string   g_cyclePendingSignalTf = "";
+string   g_cyclePendingFonte = "";
 string   g_cycleLastResult = "";
 bool     g_cycleLastResultSent = false;
 datetime g_cycleLastResultAt = 0;
@@ -235,6 +251,11 @@ string _SkipCyclePendingTfKey()
    return("GC_SKIP_LOSS_PENDING_TF_" + _SkipCycleScope());
 }
 
+string _SkipCyclePendingSignalTsKey()
+{
+   return("GC_SKIP_LOSS_PENDING_SIGNAL_TS_" + _SkipCycleScope());
+}
+
 string _SkipCycleLastResultKey()
 {
    return("GC_SKIP_LOSS_LAST_RESULT_" + _SkipCycleScope());
@@ -291,16 +312,22 @@ string _SkipCycleMetaFileName()
    return("gc_skip_loss_" + safe + ".csv");
 }
 
-void _SkipCycleLoadMetaStrings(string &lastSymbol, string &pendingSymbol)
+void _SkipCycleLoadMetaStrings(string &lastSymbol, string &pendingSymbol, string &pendingSignalKey, string &pendingSignalTf, string &pendingFonte)
 {
    lastSymbol = "";
    pendingSymbol = "";
+   pendingSignalKey = "";
+   pendingSignalTf = "";
+   pendingFonte = "";
 
    int h = FileOpen(_SkipCycleMetaFileName(), FILE_COMMON|FILE_READ|FILE_CSV|FILE_ANSI, ';');
    if(h == INVALID_HANDLE) return;
 
    if(!FileIsEnding(h)) lastSymbol = StringTrimLeft(StringTrimRight(FileReadString(h)));
    if(!FileIsEnding(h)) pendingSymbol = StringTrimLeft(StringTrimRight(FileReadString(h)));
+   if(!FileIsEnding(h)) pendingSignalKey = StringTrimLeft(StringTrimRight(FileReadString(h)));
+   if(!FileIsEnding(h)) pendingSignalTf = StringTrimLeft(StringTrimRight(FileReadString(h)));
+   if(!FileIsEnding(h)) pendingFonte = StringTrimLeft(StringTrimRight(FileReadString(h)));
    FileClose(h);
 }
 
@@ -308,7 +335,7 @@ void _SkipCyclePersistMetaStrings()
 {
    int h = FileOpen(_SkipCycleMetaFileName(), FILE_COMMON|FILE_WRITE|FILE_CSV|FILE_ANSI, ';');
    if(h == INVALID_HANDLE) return;
-   FileWrite(h, g_cycleLastResultSymbol, g_cyclePendingSymbol);
+   FileWrite(h, g_cycleLastResultSymbol, g_cyclePendingSymbol, g_cyclePendingSignalKey, g_cyclePendingSignalTf, g_cyclePendingFonte);
    FileClose(h);
 }
 
@@ -330,7 +357,10 @@ void _SkipCycleSyncLastResultFromGlobal()
 {
    string lastSymbol = "";
    string pendingSymbol = "";
-   _SkipCycleLoadMetaStrings(lastSymbol, pendingSymbol);
+   string pendingSignalKey = "";
+   string pendingSignalTf = "";
+   string pendingFonte = "";
+   _SkipCycleLoadMetaStrings(lastSymbol, pendingSymbol, pendingSignalKey, pendingSignalTf, pendingFonte);
 
    g_cycleLastResult = "";
    g_cycleLastResultSent = false;
@@ -403,6 +433,10 @@ void _SkipCycleClearLocalPending()
    g_cyclePendingLevelId = "";
    g_cyclePendingSymbol = "";
    g_cyclePendingTf = 0;
+   g_cyclePendingSignalTs = 0;
+   g_cyclePendingSignalKey = "";
+   g_cyclePendingSignalTf = "";
+   g_cyclePendingFonte = "";
 }
 
 void _SkipCycleClearPendingGlobal()
@@ -413,7 +447,11 @@ void _SkipCycleClearPendingGlobal()
    GlobalVariableDel(_SkipCyclePendingLevelKey());
    GlobalVariableDel(_SkipCyclePendingBarTimeKey());
    GlobalVariableDel(_SkipCyclePendingTfKey());
+   GlobalVariableDel(_SkipCyclePendingSignalTsKey());
    g_cyclePendingSymbol = "";
+   g_cyclePendingSignalKey = "";
+   g_cyclePendingSignalTf = "";
+   g_cyclePendingFonte = "";
    _SkipCyclePersistMetaStrings();
 }
 
@@ -425,6 +463,7 @@ void _SkipCyclePersistPendingGlobal()
    GlobalVariableSet(_SkipCyclePendingLevelKey(), g_cyclePendingLevel);
    GlobalVariableSet(_SkipCyclePendingBarTimeKey(), double(g_cyclePendingBarTime));
    GlobalVariableSet(_SkipCyclePendingTfKey(), double(g_cyclePendingTf));
+    GlobalVariableSet(_SkipCyclePendingSignalTsKey(), double(g_cyclePendingSignalTs));
    _SkipCyclePersistMetaStrings();
 }
 
@@ -432,7 +471,10 @@ void _SkipCycleSyncPendingFromGlobal()
 {
    string lastSymbol = "";
    string pendingSymbol = "";
-   _SkipCycleLoadMetaStrings(lastSymbol, pendingSymbol);
+   string pendingSignalKey = "";
+   string pendingSignalTf = "";
+   string pendingFonte = "";
+   _SkipCycleLoadMetaStrings(lastSymbol, pendingSymbol, pendingSignalKey, pendingSignalTf, pendingFonte);
 
    _SkipCycleClearLocalPending();
    if(!_SkipCyclePendingGlobalActive()) return;
@@ -443,7 +485,11 @@ void _SkipCycleSyncPendingFromGlobal()
    if(GlobalVariableCheck(_SkipCyclePendingLevelKey())) g_cyclePendingLevel = GlobalVariableGet(_SkipCyclePendingLevelKey());
    if(GlobalVariableCheck(_SkipCyclePendingBarTimeKey())) g_cyclePendingBarTime = (datetime)MathRound(GlobalVariableGet(_SkipCyclePendingBarTimeKey()));
    if(GlobalVariableCheck(_SkipCyclePendingTfKey())) g_cyclePendingTf = (int)MathRound(GlobalVariableGet(_SkipCyclePendingTfKey()));
+   if(GlobalVariableCheck(_SkipCyclePendingSignalTsKey())) g_cyclePendingSignalTs = (datetime)MathRound(GlobalVariableGet(_SkipCyclePendingSignalTsKey()));
    g_cyclePendingSymbol = pendingSymbol;
+   g_cyclePendingSignalKey = pendingSignalKey;
+   g_cyclePendingSignalTf = pendingSignalTf;
+   g_cyclePendingFonte = pendingFonte;
 }
 
 void _SkipCycleManualSet(string result, string symbol)
@@ -516,7 +562,7 @@ void _SkipCycleLog(string msg)
    Print("SkipUntilLoss: ", msg);
 }
 
-void _SkipCycleStartPending(bool isCall, double level, datetime barTime, bool sent, string levelId)
+void _SkipCycleStartPending(bool isCall, double level, datetime barTime, bool sent, string levelId, datetime signalTs, string signalKey, string signalTf, string fonte)
 {
    g_cyclePendingActive = true;
    g_cyclePendingSent = sent;
@@ -526,6 +572,10 @@ void _SkipCycleStartPending(bool isCall, double level, datetime barTime, bool se
    g_cyclePendingLevelId = levelId;
    g_cyclePendingSymbol = _Symbol;
    g_cyclePendingTf = Period();
+   g_cyclePendingSignalTs = signalTs;
+   g_cyclePendingSignalKey = signalKey;
+   g_cyclePendingSignalTf = signalTf;
+   g_cyclePendingFonte = fonte;
    _SkipCyclePersistPendingGlobal();
    _SkipCycleAcquireLock();
    _SkipCycleLog(StringFormat("pending iniciado sym=%s dir=%s level=%s mode=%s state=%s",
@@ -639,7 +689,6 @@ void _UpdateSkipCycleStatusVisual()
 
 void _SkipCycleProcessPending()
 {
-   if(!InpSkipUntilLossCycleEnabled) return;
    _SkipCycleSyncPendingFromGlobal();
    if(!g_cyclePendingActive) return;
    if(StringLen(g_cyclePendingSymbol) == 0 || g_cyclePendingTf <= 0 || g_cyclePendingBarTime <= 0) return;
@@ -655,10 +704,28 @@ void _SkipCycleProcessPending()
    if(tol < 0.0) tol = 0.0;
    double winThreshold = (g_cyclePendingIsCall ? (g_cyclePendingLevel + tol) : (g_cyclePendingLevel - tol));
    bool win = (g_cyclePendingIsCall ? (closePrice > winThreshold) : (closePrice < winThreshold));
+   string resultEvent = (win ? "win" : "loss");
    int newState = (win ? 0 : 1);
    int pd = (int)MarketInfo(g_cyclePendingSymbol, MODE_DIGITS);
    if(pd <= 0) pd = Digits;
-   _SkipCycleSetState(newState);
+   string pendingTf = g_cyclePendingSignalTf;
+   if(StringLen(pendingTf) == 0) pendingTf = _SkipCycleTfLabel(g_cyclePendingTf);
+   datetime signalTs = g_cyclePendingSignalTs;
+   if(signalTs <= 0) signalTs = g_cyclePendingBarTime;
+   double profitEstimate = (g_cyclePendingIsCall ? (closePrice - g_cyclePendingLevel) : (g_cyclePendingLevel - closePrice)) / Point;
+   string fonte = _ResolveSignalFonte(g_cyclePendingFonte);
+   _SendCloudSignalResult(g_cyclePendingSymbol,
+      (g_cyclePendingIsCall ? "call" : "put"),
+      pendingTf,
+      signalTs,
+      g_cyclePendingSignalKey,
+      resultEvent,
+      profitEstimate,
+      closePrice,
+      TimeCurrent(),
+      fonte);
+   if(InpSkipUntilLossCycleEnabled)
+      _SkipCycleSetState(newState);
    _SkipCyclePersistLastResult((win ? "WIN" : "LOSS"), g_cyclePendingSent, TimeCurrent(), g_cyclePendingSymbol, false);
    _SkipCycleLog(StringFormat("pending fechado sym=%s dir=%s level=%s tol=%s win_threshold=%s close=%s result=%s mode=%s next_state=%s",
       g_cyclePendingSymbol,
@@ -684,6 +751,7 @@ void _ConsumeCallTouch(int idx, double level, datetime barTime, string lvlId)
    g_callLastSent[idx] = TimeCurrent();
    if(idx < ArraySize(g_callLastBarSent)) g_callLastBarSent[idx] = barTime;
    if(idx < ArraySize(g_callArmed)) g_callArmed[idx] = false;
+   _ResetCallArmContext(idx, true);
    string k = _ArmingKey(_Symbol, "CALL", lvlId, level);
    if(InpAutoRearmEnabled && InpAutoRearmSeconds > 0)
       GlobalVariableSet(k, -double(TimeCurrent() + InpAutoRearmSeconds));
@@ -699,6 +767,7 @@ void _ConsumePutTouch(int idx, double level, datetime barTime, string lvlId)
    g_putLastSent[idx] = TimeCurrent();
    if(idx < ArraySize(g_putLastBarSent)) g_putLastBarSent[idx] = barTime;
    if(idx < ArraySize(g_putArmed)) g_putArmed[idx] = false;
+   _ResetPutArmContext(idx, true);
    string k = _ArmingKey(_Symbol, "PUT", lvlId, level);
    if(InpAutoRearmEnabled && InpAutoRearmSeconds > 0)
       GlobalVariableSet(k, -double(TimeCurrent() + InpAutoRearmSeconds));
@@ -706,6 +775,118 @@ void _ConsumePutTouch(int idx, double level, datetime barTime, string lvlId)
       GlobalVariableSet(k, 0.0);
    if(InpUseChartLevels) _SetChartLineArmedColor(lvlId, false, false);
    if(StringLen(lvlId) > 0) _PanelSyncUpsert(lvlId, false, level, false);
+}
+
+int _ArmSignalLifetimeSeconds()
+{
+   int seconds = InpCooldownSeconds;
+   if(seconds < 5) seconds = 15;
+   return(seconds);
+}
+
+void _ResetCallArmContext(int idx, bool resetLastAt)
+{
+   if(idx < 0) return;
+   if(idx < ArraySize(g_callArmActive)) g_callArmActive[idx] = false;
+   if(idx < ArraySize(g_callArmSignalTs)) g_callArmSignalTs[idx] = 0;
+   if(idx < ArraySize(g_callArmSignalKeys)) g_callArmSignalKeys[idx] = "";
+   if(idx < ArraySize(g_callArmSignalTf)) g_callArmSignalTf[idx] = "";
+   if(resetLastAt && idx < ArraySize(g_callArmLastAt)) g_callArmLastAt[idx] = 0;
+}
+
+void _ResetPutArmContext(int idx, bool resetLastAt)
+{
+   if(idx < 0) return;
+   if(idx < ArraySize(g_putArmActive)) g_putArmActive[idx] = false;
+   if(idx < ArraySize(g_putArmSignalTs)) g_putArmSignalTs[idx] = 0;
+   if(idx < ArraySize(g_putArmSignalKeys)) g_putArmSignalKeys[idx] = "";
+   if(idx < ArraySize(g_putArmSignalTf)) g_putArmSignalTf[idx] = "";
+   if(resetLastAt && idx < ArraySize(g_putArmLastAt)) g_putArmLastAt[idx] = 0;
+}
+
+void _SetCallArmContext(int idx, datetime signalTs, string signalKey, string signalTf)
+{
+   if(idx < 0) return;
+   if(idx < ArraySize(g_callArmActive)) g_callArmActive[idx] = true;
+   if(idx < ArraySize(g_callArmSignalTs)) g_callArmSignalTs[idx] = signalTs;
+   if(idx < ArraySize(g_callArmSignalKeys)) g_callArmSignalKeys[idx] = signalKey;
+   if(idx < ArraySize(g_callArmSignalTf)) g_callArmSignalTf[idx] = signalTf;
+   if(idx < ArraySize(g_callArmLastAt)) g_callArmLastAt[idx] = TimeCurrent();
+}
+
+void _SetPutArmContext(int idx, datetime signalTs, string signalKey, string signalTf)
+{
+   if(idx < 0) return;
+   if(idx < ArraySize(g_putArmActive)) g_putArmActive[idx] = true;
+   if(idx < ArraySize(g_putArmSignalTs)) g_putArmSignalTs[idx] = signalTs;
+   if(idx < ArraySize(g_putArmSignalKeys)) g_putArmSignalKeys[idx] = signalKey;
+   if(idx < ArraySize(g_putArmSignalTf)) g_putArmSignalTf[idx] = signalTf;
+   if(idx < ArraySize(g_putArmLastAt)) g_putArmLastAt[idx] = TimeCurrent();
+}
+
+bool _TryGetCallArmContext(int idx, datetime &signalTs, string &signalKey, string &signalTf)
+{
+   signalTs = 0;
+   signalKey = "";
+   signalTf = "";
+   if(idx < 0) return(false);
+   if(idx >= ArraySize(g_callArmActive) || !g_callArmActive[idx]) return(false);
+   if(idx >= ArraySize(g_callArmSignalTs) || idx >= ArraySize(g_callArmSignalKeys) || idx >= ArraySize(g_callArmSignalTf)) return(false);
+   if(g_callArmSignalTs[idx] <= 0 || StringLen(g_callArmSignalKeys[idx]) == 0) return(false);
+   signalTs = g_callArmSignalTs[idx];
+   signalKey = g_callArmSignalKeys[idx];
+   signalTf = g_callArmSignalTf[idx];
+   return(true);
+}
+
+bool _TryGetPutArmContext(int idx, datetime &signalTs, string &signalKey, string &signalTf)
+{
+   signalTs = 0;
+   signalKey = "";
+   signalTf = "";
+   if(idx < 0) return(false);
+   if(idx >= ArraySize(g_putArmActive) || !g_putArmActive[idx]) return(false);
+   if(idx >= ArraySize(g_putArmSignalTs) || idx >= ArraySize(g_putArmSignalKeys) || idx >= ArraySize(g_putArmSignalTf)) return(false);
+   if(g_putArmSignalTs[idx] <= 0 || StringLen(g_putArmSignalKeys[idx]) == 0) return(false);
+   signalTs = g_putArmSignalTs[idx];
+   signalKey = g_putArmSignalKeys[idx];
+   signalTf = g_putArmSignalTf[idx];
+   return(true);
+}
+
+void _RefreshCallArmContext(int idx, double priceNow, double level, bool touching, bool stillEligible)
+{
+   if(idx < 0) return;
+   if(idx >= ArraySize(g_callArmActive) || !g_callArmActive[idx]) return;
+   double band = MathMax(0.0, InpArmDistancePoints * Point);
+   bool near = (band > 0.0 && MathAbs(priceNow - level) <= band);
+   bool expired = false;
+   int life = _ArmSignalLifetimeSeconds();
+   if(idx < ArraySize(g_callArmLastAt) && g_callArmLastAt[idx] > 0 && (TimeCurrent() - g_callArmLastAt[idx]) >= life)
+      expired = true;
+   if(!stillEligible || expired || (!touching && !near))
+      _ResetCallArmContext(idx, false);
+}
+
+void _RefreshPutArmContext(int idx, double priceNow, double level, bool touching, bool stillEligible)
+{
+   if(idx < 0) return;
+   if(idx >= ArraySize(g_putArmActive) || !g_putArmActive[idx]) return;
+   double band = MathMax(0.0, InpArmDistancePoints * Point);
+   bool near = (band > 0.0 && MathAbs(priceNow - level) <= band);
+   bool expired = false;
+   int life = _ArmSignalLifetimeSeconds();
+   if(idx < ArraySize(g_putArmLastAt) && g_putArmLastAt[idx] > 0 && (TimeCurrent() - g_putArmLastAt[idx]) >= life)
+      expired = true;
+   if(!stillEligible || expired || (!touching && !near))
+      _ResetPutArmContext(idx, false);
+}
+
+bool _ArmSignalCooldownActive(datetime lastAt)
+{
+   int life = _ArmSignalLifetimeSeconds();
+   if(lastAt <= 0 || life <= 0) return(false);
+   return((TimeCurrent() - lastAt) < life);
 }
 
 void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
@@ -1136,6 +1317,7 @@ void _RearmSelectedChartLevelLine()
             if(k < ArraySize(g_callTriggered)) g_callTriggered[k] = false;
             if(k < ArraySize(g_callLastSent)) g_callLastSent[k] = 0;
             if(k < ArraySize(g_callLastBarSent)) g_callLastBarSent[k] = 0;
+            _ResetCallArmContext(k, true);
             break;
          }
          _SetChartLineArmedColor(name, true, true);
@@ -1151,6 +1333,7 @@ void _RearmSelectedChartLevelLine()
             if(k2 < ArraySize(g_putTriggered)) g_putTriggered[k2] = false;
             if(k2 < ArraySize(g_putLastSent)) g_putLastSent[k2] = 0;
             if(k2 < ArraySize(g_putLastBarSent)) g_putLastBarSent[k2] = 0;
+            _ResetPutArmContext(k2, true);
             break;
          }
          _SetChartLineArmedColor(name, false, true);
@@ -1194,21 +1377,59 @@ void OnTick()
    for(int i=0; i<ArraySize(g_callLevels); i++)
    {
       double level = g_callLevels[i];
+      string lvlId = (i < ArraySize(g_callLevelIds) ? g_callLevelIds[i] : "");
       bool touching = _TouchedRange(prevLow, prevHigh, nowLow, nowHigh, level, tol);
+      bool blockedArmedPre = (i < ArraySize(g_callArmed) && !g_callArmed[i]);
+      bool blockedSameBarPre = (i < ArraySize(g_callLastBarSent) && g_callLastBarSent[i] == barTime);
+      bool blockedCooldownPre = (i < ArraySize(g_callLastSent) && InpCooldownSeconds > 0 && (TimeCurrent() - g_callLastSent[i]) < InpCooldownSeconds);
+      bool armEligible = (InpEnableArmSignal && InpArmDistancePoints > 0 && !blockedArmedPre && !blockedSameBarPre && !blockedCooldownPre);
+      if(armEligible && InpSkipUntilLossCycleEnabled)
+      {
+         if(_SkipCycleLockActive() || _SkipCycleGetState() != 1)
+            armEligible = false;
+      }
+      _RefreshCallArmContext(i, callPriceNow, level, touching, armEligible);
+      if(!touching && armEligible)
+      {
+         double armBand = MathMax(0.0, InpArmDistancePoints * Point);
+         bool nearArm = (armBand > 0.0 && MathAbs(callPriceNow - level) <= armBand);
+         bool armActive = (i < ArraySize(g_callArmActive) && g_callArmActive[i]);
+         datetime armLastAt = (i < ArraySize(g_callArmLastAt) ? g_callArmLastAt[i] : 0);
+         if(nearArm && !armActive && !_ArmSignalCooldownActive(armLastAt))
+         {
+            string tfArm = _GetSignalTimeframe();
+            datetime signalTsArm = TimeCurrent();
+            string signalKeyArm = _BuildSignalKey(_Symbol, "call", tfArm, signalTsArm, lvlId, i, level);
+            if(_SendCloudSignalArmConfiguredFonte(_Symbol, "call", tfArm, level, i, lvlId, signalTsArm, signalKeyArm))
+               _SetCallArmContext(i, signalTsArm, signalKeyArm, tfArm);
+         }
+      }
       if(touching)
       {
          bool canSend = true;
          bool blockedSkipCycle = false;
-         bool blockedArmed = (i < ArraySize(g_callArmed) && !g_callArmed[i]);
-         bool blockedSameBar = (i < ArraySize(g_callLastBarSent) && g_callLastBarSent[i] == barTime);
-         bool blockedCooldown = (i < ArraySize(g_callLastSent) && InpCooldownSeconds > 0 && (TimeCurrent() - g_callLastSent[i]) < InpCooldownSeconds);
+         bool blockedArmed = blockedArmedPre;
+         bool blockedSameBar = blockedSameBarPre;
+         bool blockedCooldown = blockedCooldownPre;
          if(blockedArmed) canSend = false;
          if(canSend && blockedSameBar) canSend = false;
          if(canSend && blockedCooldown) canSend = false;
          if(canSend)
          {
             string tf = _GetSignalTimeframe();
-            string lvlId = (i < ArraySize(g_callLevelIds) ? g_callLevelIds[i] : "");
+            string fonte = _ResolveSignalFonte(InpSignalFonte);
+            datetime signalTs = 0;
+            string signalKey = "";
+            string armTf = "";
+            if(_TryGetCallArmContext(i, signalTs, signalKey, armTf))
+            {
+               if(StringLen(armTf) > 0) tf = armTf;
+            }
+            else
+            {
+               signalTs = TimeCurrent();
+               signalKey = _BuildSignalKey(_Symbol, "call", tf, signalTs, lvlId, i, level);
+            }
             bool handledBySkipCycle = false;
             bool sendNow = true;
             if(InpSkipUntilLossCycleEnabled)
@@ -1223,32 +1444,31 @@ void OnTick()
                {
                   sendNow = (_SkipCycleGetState() == 1);
                   handledBySkipCycle = true;
-                  if(sendNow)
-                     SendCloudSignalWithLevelId(_Symbol, "call", tf, level, i, lvlId);
+                  _SendCloudSignalConfiguredFonte(_Symbol, "call", tf, level, i, lvlId, sendNow, signalTs, signalKey);
                   _ConsumeCallTouch(i, level, barTime, lvlId);
                }
             }
             else
             {
-               SendCloudSignalWithLevelId(_Symbol, "call", tf, level, i, lvlId);
+               _SendCloudSignalConfiguredFonte(_Symbol, "call", tf, level, i, lvlId, true, signalTs, signalKey);
                _ConsumeCallTouch(i, level, barTime, lvlId);
+               _SkipCycleStartPending(true, level, barTime, true, lvlId, signalTs, signalKey, tf, fonte);
             }
             if(handledBySkipCycle)
             {
-               _SkipCycleStartPending(true, level, barTime, sendNow, lvlId);
+               _SkipCycleStartPending(true, level, barTime, sendNow, lvlId, signalTs, signalKey, tf, fonte);
                if(!sendNow)
                   _SkipCycleLog(StringFormat("toque virtual CALL ignorado sym=%s level=%s aguardando LOSS para liberar envio", _Symbol, DoubleToString(level, Digits)));
             }
          }
          else if(_TouchDebugDue())
          {
-            string lvlId2 = (i < ArraySize(g_callLevelIds) ? g_callLevelIds[i] : "");
             string reason = "";
             if(blockedArmed) reason += "disarmed;";
             if(blockedSameBar) reason += "same_bar;";
             if(blockedCooldown) reason += "cooldown;";
             if(blockedSkipCycle) reason += "skip_cycle_pending;";
-            Print("Touch bloqueado CALL sym=", _Symbol, " lvl=", DoubleToString(level, Digits), " id=", lvlId2, " ask=", DoubleToString(callPriceNow, Digits), " tolPts=", DoubleToString(InpTouchTolerancePoints, 0), " reason=", reason);
+            Print("Touch bloqueado CALL sym=", _Symbol, " lvl=", DoubleToString(level, Digits), " id=", lvlId, " ask=", DoubleToString(callPriceNow, Digits), " tolPts=", DoubleToString(InpTouchTolerancePoints, 0), " reason=", reason);
             g_lastTouchDebugLogAt = TimeCurrent();
          }
       }
@@ -1257,21 +1477,59 @@ void OnTick()
    for(int j=0; j<ArraySize(g_putLevels); j++)
    {
       double level = g_putLevels[j];
+      string lvlId = (j < ArraySize(g_putLevelIds) ? g_putLevelIds[j] : "");
       bool touching = _TouchedRange(prevLow, prevHigh, nowLow, nowHigh, level, tol);
+      bool blockedArmedPre = (j < ArraySize(g_putArmed) && !g_putArmed[j]);
+      bool blockedSameBarPre = (j < ArraySize(g_putLastBarSent) && g_putLastBarSent[j] == barTime);
+      bool blockedCooldownPre = (j < ArraySize(g_putLastSent) && InpCooldownSeconds > 0 && (TimeCurrent() - g_putLastSent[j]) < InpCooldownSeconds);
+      bool armEligible = (InpEnableArmSignal && InpArmDistancePoints > 0 && !blockedArmedPre && !blockedSameBarPre && !blockedCooldownPre);
+      if(armEligible && InpSkipUntilLossCycleEnabled)
+      {
+         if(_SkipCycleLockActive() || _SkipCycleGetState() != 1)
+            armEligible = false;
+      }
+      _RefreshPutArmContext(j, putPriceNow, level, touching, armEligible);
+      if(!touching && armEligible)
+      {
+         double armBand = MathMax(0.0, InpArmDistancePoints * Point);
+         bool nearArm = (armBand > 0.0 && MathAbs(putPriceNow - level) <= armBand);
+         bool armActive = (j < ArraySize(g_putArmActive) && g_putArmActive[j]);
+         datetime armLastAt = (j < ArraySize(g_putArmLastAt) ? g_putArmLastAt[j] : 0);
+         if(nearArm && !armActive && !_ArmSignalCooldownActive(armLastAt))
+         {
+            string tfArm = _GetSignalTimeframe();
+            datetime signalTsArm = TimeCurrent();
+            string signalKeyArm = _BuildSignalKey(_Symbol, "put", tfArm, signalTsArm, lvlId, j, level);
+            if(_SendCloudSignalArmConfiguredFonte(_Symbol, "put", tfArm, level, j, lvlId, signalTsArm, signalKeyArm))
+               _SetPutArmContext(j, signalTsArm, signalKeyArm, tfArm);
+         }
+      }
       if(touching)
       {
          bool canSend = true;
          bool blockedSkipCycle = false;
-         bool blockedArmed = (j < ArraySize(g_putArmed) && !g_putArmed[j]);
-         bool blockedSameBar = (j < ArraySize(g_putLastBarSent) && g_putLastBarSent[j] == barTime);
-         bool blockedCooldown = (j < ArraySize(g_putLastSent) && InpCooldownSeconds > 0 && (TimeCurrent() - g_putLastSent[j]) < InpCooldownSeconds);
+         bool blockedArmed = blockedArmedPre;
+         bool blockedSameBar = blockedSameBarPre;
+         bool blockedCooldown = blockedCooldownPre;
          if(blockedArmed) canSend = false;
          if(canSend && blockedSameBar) canSend = false;
          if(canSend && blockedCooldown) canSend = false;
          if(canSend)
          {
             string tf = _GetSignalTimeframe();
-            string lvlId = (j < ArraySize(g_putLevelIds) ? g_putLevelIds[j] : "");
+            string fonte = _ResolveSignalFonte(InpSignalFonte);
+            datetime signalTs = 0;
+            string signalKey = "";
+            string armTf = "";
+            if(_TryGetPutArmContext(j, signalTs, signalKey, armTf))
+            {
+               if(StringLen(armTf) > 0) tf = armTf;
+            }
+            else
+            {
+               signalTs = TimeCurrent();
+               signalKey = _BuildSignalKey(_Symbol, "put", tf, signalTs, lvlId, j, level);
+            }
             bool handledBySkipCycle = false;
             bool sendNow = true;
             if(InpSkipUntilLossCycleEnabled)
@@ -1286,32 +1544,31 @@ void OnTick()
                {
                   sendNow = (_SkipCycleGetState() == 1);
                   handledBySkipCycle = true;
-                  if(sendNow)
-                     SendCloudSignalWithLevelId(_Symbol, "put", tf, level, j, lvlId);
+                  _SendCloudSignalConfiguredFonte(_Symbol, "put", tf, level, j, lvlId, sendNow, signalTs, signalKey);
                   _ConsumePutTouch(j, level, barTime, lvlId);
                }
             }
             else
             {
-               SendCloudSignalWithLevelId(_Symbol, "put", tf, level, j, lvlId);
+               _SendCloudSignalConfiguredFonte(_Symbol, "put", tf, level, j, lvlId, true, signalTs, signalKey);
                _ConsumePutTouch(j, level, barTime, lvlId);
+               _SkipCycleStartPending(false, level, barTime, true, lvlId, signalTs, signalKey, tf, fonte);
             }
             if(handledBySkipCycle)
             {
-               _SkipCycleStartPending(false, level, barTime, sendNow, lvlId);
+               _SkipCycleStartPending(false, level, barTime, sendNow, lvlId, signalTs, signalKey, tf, fonte);
                if(!sendNow)
                   _SkipCycleLog(StringFormat("toque virtual PUT ignorado sym=%s level=%s aguardando LOSS para liberar envio", _Symbol, DoubleToString(level, Digits)));
             }
          }
          else if(_TouchDebugDue())
          {
-            string lvlId2 = (j < ArraySize(g_putLevelIds) ? g_putLevelIds[j] : "");
             string reason = "";
             if(blockedArmed) reason += "disarmed;";
             if(blockedSameBar) reason += "same_bar;";
             if(blockedCooldown) reason += "cooldown;";
             if(blockedSkipCycle) reason += "skip_cycle_pending;";
-            Print("Touch bloqueado PUT sym=", _Symbol, " lvl=", DoubleToString(level, Digits), " id=", lvlId2, " bid=", DoubleToString(putPriceNow, Digits), " tolPts=", DoubleToString(InpTouchTolerancePoints, 0), " reason=", reason);
+            Print("Touch bloqueado PUT sym=", _Symbol, " lvl=", DoubleToString(level, Digits), " id=", lvlId, " bid=", DoubleToString(putPriceNow, Digits), " tolPts=", DoubleToString(InpTouchTolerancePoints, 0), " reason=", reason);
             g_lastTouchDebugLogAt = TimeCurrent();
          }
       }
@@ -1383,6 +1640,7 @@ void _ProcessAutoRearm()
          if(i < ArraySize(g_callTriggered)) g_callTriggered[i] = false;
          if(i < ArraySize(g_callLastSent)) g_callLastSent[i] = 0;
          if(i < ArraySize(g_callLastBarSent)) g_callLastBarSent[i] = 0;
+         _ResetCallArmContext(i, true);
          GlobalVariableSet(k, 1.0);
          if(InpUseChartLevels) _SetChartLineArmedColor(lvlId, true, true);
          if(StringLen(lvlId) > 0) _PanelSyncUpsert(lvlId, true, lvlPrice, true);
@@ -1403,6 +1661,7 @@ void _ProcessAutoRearm()
          if(j < ArraySize(g_putTriggered)) g_putTriggered[j] = false;
          if(j < ArraySize(g_putLastSent)) g_putLastSent[j] = 0;
          if(j < ArraySize(g_putLastBarSent)) g_putLastBarSent[j] = 0;
+         _ResetPutArmContext(j, true);
          GlobalVariableSet(k, 1.0);
          if(InpUseChartLevels) _SetChartLineArmedColor(lvlId, false, true);
          if(StringLen(lvlId) > 0) _PanelSyncUpsert(lvlId, false, lvlPrice, true);
@@ -1430,26 +1689,46 @@ void _ReloadLevels()
    bool newCallTriggered[];
    datetime newCallLastSent[];
    datetime newCallLastBarSent[];
+   datetime newCallArmLastAt[];
    bool newCallArmed[];
+   bool newCallArmActive[];
+   datetime newCallArmSignalTs[];
+   string newCallArmSignalKeys[];
+   string newCallArmSignalTf[];
    ArrayResize(newCallTriggered, ArraySize(newCalls));
    ArrayResize(newCallLastSent, ArraySize(newCalls));
    ArrayResize(newCallLastBarSent, ArraySize(newCalls));
+   ArrayResize(newCallArmLastAt, ArraySize(newCalls));
    ArrayResize(newCallIds, ArraySize(newCalls)); // ensure sized
-    ArrayResize(newCallArmed, ArraySize(newCalls));
+   ArrayResize(newCallArmed, ArraySize(newCalls));
+   ArrayResize(newCallArmActive, ArraySize(newCalls));
+   ArrayResize(newCallArmSignalTs, ArraySize(newCalls));
+   ArrayResize(newCallArmSignalKeys, ArraySize(newCalls));
+   ArrayResize(newCallArmSignalTf, ArraySize(newCalls));
    for(int i=0; i<ArraySize(newCalls); i++)
    {
       newCallTriggered[i] = false;
       newCallLastSent[i] = 0;
       newCallLastBarSent[i] = 0;
+      newCallArmLastAt[i] = 0;
       newCallArmed[i] = true;
+      newCallArmActive[i] = false;
+      newCallArmSignalTs[i] = 0;
+      newCallArmSignalKeys[i] = "";
+      newCallArmSignalTf[i] = "";
       int oldIdx = _FindLevelIndexByIdOrPrice(g_callLevels, g_callLevelIds, newCalls[i], (i < ArraySize(newCallIds) ? newCallIds[i] : ""), eps);
       if(oldIdx >= 0)
       {
          if(oldIdx < ArraySize(g_callTriggered)) newCallTriggered[i] = g_callTriggered[oldIdx];
          if(oldIdx < ArraySize(g_callLastSent)) newCallLastSent[i] = g_callLastSent[oldIdx];
          if(oldIdx < ArraySize(g_callLastBarSent)) newCallLastBarSent[i] = g_callLastBarSent[oldIdx];
+         if(oldIdx < ArraySize(g_callArmLastAt)) newCallArmLastAt[i] = g_callArmLastAt[oldIdx];
          if(oldIdx < ArraySize(g_callLevelIds) && i < ArraySize(newCallIds) && StringLen(newCallIds[i]) == 0) newCallIds[i] = g_callLevelIds[oldIdx];
          if(oldIdx < ArraySize(g_callArmed)) newCallArmed[i] = g_callArmed[oldIdx];
+         if(oldIdx < ArraySize(g_callArmActive)) newCallArmActive[i] = g_callArmActive[oldIdx];
+         if(oldIdx < ArraySize(g_callArmSignalTs)) newCallArmSignalTs[i] = g_callArmSignalTs[oldIdx];
+         if(oldIdx < ArraySize(g_callArmSignalKeys)) newCallArmSignalKeys[i] = g_callArmSignalKeys[oldIdx];
+         if(oldIdx < ArraySize(g_callArmSignalTf)) newCallArmSignalTf[i] = g_callArmSignalTf[oldIdx];
       }
       else
       {
@@ -1466,26 +1745,46 @@ void _ReloadLevels()
    bool newPutTriggered[];
    datetime newPutLastSent[];
    datetime newPutLastBarSent[];
+   datetime newPutArmLastAt[];
    bool newPutArmed[];
+   bool newPutArmActive[];
+   datetime newPutArmSignalTs[];
+   string newPutArmSignalKeys[];
+   string newPutArmSignalTf[];
    ArrayResize(newPutTriggered, ArraySize(newPuts));
    ArrayResize(newPutLastSent, ArraySize(newPuts));
    ArrayResize(newPutLastBarSent, ArraySize(newPuts));
+    ArrayResize(newPutArmLastAt, ArraySize(newPuts));
    ArrayResize(newPutIds, ArraySize(newPuts)); // ensure sized
    ArrayResize(newPutArmed, ArraySize(newPuts));
+   ArrayResize(newPutArmActive, ArraySize(newPuts));
+   ArrayResize(newPutArmSignalTs, ArraySize(newPuts));
+   ArrayResize(newPutArmSignalKeys, ArraySize(newPuts));
+   ArrayResize(newPutArmSignalTf, ArraySize(newPuts));
    for(int j=0; j<ArraySize(newPuts); j++)
    {
       newPutTriggered[j] = false;
       newPutLastSent[j] = 0;
       newPutLastBarSent[j] = 0;
+      newPutArmLastAt[j] = 0;
       newPutArmed[j] = true;
+      newPutArmActive[j] = false;
+      newPutArmSignalTs[j] = 0;
+      newPutArmSignalKeys[j] = "";
+      newPutArmSignalTf[j] = "";
       int oldIdx = _FindLevelIndexByIdOrPrice(g_putLevels, g_putLevelIds, newPuts[j], (j < ArraySize(newPutIds) ? newPutIds[j] : ""), eps);
       if(oldIdx >= 0)
       {
          if(oldIdx < ArraySize(g_putTriggered)) newPutTriggered[j] = g_putTriggered[oldIdx];
          if(oldIdx < ArraySize(g_putLastSent)) newPutLastSent[j] = g_putLastSent[oldIdx];
          if(oldIdx < ArraySize(g_putLastBarSent)) newPutLastBarSent[j] = g_putLastBarSent[oldIdx];
+         if(oldIdx < ArraySize(g_putArmLastAt)) newPutArmLastAt[j] = g_putArmLastAt[oldIdx];
          if(oldIdx < ArraySize(g_putLevelIds) && j < ArraySize(newPutIds) && StringLen(newPutIds[j]) == 0) newPutIds[j] = g_putLevelIds[oldIdx];
          if(oldIdx < ArraySize(g_putArmed)) newPutArmed[j] = g_putArmed[oldIdx];
+         if(oldIdx < ArraySize(g_putArmActive)) newPutArmActive[j] = g_putArmActive[oldIdx];
+         if(oldIdx < ArraySize(g_putArmSignalTs)) newPutArmSignalTs[j] = g_putArmSignalTs[oldIdx];
+         if(oldIdx < ArraySize(g_putArmSignalKeys)) newPutArmSignalKeys[j] = g_putArmSignalKeys[oldIdx];
+         if(oldIdx < ArraySize(g_putArmSignalTf)) newPutArmSignalTf[j] = g_putArmSignalTf[oldIdx];
       }
       else
       {
@@ -1507,6 +1806,16 @@ void _ReloadLevels()
    ArrayCopy(g_putLastSent, newPutLastSent);
    ArrayCopy(g_callLastBarSent, newCallLastBarSent);
    ArrayCopy(g_putLastBarSent, newPutLastBarSent);
+   ArrayCopy(g_callArmLastAt, newCallArmLastAt);
+   ArrayCopy(g_putArmLastAt, newPutArmLastAt);
+   ArrayCopy(g_callArmActive, newCallArmActive);
+   ArrayCopy(g_putArmActive, newPutArmActive);
+   ArrayCopy(g_callArmSignalTs, newCallArmSignalTs);
+   ArrayCopy(g_putArmSignalTs, newPutArmSignalTs);
+   ArrayCopy(g_callArmSignalKeys, newCallArmSignalKeys);
+   ArrayCopy(g_putArmSignalKeys, newPutArmSignalKeys);
+   ArrayCopy(g_callArmSignalTf, newCallArmSignalTf);
+   ArrayCopy(g_putArmSignalTf, newPutArmSignalTf);
 
    ArrayCopy(g_callLevelIds, newCallIds);
    ArrayCopy(g_putLevelIds, newPutIds);
@@ -1739,6 +2048,48 @@ bool _LoadLevelsForSymbolFromApi(string normSymbol, double &callLevels[], double
       Print("API níveis: resposta não interpretada (head): ", head);
    }
    return(ok);
+}
+
+bool _PostSignalJson(string json, string requestLabel, string &responseText, int &statusCode)
+{
+   char data[];
+   char result[];
+   string result_headers;
+
+   int len = StringLen(json);
+   ArrayResize(data, len);
+   for(int i=0; i<len; i++) data[i] = (char)StringGetCharacter(json, i);
+
+   string headers = "Content-Type: application/json\r\n";
+   headers += "Accept: application/json\r\n";
+   headers += "Authorization: Bearer " + InpBearerToken + "\r\n";
+   if(StringLen(StringTrimLeft(StringTrimRight(InpLevelsApiRobotId))) > 0)
+      headers += "X-Robot-Id: " + InpLevelsApiRobotId + "\r\n";
+   headers += "X-Client: mt4-expert-bridge\r\n";
+
+   if(InpVerboseSignals) Print(requestLabel, " HTTP req: url=", InpApiUrl, " json=", json);
+   ResetLastError();
+   statusCode = WebRequest("POST", InpApiUrl, headers, 3000, data, result, result_headers);
+   responseText = CharArrayToString(result);
+
+   if(statusCode == -1)
+   {
+      int err = GetLastError();
+      if(err == 4060)
+         Print("URL nao autorizada. Adicione 'https://gcsoftwares.com' em Ferramentas -> Opcoes -> Experts -> Permitir WebRequest.");
+      else
+         Print("Falha ao enviar WebRequest. Código: ", err);
+      return(false);
+   }
+
+   if(statusCode >= 200 && statusCode < 300)
+   {
+      if(InpVerboseSignals) Print(requestLabel, " HTTP OK ", statusCode, " resp: ", responseText);
+      return(true);
+   }
+
+   Print(requestLabel, " HTTP FAIL ", statusCode, ". Resposta: ", responseText);
+   return(false);
 }
 
 bool _LoadLevelsForSymbolFromChart(string normSymbol, double &callLevels[], double &putLevels[], string &callIds[], string &putIds[], string &sourceUsed)
@@ -2624,7 +2975,18 @@ string _ToUpper(string s)
    for(int i=0; i<n; i++)
    {
       int c = StringGetCharacter(s, i);
-      if(c >= 97 && c <= 122) s = StringSetCharacter(s, i, (ushort)(c - 32));
+      if(c >= 97 && c <= 122) StringSetCharacter(s, i, (ushort)(c - 32));
+   }
+   return(s);
+}
+
+string _ToLower(string s)
+{
+   int n = StringLen(s);
+   for(int i=0; i<n; i++)
+   {
+      int c = StringGetCharacter(s, i);
+      if(c >= 65 && c <= 90) StringSetCharacter(s, i, (ushort)(c + 32));
    }
    return(s);
 }
@@ -2722,6 +3084,124 @@ string _NormalizeSymbol(string s)
    StringReplace(t, ".", "");
    StringReplace(t, " ", "");
    return(t);
+}
+
+string _NormalizeDirection(string direction)
+{
+   string d = _ToUpper(StringTrimLeft(StringTrimRight(direction)));
+   if(d == "CALL" || d == "BUY" || d == "UP") return("call");
+   if(d == "PUT" || d == "SELL" || d == "DOWN") return("put");
+   return("unknown");
+}
+
+string _ResolveSignalDirection(string direction, string levelId)
+{
+   string dir = _NormalizeDirection(direction);
+   if(dir != "unknown") return(dir);
+
+   string lid = _ToUpper(StringTrimLeft(StringTrimRight(levelId)));
+   if(StringLen(lid) > 0)
+   {
+      if(StringFind(lid, "GC_CALL_") == 0 || StringFind(lid, "CALL") >= 0) return("call");
+      if(StringFind(lid, "GC_PUT_") == 0 || StringFind(lid, "PUT") >= 0) return("put");
+   }
+   return("unknown");
+}
+
+string _ResolveDirectionFromSignalKey(string signalKey)
+{
+   string key = _ToLower(StringTrimLeft(StringTrimRight(signalKey)));
+   if(StringLen(key) == 0) return("unknown");
+   if(StringFind(key, "_call_") >= 0) return("call");
+   if(StringFind(key, "_put_") >= 0) return("put");
+   if(StringFind(key, "_buy_") >= 0) return("call");
+   if(StringFind(key, "_sell_") >= 0) return("put");
+   if(StringFind(key, "_up_") >= 0) return("call");
+   if(StringFind(key, "_down_") >= 0) return("put");
+   return("unknown");
+}
+
+string _ResolveSignalFonte(string fonteOverride)
+{
+   string fonte = StringTrimLeft(StringTrimRight(fonteOverride));
+   if(StringLen(fonte) == 0) fonte = StringTrimLeft(StringTrimRight(InpSignalFonte));
+   if(StringLen(fonte) == 0) fonte = "suporte_resistencia";
+   return(fonte);
+}
+
+string _SignalHashSuffix(string seed)
+{
+   int h = 0;
+   for(int i=0; i<StringLen(seed); i++)
+   {
+      int c = StringGetCharacter(seed, i);
+      h = (int)(((h * 131) + c) % 16777215);
+   }
+   string out = _ToHex2((h >> 16) & 255) + _ToHex2((h >> 8) & 255) + _ToHex2(h & 255);
+   return(_ToLower(out));
+}
+
+bool _LooksLikeBoolString(string s)
+{
+   string t = _ToLower(StringTrimLeft(StringTrimRight(s)));
+   return(t == "true" || t == "false");
+}
+
+string _BuildSignalKey(string symbol, string direction, string timeframe, datetime signalTs, string levelId, int levelIndex, double levelPrice)
+{
+   string rawSymbol = StringTrimLeft(StringTrimRight(symbol));
+   string rawDirection = StringTrimLeft(StringTrimRight(direction));
+   string rawTf = StringTrimLeft(StringTrimRight(timeframe));
+   string rawLevelId = StringTrimLeft(StringTrimRight(levelId));
+
+   string sym = _ToLower(_NormalizeSymbol(rawSymbol));
+   if(StringLen(sym) == 0 || _LooksLikeBoolString(sym))
+      sym = _ToLower(_NormalizeSymbol(_Symbol));
+
+   string dir = _ResolveSignalDirection(rawDirection, rawLevelId);
+   if(dir == "unknown")
+      dir = _ResolveDirectionFromSignalKey(rawLevelId);
+
+   string tf = _ToLower(_NormalizeTf(rawTf));
+   if(StringLen(tf) == 0) tf = _ToLower(_GetTimeframeString());
+   if(_LooksLikeBoolString(tf))
+      tf = _ToLower(_GetTimeframeString());
+
+   string id = rawLevelId;
+   string pricePart = DoubleToString(levelPrice, Digits);
+   string seed = sym + "|" + dir + "|" + tf + "|" + IntegerToString((int)signalTs) + "|" + id + "|" + IntegerToString(levelIndex) + "|" + pricePart;
+   string key = "sig_" + sym + "_" + dir + "_" + tf + "_" + IntegerToString((int)signalTs) + "_" + _SignalHashSuffix(seed);
+
+   if(InpVerboseSignals && (dir == "unknown" || _LooksLikeBoolString(rawSymbol) || _LooksLikeBoolString(rawTf) || StringFind(key, "_unknown_") >= 0))
+   {
+      Print("BuildSignalKey: raw_symbol='", rawSymbol, "' raw_direction='", rawDirection, "' raw_tf='", rawTf,
+            "' levelId='", rawLevelId, "' => sym='", sym, "' dir='", dir, "' tf='", tf, "' key='", key, "'");
+   }
+   return(key);
+}
+
+string _SignalResultSentKey(string signalKey, string result)
+{
+   string safeSignalKey = "";
+   for(int i=0; i<StringLen(signalKey); i++)
+   {
+      int c = StringGetCharacter(signalKey, i);
+      bool ok = ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95);
+      safeSignalKey += (ok ? StringSubstr(signalKey, i, 1) : "_");
+   }
+   if(StringLen(safeSignalKey) == 0) safeSignalKey = "empty";
+   return("GC_SIG_RESULT_" + _SkipCycleScope() + "_" + safeSignalKey + "_" + _ToUpper(result));
+}
+
+bool _WasSignalResultSent(string signalKey, string result)
+{
+   string k = _SignalResultSentKey(signalKey, result);
+   return(GlobalVariableCheck(k) && GlobalVariableGet(k) > 0.0);
+}
+
+void _MarkSignalResultSent(string signalKey, string result, datetime at)
+{
+   GlobalVariableSet(_SignalResultSentKey(signalKey, result), double(at));
 }
 
 string _ArmingKey(string symbol, string dir, string levelId, double levelPrice)
@@ -2992,12 +3472,147 @@ void _NotifySignal(string symbol, string direction, string timeframe)
    if(InpEnableSignalAlert) Alert(msg);
 }
 
-void _SendCloudSignalImplId(string symbol, string direction, string timeframe, double levelPrice, int levelIndex, string levelId)
+void _NotifyArmSignal(string symbol, string direction, string timeframe, double levelPrice, double armDistancePoints)
 {
-   char data[];
-   char result[];
-   string result_headers;
-   string json = "{\"symbol\":\"" + symbol + "\",\"direction\":\"" + direction + "\",\"timeframe\":\"" + timeframe + "\"";
+   if(!InpEnableSignalAlert) return;
+
+   string dirUp = _ToUpper(StringTrimLeft(StringTrimRight(direction)));
+   int digits = (int)MarketInfo(symbol, MODE_DIGITS);
+   if(digits <= 0) digits = Digits;
+
+   double price = 0.0;
+   if(dirUp == "CALL")
+   {
+      price = MarketInfo(symbol, MODE_ASK);
+      if(price <= 0) price = Ask;
+   }
+   else
+   {
+      price = MarketInfo(symbol, MODE_BID);
+      if(price <= 0) price = Bid;
+   }
+
+   string msg = "ARM " + dirUp + " " + symbol + " " + timeframe + " preco=" + DoubleToString(price, digits);
+   if(levelPrice > 0.0)
+      msg += " nivel=" + DoubleToString(levelPrice, digits);
+   if(armDistancePoints > 0.0)
+      msg += " dist=" + DoubleToString(armDistancePoints, 0) + "pts";
+
+   Alert(msg);
+}
+
+bool _SendCloudSignalResult(string symbol, string direction, string timeframe, datetime signalTs, string signalKey, string resultValue, double profitEstimate, double closePrice, datetime resolvedTs, string fonte)
+{
+   string sym = _NormalizeSymbol(symbol);
+   string dirRaw = StringTrimLeft(StringTrimRight(direction));
+   string dir = _NormalizeDirection(direction);
+   if(dir == "unknown")
+      dir = _ResolveDirectionFromSignalKey(signalKey);
+   if(dir == "unknown")
+   {
+      string pendingSym = _NormalizeSymbol(g_cyclePendingSymbol);
+      if(pendingSym == sym && g_cyclePendingSignalTs == signalTs)
+         dir = (g_cyclePendingIsCall ? "call" : "put");
+   }
+   string tf = _NormalizeTf(timeframe);
+   if(StringLen(tf) == 0) tf = _GetTimeframeString();
+   string resultNorm = _ToLower(StringTrimLeft(StringTrimRight(resultValue)));
+   if(resultNorm != "win" && resultNorm != "loss" && resultNorm != "draw" && resultNorm != "unknown")
+      resultNorm = "unknown";
+   if(StringLen(signalKey) == 0 || signalTs <= 0)
+   {
+      Print("Resultado nao enviado: signal_key/timestamp original ausente para ", sym, " ", dir);
+      return(false);
+   }
+   if(_WasSignalResultSent(signalKey, resultNorm))
+   {
+      if(InpVerboseSignals) Print("Resultado duplicado ignorado signal_key=", signalKey, " result=", resultNorm);
+      return(true);
+   }
+
+    if(InpVerboseSignals)
+      Print("Resultado resolve direction: raw='", dirRaw, "' resolved='", dir, "' signal_key='", signalKey,
+            "' pending_sym='", g_cyclePendingSymbol, "' pending_is_call=", (g_cyclePendingIsCall ? "true" : "false"),
+            " pending_ts=", IntegerToString((int)g_cyclePendingSignalTs));
+
+   if(dir == "unknown")
+   {
+      Print("Resultado nao enviado: direction invalida raw='", dirRaw, "' signal_key='", signalKey,
+            "' symbol='", sym, "' tf='", tf, "' result='", resultNorm, "'");
+      return(false);
+   }
+
+   int d = (int)MarketInfo(symbol, MODE_DIGITS);
+   if(d <= 0) d = Digits;
+
+   string json = "{";
+   if(StringLen(StringTrimLeft(StringTrimRight(InpLevelsApiRobotId))) > 0)
+      json += "\"robot_id\":\"" + InpLevelsApiRobotId + "\",";
+   json += "\"symbol\":\"" + sym + "\"";
+   json += ",\"direction\":\"" + dir + "\"";
+   json += ",\"timeframe\":\"" + tf + "\"";
+   json += ",\"timestamp\":" + IntegerToString((int)signalTs);
+   json += ",\"event\":\"signal_result\"";
+   json += ",\"signal_key\":\"" + signalKey + "\"";
+   json += ",\"result\":\"" + resultNorm + "\"";
+   json += ",\"profit_estimate\":" + DoubleToString(profitEstimate, 2);
+   json += ",\"close_price\":" + DoubleToString(closePrice, d);
+   json += ",\"resolved_ts\":" + IntegerToString((int)resolvedTs);
+   json += ",\"fonte\":\"" + fonte + "\"";
+   json += ",\"source\":\"metatrader\"";
+   json += "}";
+
+   string response = "";
+   int status = 0;
+   bool ok = _PostSignalJson(json, "Resultado", response, status);
+   if(ok)
+   {
+      _MarkSignalResultSent(signalKey, resultNorm, resolvedTs);
+      Print("Resultado enviado signal_key=", signalKey, " result=", resultNorm);
+   }
+   return(ok);
+}
+
+bool _SendCloudSignalActionImplIdFonte(string symbol, string direction, string timeframe, double levelPrice, int levelIndex, string levelId, string fonteOverride, string actionValue, bool notifyUser, datetime signalTs, string signalKey, bool levelDisarmed, double armDistancePoints)
+{
+   string sym = _NormalizeSymbol(symbol);
+   string dirRaw = StringTrimLeft(StringTrimRight(direction));
+   string dir = _ResolveSignalDirection(direction, levelId);
+   string tf = _NormalizeTf(timeframe);
+   if(StringLen(tf) == 0) tf = _GetTimeframeString();
+   string fonte = _ResolveSignalFonte(fonteOverride);
+   string action = _ToLower(StringTrimLeft(StringTrimRight(actionValue)));
+   if(StringLen(action) == 0) action = "execute";
+   if(signalTs <= 0) signalTs = TimeCurrent();
+   if(StringLen(signalKey) == 0) signalKey = _BuildSignalKey(sym, dir, tf, signalTs, levelId, levelIndex, levelPrice);
+
+   if(dir == "unknown")
+   {
+      Print("Sinal nao enviado: direction invalida raw='", dirRaw, "' levelId='", levelId, "' symbol='", sym, "' tf='", tf,
+            "' state=", _SkipCycleStateLabel(_SkipCycleGetState()),
+            " pending=", (g_cyclePendingActive ? "true" : "false"));
+      return(false);
+   }
+
+   if(InpVerboseSignals)
+   {
+      Print("Sinal resolve direction: raw='", dirRaw, "' resolved='", dir, "' levelId='", levelId,
+            "' state=", _SkipCycleStateLabel(_SkipCycleGetState()),
+            " pending=", (g_cyclePendingActive ? "true" : "false"));
+   }
+
+   string json = "{";
+   if(StringLen(StringTrimLeft(StringTrimRight(InpLevelsApiRobotId))) > 0)
+      json += "\"robot_id\":\"" + InpLevelsApiRobotId + "\",";
+   json += "\"symbol\":\"" + sym + "\"";
+   json += ",\"direction\":\"" + dir + "\"";
+   json += ",\"timeframe\":\"" + tf + "\"";
+   json += ",\"timestamp\":" + IntegerToString((int)signalTs);
+   json += ",\"action\":\"" + action + "\"";
+   json += ",\"fonte\":\"" + fonte + "\"";
+   json += ",\"source\":\"metatrader\"";
+   json += ",\"event\":\"signal\"";
+   json += ",\"signal_key\":\"" + signalKey + "\"";
    if(levelPrice > 0.0)
    {
       int d = (int)MarketInfo(symbol, MODE_DIGITS);
@@ -3008,45 +3623,57 @@ void _SendCloudSignalImplId(string symbol, string direction, string timeframe, d
       json += ",\"level_index\":" + IntegerToString(levelIndex);
    if(StringLen(StringTrimLeft(StringTrimRight(levelId))) > 0)
       json += ",\"level_id\":\"" + levelId + "\"";
-   if(StringLen(StringTrimLeft(StringTrimRight(InpLevelsApiRobotId))) > 0)
-      json += ",\"robot_id\":\"" + InpLevelsApiRobotId + "\"";
-   string fonte = StringTrimLeft(StringTrimRight(InpSignalFonte));
-   if(StringLen(fonte) == 0) fonte = "suporte_resistencia";
-   json += ",\"fonte\":\"" + fonte + "\"";
-   json += ",\"event\":\"level_fired\",\"level_disarmed\":true";
+   json += ",\"level_disarmed\":" + (levelDisarmed ? "true" : "false");
+   if(action == "arm" && armDistancePoints > 0.0)
+      json += ",\"arm_distance_points\":" + DoubleToString(armDistancePoints, 0);
    json += "}";
-   int len = StringLen(json);
-   ArrayResize(data, len);
-   for(int i=0; i<len; i++) data[i] = (char)StringGetCharacter(json, i);
-   string headers = "Content-Type: application/json\r\n";
-   headers += "Accept: application/json\r\n";
-   headers += "Authorization: Bearer " + InpBearerToken + "\r\n";
-   if(StringLen(StringTrimLeft(StringTrimRight(InpLevelsApiRobotId))) > 0)
-      headers += "X-Robot-Id: " + InpLevelsApiRobotId + "\r\n";
-   headers += "X-Client: mt4-expert-bridge\r\n";
-   if(InpVerboseSignals) Print("Sinal HTTP req: url=", InpApiUrl, " json=", json);
-   ResetLastError();
-   int res = WebRequest("POST", InpApiUrl, headers, 3000, data, result, result_headers);
-   if(res == -1)
+
+   string response = "";
+   int status = 0;
+   bool ok = _PostSignalJson(json, "Sinal", response, status);
+   if(ok)
    {
-      int err = GetLastError();
-      if(err == 4060) 
-         Print("URL não autorizada. Adicione 'https://gcsoftwares.com' em Ferramentas -> Opções -> Experts -> Permitir WebRequest.");
+      if(action == "arm")
+      {
+         Print("Sinal ARM enviado (", sym, " ", dir, ") fonte=", fonte, " signal_key=", signalKey, " arm_distance_points=", DoubleToString(armDistancePoints, 0));
+         _NotifyArmSignal(sym, dir, tf, levelPrice, armDistancePoints);
+      }
       else
-         Print("Falha ao enviar WebRequest. Código: ", err);
+      {
+         Print("Sinal enviado (", sym, " ", dir, ") fonte=", fonte, " signal_key=", signalKey);
+         if(notifyUser)
+            _NotifySignal(sym, dir, tf);
+      }
    }
-   else if(res >= 200 && res < 300)
+   return(ok);
+}
+
+bool _SendCloudSignalImplIdFonte(string symbol, string direction, string timeframe, double levelPrice, int levelIndex, string levelId, string fonteOverride, bool notifyUser, datetime signalTs, string signalKey)
+{
+   return(_SendCloudSignalActionImplIdFonte(symbol, direction, timeframe, levelPrice, levelIndex, levelId, fonteOverride, "execute", notifyUser, signalTs, signalKey, true, 0.0));
+}
+
+void _SendCloudSignalImplId(string symbol, string direction, string timeframe, double levelPrice, int levelIndex, string levelId)
+{
+   string fonte = StringTrimLeft(StringTrimRight(InpSignalFonte));
+   datetime signalTs = TimeCurrent();
+   string signalKey = _BuildSignalKey(symbol, direction, timeframe, signalTs, levelId, levelIndex, levelPrice);
+   _SendCloudSignalImplIdFonte(symbol, direction, timeframe, levelPrice, levelIndex, levelId, fonte, true, signalTs, signalKey);
+}
+
+void _SendCloudSignalConfiguredFonte(string symbol, string direction, string timeframe, double levelPrice, int levelIndex, string levelId, bool sendPrimary, datetime signalTs, string signalKey)
+{
+   string fontePrimary = _ResolveSignalFonte(InpSignalFonte);
+   if(sendPrimary)
    {
-      string response = CharArrayToString(result);
-      if(InpVerboseSignals) Print("Sinal HTTP OK ", res, " resp: ", response);
-      Print("Sinal enviado (", symbol, " ", direction, ")");
-      _NotifySignal(symbol, direction, timeframe);
+      _SendCloudSignalImplIdFonte(symbol, direction, timeframe, levelPrice, levelIndex, levelId, fontePrimary, true, signalTs, signalKey);
    }
-   else
-   {
-      string response = CharArrayToString(result);
-      Print("Servidor retornou ", res, ". Resposta: ", response);
-   }
+}
+
+bool _SendCloudSignalArmConfiguredFonte(string symbol, string direction, string timeframe, double levelPrice, int levelIndex, string levelId, datetime signalTs, string signalKey)
+{
+   string fontePrimary = _ResolveSignalFonte(InpSignalFonte);
+   return(_SendCloudSignalActionImplIdFonte(symbol, direction, timeframe, levelPrice, levelIndex, levelId, fontePrimary, "arm", false, signalTs, signalKey, false, InpArmDistancePoints));
 }
 
 void _SendCloudSignalImpl(string symbol, string direction, string timeframe, double levelPrice, int levelIndex)

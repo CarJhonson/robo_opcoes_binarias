@@ -86,6 +86,7 @@ class PublisherWorker(QtCore.QThread):
                 api_key_override=str(self._params.get("api_key") or ""),
                 alert_popup_roi=self._params.get("alert_popup_roi"),
                 alert_read_mode=str(self._params.get("alert_read_mode") or "popup"),
+                send_arm_signals=bool(self._params.get("send_arm_enabled", True)),
                 on_signal=self._on_signal,
                 stop_requested=self.isInterruptionRequested,
                 log_handler=self._handler,
@@ -177,6 +178,8 @@ class MendPublisherWindow(QtWidgets.QMainWindow):
         self._dry_run = QtWidgets.QCheckBox("Nao enviar para o painel (dry run)")
         self._beep_enabled = QtWidgets.QCheckBox("Apitar ao detectar sinal")
         self._beep_enabled.setChecked(True)
+        self._send_arm_enabled = QtWidgets.QCheckBox("Enviar sinais ARM")
+        self._send_arm_enabled.setChecked(True)
         self._btn_browse_log_dir = QtWidgets.QPushButton("Selecionar pasta")
         self._btn_browse_log_file = QtWidgets.QPushButton("Selecionar arquivo")
         self._btn_save = QtWidgets.QPushButton("Salvar")
@@ -238,6 +241,7 @@ class MendPublisherWindow(QtWidgets.QMainWindow):
         flags_row.addWidget(self._from_start)
         flags_row.addWidget(self._dry_run)
         flags_row.addWidget(self._beep_enabled)
+        flags_row.addWidget(self._send_arm_enabled)
         form.addRow("Opcoes", flags_row)
 
         info_row = QtWidgets.QHBoxLayout()
@@ -673,6 +677,7 @@ class MendPublisherWindow(QtWidgets.QMainWindow):
         self._from_start.setChecked(bool(state.get("from_start", False)))
         self._dry_run.setChecked(bool(state.get("dry_run", False)))
         self._beep_enabled.setChecked(bool(state.get("beep_enabled", True)))
+        self._send_arm_enabled.setChecked(bool(state.get("send_arm_enabled", True)))
         self._set_alert_read_mode(str(state.get("alert_read_mode") or "popup"))
 
     def _load_json_state(self) -> dict[str, object]:
@@ -689,6 +694,7 @@ class MendPublisherWindow(QtWidgets.QMainWindow):
             "from_start": bool(self._from_start.isChecked()),
             "dry_run": bool(self._dry_run.isChecked()),
             "beep_enabled": bool(self._beep_enabled.isChecked()),
+            "send_arm_enabled": bool(self._send_arm_enabled.isChecked()),
             "alert_read_mode": self._current_alert_read_mode(),
         }
         self._settings_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -731,6 +737,7 @@ class MendPublisherWindow(QtWidgets.QMainWindow):
             "startup_tail_kb": int(self._startup_tail_kb.value()),
             "from_start": bool(self._from_start.isChecked()),
             "dry_run": bool(self._dry_run.isChecked()),
+            "send_arm_enabled": bool(self._send_arm_enabled.isChecked()),
             "alert_popup_roi": _parse_roi_text(str(self._alert_popup_roi.text() or "")),
             "alert_read_mode": self._current_alert_read_mode(),
         }

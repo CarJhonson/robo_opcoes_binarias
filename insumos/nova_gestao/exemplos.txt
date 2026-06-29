@@ -1,0 +1,26 @@
+Boa noite a todos, vou detalhar como faremos a gestão das entradas a partir de amanhã:
+
+Gestão:
+
+Entradas com soros 100%
+200,00 loss
+200,00 loss
+200,00 loss
+200,00 loss
+
+300,00 loss
+300,00 loss
+
+400,00 loss
+400,00 loss
+———————
+200,00 win
+200,00 loss (1 loss)
+200,00 win
+200,00 loss (2 loss)
+
+300,00 loss
+300,00 loss
+
+400,00 loss
+400,00 loss
