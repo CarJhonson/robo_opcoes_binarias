@@ -104,6 +104,38 @@ def _compact_numeric_value(value: object) -> int | float | None:
     return float(num)
 
 
+def _beep_live_result(result: str) -> None:
+    """Som distinto para WIN (ascendente) e LOSS (descendente)."""
+    r = str(result or "").strip().lower()
+    if r not in ("win", "loss"):
+        return
+
+    def _play() -> None:
+        try:
+            if winsound is None:
+                for _ in range(3 if r == "win" else 2):
+                    print("\a", end="", flush=True)
+                    time.sleep(0.10)
+                return
+            if r == "win":
+                # Ascendente, mais agudo
+                for freq, dur in ((988, 140), (1319, 160), (1568, 220)):
+                    winsound.Beep(int(freq), int(dur))  # type: ignore[attr-defined]
+                    time.sleep(0.04)
+            else:
+                # Descendente, mais grave
+                for freq, dur in ((740, 160), (554, 180), (392, 260)):
+                    winsound.Beep(int(freq), int(dur))  # type: ignore[attr-defined]
+                    time.sleep(0.05)
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_play, daemon=True).start()
+    except Exception:
+        _play()
+
+
 def _beep_result(result: str) -> None:
     r = str(result or "").strip().lower()
     if r not in ("win", "loss"):
@@ -125,6 +157,16 @@ def _beep_result(result: str) -> None:
             time.sleep(0.12)
     except Exception:
         pass
+
+
+def _live_timer_remaining_seconds(state: dict, now: float) -> int | None:
+    if not bool(state.get("timer_locked")):
+        return None
+    base = state.get("timer_seconds")
+    synced_at = float(state.get("timer_synced_at") or 0.0)
+    if base is None or synced_at <= 0.0:
+        return None
+    return max(0, int(round(float(base) - (now - synced_at))))
 
 
 def _beep_n(count: int, freq: int = 1200, duration_ms: int = 220) -> None:
@@ -259,6 +301,795 @@ def _prompt_manual_result(trade_id: str, symbol: str, direction: str, timeout_se
         return str(v) if v in ("win", "loss", "not_finished") else None
     except Exception:
         return None
+
+
+def _puma_live_bias_enabled(bot) -> bool:
+    try:
+        return bool(getattr(bot._gui, "puma_live_bias_enabled", True))
+    except Exception:
+        return True
+
+
+def _puma_live_bias_poll_seconds(bot) -> float:
+    try:
+        v = float(getattr(bot._gui, "puma_live_bias_poll_seconds", 0.25) or 0.25)
+    except Exception:
+        v = 0.25
+    return max(0.12, min(2.0, v))
+
+
+def _puma_live_timer_ocr_seconds(bot) -> float:
+    try:
+        v = float(getattr(bot._gui, "puma_live_timer_ocr_seconds", 0.70) or 0.70)
+    except Exception:
+        v = 0.70
+    return max(0.35, min(3.0, v))
+
+
+def _mmss_to_seconds(txt: str) -> int | None:
+    raw = str(txt or "").strip()
+    m = re.search(r"(\d{1,2}):(\d{2})$", raw)
+    if not m:
+        return None
+    try:
+        mm = int(m.group(1))
+        ss = int(m.group(2))
+    except Exception:
+        return None
+    if mm > 59 or ss > 59:
+        return None
+    return (mm * 60) + ss
+
+
+def _seconds_to_mmss(total: int) -> str:
+    sec = max(0, int(total))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def _sync_live_timer_state(
+    state: dict,
+    timer_txt: str,
+    now: float,
+    *,
+    source: str = "",
+) -> bool:
+    """Tenta travar o cronômetro interno com uma leitura segura.
+
+    Retorna True quando o timer fica travado (a partir daí só countdown interno).
+    """
+    if bool(state.get("timer_locked")):
+        return True
+
+    secs = _mmss_to_seconds(timer_txt)
+    if secs is None:
+        return False
+    if int(secs) > 15 * 60 or int(secs) <= 0:
+        return False
+
+    src = str(source or "").strip().lower()
+    # Badge com minutos altos costuma ser OCR ruim (00:55 → 06:55).
+    # Só Encerramento verificado pode travar acima de 5 min.
+    if int(secs) >= 5 * 60 and "encerramento" not in src:
+        return False
+
+    def _lock(final_secs: int, reason: str) -> bool:
+        state["timer_seconds"] = int(final_secs)
+        state["timer_synced_at"] = float(now)
+        state["last_timer"] = _seconds_to_mmss(int(final_secs))
+        state["timer_locked"] = True
+        state["timer_lock_source"] = str(reason or src or "ocr")
+        state["timer_candidate_secs"] = None
+        state["timer_candidate_hits"] = 0
+        logger.info(
+            "PUMA live timer travado em %s (fonte=%s). Daqui em diante só countdown interno.",
+            state["last_timer"],
+            state["timer_lock_source"],
+        )
+        return True
+
+    # Fontes textuais fortes (palavra confirmada no OCR): trava na 1ª leitura.
+    if "encerramento" in src or "proxima_vela" in src:
+        return _lock(int(secs), src or "ocr")
+
+    # Outras fontes: exige 2 leituras consecutivas coerentes (±1s).
+    cand = state.get("timer_candidate_secs")
+    hits = int(state.get("timer_candidate_hits") or 0)
+    if cand is None:
+        state["timer_candidate_secs"] = int(secs)
+        state["timer_candidate_hits"] = 1
+        state["last_timer"] = _seconds_to_mmss(int(secs))
+        return False
+
+    if abs(int(secs) - int(cand)) <= 1:
+        hits += 1
+        # Usa a menor das duas (OCR atrasado em 1s é comum).
+        best = min(int(secs), int(cand))
+        state["timer_candidate_secs"] = int(best)
+        state["timer_candidate_hits"] = hits
+        state["last_timer"] = _seconds_to_mmss(int(best))
+        if hits >= 2:
+            return _lock(int(best), src or "confirmed")
+        return False
+
+    # Divergiu: recomeça a confirmação.
+    state["timer_candidate_secs"] = int(secs)
+    state["timer_candidate_hits"] = 1
+    state["last_timer"] = _seconds_to_mmss(int(secs))
+    return False
+
+
+def _sync_pending_timer_state(
+    state: dict,
+    timer_txt: str,
+    now: float,
+    *,
+    source: str = "",
+) -> bool:
+    """Trava o countdown da próxima vela (ordem ainda não iniciou)."""
+    if bool(state.get("pending_locked")):
+        return True
+    secs = _mmss_to_seconds(timer_txt)
+    if secs is None or int(secs) <= 0 or int(secs) > 15 * 60:
+        return False
+    src = str(source or "").strip().lower()
+
+    def _lock(final_secs: int, reason: str) -> bool:
+        state["pending_seconds"] = int(final_secs)
+        state["pending_synced_at"] = float(now)
+        state["pending_last_timer"] = _seconds_to_mmss(int(final_secs))
+        state["pending_locked"] = True
+        state["pending_lock_source"] = str(reason or src or "ocr")
+        state["pending_candidate_secs"] = None
+        state["pending_candidate_hits"] = 0
+        logger.info(
+            "PUMA: ordem na próxima vela travada em %s (fonte=%s).",
+            state["pending_last_timer"],
+            state["pending_lock_source"],
+        )
+        return True
+
+    # Texto "Próxima vela" é fonte forte: trava na 1ª leitura.
+    if "proxima_vela" in src or "orange_pending" in src:
+        # orange ainda confirma 2x por ser menos textual
+        if "proxima_vela" in src:
+            return _lock(int(secs), src)
+
+    cand = state.get("pending_candidate_secs")
+    hits = int(state.get("pending_candidate_hits") or 0)
+    if cand is None:
+        state["pending_candidate_secs"] = int(secs)
+        state["pending_candidate_hits"] = 1
+        state["pending_last_timer"] = _seconds_to_mmss(int(secs))
+        return False
+    if abs(int(secs) - int(cand)) <= 1:
+        hits += 1
+        best = min(int(secs), int(cand))
+        state["pending_candidate_secs"] = int(best)
+        state["pending_candidate_hits"] = hits
+        state["pending_last_timer"] = _seconds_to_mmss(int(best))
+        if hits >= 2:
+            return _lock(int(best), src or "confirmed")
+        return False
+    state["pending_candidate_secs"] = int(secs)
+    state["pending_candidate_hits"] = 1
+    state["pending_last_timer"] = _seconds_to_mmss(int(secs))
+    return False
+
+
+def _display_pending_timer(state: dict, now: float) -> str:
+    if not bool(state.get("pending_locked")):
+        return str(state.get("pending_last_timer") or "")
+    base = state.get("pending_seconds")
+    synced_at = float(state.get("pending_synced_at") or 0.0)
+    if base is None or synced_at <= 0.0:
+        return str(state.get("pending_last_timer") or "")
+    rem = max(0, int(round(float(base) - (now - synced_at))))
+    txt = _seconds_to_mmss(rem)
+    state["pending_last_timer"] = txt
+    return txt
+
+
+def _display_live_timer(state: dict, now: float) -> str:
+    """Countdown interno do trade após lock (OCR só para travar)."""
+    if not bool(state.get("timer_locked")):
+        return str(state.get("last_timer") or "")
+    base = state.get("timer_seconds")
+    synced_at = float(state.get("timer_synced_at") or 0.0)
+    if base is None or synced_at <= 0.0:
+        return str(state.get("last_timer") or "")
+    rem = max(0, int(round(float(base) - (now - synced_at))))
+    txt = _seconds_to_mmss(rem)
+    state["last_timer"] = txt
+    return txt
+
+
+def _pending_remaining_seconds(state: dict, now: float) -> int | None:
+    if not bool(state.get("pending_locked")):
+        return None
+    base = state.get("pending_seconds")
+    synced_at = float(state.get("pending_synced_at") or 0.0)
+    if base is None or synced_at <= 0.0:
+        return None
+    return max(0, int(round(float(base) - (now - synced_at))))
+
+
+def _start_puma_live_bias_monitor(bot, symbol: str, direction: str):
+    """Abre aba Operações + card overlay; retorna estado para ticks contínuos."""
+    from .puma_bot import PumaLiveBiasOverlay
+
+    state = {
+        "enabled": False,
+        "overlay": None,
+        "last_bias": "",
+        "last_poll_at": 0.0,
+        "last_bias_at": 0.0,
+        "last_timer_ocr_at": 0.0,
+        "last_display_at": 0.0,
+        "timer_seconds": None,
+        "timer_synced_at": 0.0,
+        "last_timer": "",
+        "timer_locked": False,
+        "timer_lock_source": "",
+        "timer_candidate_secs": None,
+        "timer_candidate_hits": 0,
+        "pending_locked": False,
+        "pending_finished": False,
+        "pending_seconds": None,
+        "pending_synced_at": 0.0,
+        "pending_last_timer": "",
+        "pending_lock_source": "",
+        "pending_candidate_secs": None,
+        "pending_candidate_hits": 0,
+        "pending_last_ocr_at": 0.0,
+        "boot_started_at": 0.0,
+        "result_phase": False,
+        "result_history_opened": False,
+        "result_zero_at": 0.0,
+        "result_last_poll_at": 0.0,
+        "result_candidate": "",
+        "result_candidate_hits": 0,
+        "final_result": "",
+        "result_sound_played": False,
+        "is_crypto_hybrid": False,
+        "early_bias_result_done": False,
+        "early_gale_clicked": False,
+        "opened": False,
+        "symbol": str(symbol or ""),
+        "direction": str(direction or ""),
+    }
+    if not _puma_live_bias_enabled(bot):
+        return state
+    ops_click = getattr(bot._gui, "puma_operations_click", None)
+    ops_roi = getattr(bot._gui, "puma_operations_roi", None)
+    if ops_click is None or ops_roi is None:
+        logger.warning(
+            "PUMA live bias: configure puma_operations_click e puma_operations_roi para monitorar a favor/contra."
+        )
+        return state
+    overlay = PumaLiveBiasOverlay()
+    overlay.ensure(symbol=str(symbol or ""), direction=str(direction or ""))
+    opened = False
+    try:
+        opened = bool(bot.open_operations_tab())
+    except Exception as e:
+        logger.warning("PUMA live bias: falha ao abrir Operações: %s", e)
+    state.update(
+        {
+            "enabled": True,
+            "overlay": overlay,
+            "opened": bool(opened),
+            "last_poll_at": 0.0,
+            "boot_started_at": float(time.monotonic()),
+        }
+    )
+    return state
+
+
+def _tick_puma_live_bias_monitor(bot, state: dict | None, *, force: bool = False) -> str:
+    if not isinstance(state, dict) or not state.get("enabled"):
+        return ""
+    overlay = state.get("overlay")
+    now = float(time.monotonic())
+    bias_poll = _puma_live_bias_poll_seconds(bot)
+    timer_ocr_poll = 0.40 if not bool(state.get("timer_locked")) else 9999.0
+    display_poll = 0.10
+    history_poll = 0.25
+    try:
+        zero_delay = float(getattr(bot._gui, "puma_result_history_delay_seconds", 5.0) or 5.0)
+    except Exception:
+        zero_delay = 5.0
+    zero_delay = max(0.4, min(3.0, float(zero_delay)))
+
+    # Se estava aguardando próxima vela e zerou → inicia fase do trade real.
+    pending_rem = _pending_remaining_seconds(state, now)
+    if (
+        bool(state.get("pending_locked"))
+        and (not bool(state.get("pending_finished")))
+        and pending_rem is not None
+        and int(pending_rem) <= 0
+    ):
+        state["pending_finished"] = True
+        state["pending_locked"] = False
+        state["timer_locked"] = False
+        state["timer_seconds"] = None
+        state["timer_synced_at"] = 0.0
+        state["last_timer"] = ""
+        state["timer_candidate_secs"] = None
+        state["timer_candidate_hits"] = 0
+        state["last_timer_ocr_at"] = 0.0
+        state["last_bias"] = ""
+        logger.info("PUMA: próxima vela abriu. Iniciando captura do cronômetro do trade.")
+
+    rem = _live_timer_remaining_seconds(state, now)
+    display_timer = _display_live_timer(state, now)
+    pending_timer = _display_pending_timer(state, now)
+    final_result = str(state.get("final_result") or "").strip().lower()
+    in_pending = bool(state.get("pending_locked")) and (not bool(state.get("pending_finished")))
+
+    # Resultado só após timer do TRADE (não o da próxima vela).
+    if (
+        bool(state.get("timer_locked"))
+        and (not bool(state.get("result_phase")))
+        and rem is not None
+        and int(rem) <= 0
+        and final_result not in {"win", "loss"}
+    ):
+        state["result_phase"] = True
+        state["result_zero_at"] = float(now)
+        state["result_candidate"] = ""
+        state["result_candidate_hits"] = 0
+        logger.info("PUMA live: tempo do trade zerou. Preparando leitura CV do histórico.")
+
+    if overlay is not None and (
+        force or (now - float(state.get("last_display_at") or 0.0)) >= display_poll
+    ):
+        try:
+            if final_result in {"win", "loss"}:
+                overlay.update(
+                    final_result,
+                    symbol=str(state.get("symbol") or ""),
+                    direction=str(state.get("direction") or ""),
+                    timer_text="00:00",
+                    result=final_result,
+                    mode="result",
+                )
+            elif in_pending:
+                overlay.update(
+                    "pending",
+                    symbol=str(state.get("symbol") or ""),
+                    direction=str(state.get("direction") or ""),
+                    timer_text=pending_timer or "00:00",
+                    mode="pending",
+                )
+            elif bool(state.get("result_phase")):
+                overlay.update(
+                    str(state.get("last_bias") or ""),
+                    symbol=str(state.get("symbol") or ""),
+                    direction=str(state.get("direction") or ""),
+                    timer_text="00:00",
+                    mode="live",
+                )
+            else:
+                overlay.update(
+                    str(state.get("last_bias") or ""),
+                    symbol=str(state.get("symbol") or ""),
+                    direction=str(state.get("direction") or ""),
+                    timer_text=display_timer,
+                    mode="live",
+                )
+            state["last_display_at"] = now
+        except Exception:
+            pass
+
+    if final_result in {"win", "loss"}:
+        try:
+            if overlay is not None:
+                overlay.pump()
+        except Exception:
+            pass
+        return str(state.get("last_bias") or "")
+
+    if bool(state.get("result_phase")):
+        if (now - float(state.get("result_zero_at") or 0.0)) < float(zero_delay):
+            try:
+                if overlay is not None:
+                    overlay.pump()
+            except Exception:
+                pass
+            return str(state.get("last_bias") or "")
+
+        if not bool(state.get("result_history_opened")):
+            try:
+                opened = bool(bot.open_history_tab())
+            except Exception as e:
+                opened = False
+                logger.warning("PUMA live: falha ao abrir histórico: %s", e)
+            state["result_history_opened"] = bool(opened)
+            state["result_last_poll_at"] = 0.0
+
+        if (now - float(state.get("result_last_poll_at") or 0.0)) >= float(history_poll):
+            state["result_last_poll_at"] = now
+            hit_result = ""
+            try:
+                hit = bot.detect_history_result_cv_fast()
+                hit_result = str((hit or {}).get("result") or "").strip().lower()
+            except Exception:
+                hit_result = ""
+            if hit_result in {"win", "loss"}:
+                cand = str(state.get("result_candidate") or "")
+                hits = int(state.get("result_candidate_hits") or 0)
+                if hit_result == cand:
+                    hits += 1
+                else:
+                    cand = hit_result
+                    hits = 1
+                state["result_candidate"] = cand
+                state["result_candidate_hits"] = hits
+                if hits >= 2:
+                    state["final_result"] = cand
+                    logger.info("PUMA live histórico CV: %s", cand.upper())
+                    try:
+                        if overlay is not None:
+                            overlay.update(
+                                cand,
+                                symbol=str(state.get("symbol") or ""),
+                                direction=str(state.get("direction") or ""),
+                                timer_text="00:00",
+                                result=cand,
+                                mode="result",
+                            )
+                    except Exception:
+                        pass
+                    if not bool(state.get("result_sound_played")):
+                        state["result_sound_played"] = True
+                        _beep_live_result(cand)
+        try:
+            if overlay is not None:
+                overlay.pump()
+        except Exception:
+            pass
+        return str(state.get("last_bias") or "")
+
+    # ===== Fase aguardando próxima vela =====
+    if in_pending:
+        try:
+            if overlay is not None:
+                overlay.pump()
+        except Exception:
+            pass
+        return "pending"
+
+    # ===== Boot / live: detectar pending OU timer do trade =====
+    boot_started = float(state.get("boot_started_at") or now)
+    if state.get("boot_started_at") in (None, 0, 0.0):
+        state["boot_started_at"] = now
+        boot_started = now
+    boot_elapsed = now - boot_started
+    looking_for_pending = (not bool(state.get("pending_finished"))) and (not bool(state.get("timer_locked")))
+
+    do_bias = bool(state.get("timer_locked")) and (
+        force or (now - float(state.get("last_bias_at") or 0.0)) >= bias_poll
+    )
+    # Enquanto pode ser pendente, prioriza OCR de próxima vela.
+    do_pending_ocr = looking_for_pending and (
+        force or (now - float(state.get("pending_last_ocr_at") or 0.0)) >= 0.40
+    )
+    do_timer_ocr = (not bool(state.get("timer_locked"))) and (
+        force or (now - float(state.get("last_timer_ocr_at") or 0.0)) >= float(timer_ocr_poll)
+    )
+    # Nos primeiros ~0.8s, só busca próxima vela (cripto/híbrida).
+    if looking_for_pending and boot_elapsed < 0.8:
+        do_timer_ocr = False
+
+    if (not do_bias) and (not do_pending_ocr) and (not do_timer_ocr):
+        try:
+            if overlay is not None:
+                overlay.pump()
+        except Exception:
+            pass
+        return str(state.get("last_bias") or "")
+
+    state["last_poll_at"] = now
+    bias = ""
+
+    if do_pending_ocr:
+        state["pending_last_ocr_at"] = now
+        try:
+            pending_hit = bot.read_next_candle_timer_cv()
+        except Exception:
+            pending_hit = {}
+        if bool((pending_hit or {}).get("pending")) and str((pending_hit or {}).get("timer") or "").strip():
+            pending_txt = str(pending_hit.get("timer") or "").strip()
+            pending_src = str(pending_hit.get("detection_reason") or "").strip()
+            # Em cripto, "Próxima vela" também aparece COM trade aberto.
+            # Se o ROI de Operações já mostra favor/contra, é timer do trade — não aguardando.
+            live_bias = ""
+            try:
+                bias_probe = bot.detect_live_operation_bias()
+                live_bias = str((bias_probe or {}).get("bias") or "").strip().lower()
+            except Exception:
+                live_bias = ""
+            if live_bias in {"favor", "contra"}:
+                state["pending_finished"] = True
+                state["last_bias"] = live_bias
+                _mark_puma_crypto_hybrid(state, reason="próxima vela com trade ao vivo")
+                locked = _sync_live_timer_state(
+                    state,
+                    pending_txt,
+                    now,
+                    source="proxima_vela_live",
+                )
+                if locked:
+                    try:
+                        if overlay is not None:
+                            overlay.update(
+                                live_bias,
+                                symbol=str(state.get("symbol") or ""),
+                                direction=str(state.get("direction") or ""),
+                                timer_text=_display_live_timer(state, now),
+                                mode="live",
+                            )
+                            state["last_display_at"] = now
+                    except Exception:
+                        pass
+                    return live_bias
+            else:
+                locked = _sync_pending_timer_state(
+                    state,
+                    pending_txt,
+                    now,
+                    source=pending_src,
+                )
+                if locked:
+                    _mark_puma_crypto_hybrid(state, reason=pending_src or "próxima vela")
+                    try:
+                        if overlay is not None:
+                            overlay.update(
+                                "pending",
+                                symbol=str(state.get("symbol") or ""),
+                                direction=str(state.get("direction") or ""),
+                                timer_text=_display_pending_timer(state, now),
+                                mode="pending",
+                            )
+                            state["last_display_at"] = now
+                    except Exception:
+                        pass
+                    return "pending"
+
+    if do_bias and bool(state.get("timer_locked")):
+        state["last_bias_at"] = now
+        try:
+            hit = bot.detect_live_operation_bias()
+            bias = str((hit or {}).get("bias") or "").strip().lower()
+        except Exception:
+            bias = ""
+        prev = str(state.get("last_bias") or "")
+        if bias and bias != prev:
+            state["last_bias"] = bias
+            logger.info(
+                "PUMA live bias: operação %s (CV verde=a favor / vermelho=contra).",
+                "A FAVOR" if bias == "favor" else "CONTRA",
+            )
+
+    if do_timer_ocr:
+        state["last_timer_ocr_at"] = now
+        # Se pending não apareceu após a janela inicial, segue no fluxo normal do trade.
+        if looking_for_pending and boot_elapsed >= 0.8 and not bool(state.get("pending_locked")):
+            state["pending_finished"] = True
+        timer_txt = ""
+        timer_source = ""
+        try:
+            timer_hit = bot.read_live_entry_timer_cv(fast=True)
+            timer_txt = str((timer_hit or {}).get("timer") or "").strip()
+            timer_source = str((timer_hit or {}).get("detection_reason") or "").strip()
+        except Exception:
+            timer_txt = ""
+            timer_source = ""
+        if timer_txt:
+            locked = _sync_live_timer_state(state, timer_txt, now, source=timer_source)
+            if locked:
+                state["pending_finished"] = True
+                if "proxima_vela" in str(timer_source or "").lower():
+                    _mark_puma_crypto_hybrid(state, reason=timer_source)
+                logger.info(
+                    "PUMA live timer: captura segura %s — cronômetro interno ativo.",
+                    state.get("last_timer"),
+                )
+
+    try:
+        if overlay is not None:
+            overlay.update(
+                str(state.get("last_bias") or bias or ""),
+                symbol=str(state.get("symbol") or ""),
+                direction=str(state.get("direction") or ""),
+                timer_text=_display_live_timer(state, now),
+                mode="live",
+            )
+            state["last_display_at"] = now
+    except Exception:
+        pass
+    return str(state.get("last_bias") or "")
+
+
+def _close_puma_live_bias_monitor(state: dict | None) -> None:
+    if not isinstance(state, dict):
+        return
+    overlay = state.get("overlay")
+    state["enabled"] = False
+    try:
+        if overlay is not None:
+            overlay.close()
+    except Exception:
+        pass
+    state["overlay"] = None
+
+
+def _bias_to_win_loss(bias: str | None) -> str | None:
+    b = str(bias or "").strip().lower()
+    if b == "favor":
+        return "win"
+    if b == "contra":
+        return "loss"
+    return None
+
+
+def _mark_puma_crypto_hybrid(state: dict | None, *, reason: str = "") -> None:
+    if not isinstance(state, dict):
+        return
+    if bool(state.get("is_crypto_hybrid")):
+        return
+    state["is_crypto_hybrid"] = True
+    if reason:
+        logger.info("PUMA: ativo tratado como cripto/híbrida (%s).", reason)
+
+
+def _puma_gale1_early_thresholds_from_cfg(cfg) -> tuple[int, int]:
+    crypto_s = 4
+    normal_s = 1
+    try:
+        st = getattr(cfg, "strategy_state", None)
+        if st is not None:
+            crypto_s = int(getattr(st, "gale1_puma_early_crypto_seconds", 4) or 4)
+            normal_s = int(getattr(st, "gale1_puma_early_normal_seconds", 1) or 1)
+    except Exception:
+        pass
+    return max(1, min(30, crypto_s)), max(1, min(15, normal_s))
+
+
+def _strategy_should_skip_new_entries(state) -> tuple[bool, str]:
+    """Retorna (pausar, motivo) para novos sinais (metas de sessão / Meta em dias)."""
+    try:
+        mode = str(getattr(state, "strategy_mode", "") or "").strip().lower()
+    except Exception:
+        mode = ""
+    try:
+        if not bool(getattr(state, "enabled", False)):
+            if mode == "meta_dias" and bool(getattr(state, "meta_plan_done", False)):
+                return True, "meta total Meta em dias — estratégia desligada"
+            if mode == "meta_dias" and bool(getattr(state, "meta_daily_done", False)):
+                return True, "meta do dia Meta em dias — estratégia desligada"
+            return True, "estratégia desligada"
+    except Exception:
+        pass
+    if mode == "meta_dias":
+        try:
+            if bool(getattr(state, "meta_plan_done", False)):
+                return True, "meta total Meta em dias atingida"
+            if bool(getattr(state, "meta_daily_done", False)):
+                return True, "meta do dia Meta em dias atingida"
+        except Exception:
+            pass
+        return False, ""
+
+    try:
+        prof = float(getattr(state, "session_profit", 0.0) or 0.0)
+        stop_win = getattr(state, "stop_win_target", None)
+        stop_loss = getattr(state, "stop_loss_target", None)
+        if stop_win is not None and prof >= float(stop_win):
+            return True, f"meta stop win (session_profit={prof:.2f})"
+        if stop_loss is not None and prof <= -abs(float(stop_loss)):
+            return True, f"meta stop loss (session_profit={prof:.2f})"
+    except Exception:
+        pass
+    return False, ""
+
+
+def _try_puma_early_bias_result(
+    bot,
+    state: dict | None,
+    *,
+    direction: str,
+    gale1_enabled: bool,
+    allow_reentry_click: bool,
+    crypto_early_seconds: int = 4,
+    normal_early_seconds: int = 1,
+) -> dict | None:
+    """Com Gale 1: decide win/loss pelo FAVOR/CONTRA perto do fim e reclica se LOSS.
+
+    Cripto/híbrida: threshold configurável (default 4s).
+    Demais: threshold normal (default 1s).
+    Reentrada PUMA = 2 cliques CALL/PUT sem alterar valor/tempo.
+    """
+    if not gale1_enabled or not isinstance(state, dict) or not state.get("enabled"):
+        return None
+    if bool(state.get("early_bias_result_done")):
+        return None
+    if not bool(state.get("timer_locked")):
+        return None
+    if bool(state.get("pending_locked")) and not bool(state.get("pending_finished")):
+        return None
+    if bool(state.get("result_phase")):
+        return None
+
+    now = float(time.monotonic())
+    rem = _live_timer_remaining_seconds(state, now)
+    if rem is None:
+        return None
+    is_crypto = bool(state.get("is_crypto_hybrid"))
+    threshold = int(crypto_early_seconds if is_crypto else normal_early_seconds)
+    threshold = max(1, int(threshold))
+    if int(rem) > threshold:
+        return None
+
+    bias = str(state.get("last_bias") or "").strip().lower()
+    try:
+        hit = bot.detect_live_operation_bias()
+        fresh = str((hit or {}).get("bias") or "").strip().lower()
+        if fresh in {"favor", "contra"}:
+            bias = fresh
+            state["last_bias"] = fresh
+    except Exception:
+        pass
+
+    result = _bias_to_win_loss(bias)
+    if result not in {"win", "loss"}:
+        return None
+
+    state["early_bias_result_done"] = True
+    early_gale_clicked = False
+    kind = "cripto/híbrida" if is_crypto else "normal"
+    logger.info(
+        "PUMA Gale1 antecipado (%s): FAVOR/CONTRA=%s => %s com %ss restantes (limite=%ss).",
+        kind,
+        "A FAVOR" if bias == "favor" else "CONTRA",
+        result.upper(),
+        int(rem),
+        int(threshold),
+    )
+
+    if result == "loss" and allow_reentry_click:
+        try:
+            bot._click_trade_direction(direction, clicks=2)
+            early_gale_clicked = True
+            state["early_gale_clicked"] = True
+            logger.info(
+                "PUMA Gale1: 2 cliques em %s para reentrada (sem alterar valor/tempo).",
+                str(direction or "").upper(),
+            )
+        except Exception as e:
+            logger.warning("PUMA Gale1: falha ao clicar reentrada antecipada: %s", e)
+
+    try:
+        overlay = state.get("overlay")
+        if overlay is not None:
+            overlay.update(
+                result,
+                symbol=str(state.get("symbol") or ""),
+                direction=str(state.get("direction") or ""),
+                timer_text=_seconds_to_mmss(int(rem)),
+                result=result,
+                mode="result",
+            )
+    except Exception:
+        pass
+
+    return {
+        "result": result,
+        "result_source": "live_bias_early",
+        "early_gale_clicked": bool(early_gale_clicked),
+        "remaining_seconds": int(rem),
+        "is_crypto_hybrid": bool(is_crypto),
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -447,6 +1278,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Abre a interface visual do publicador de sinais ICEBERG via MQL5 Logs",
     )
 
+    mend_card = sub.add_parser(
+        "mend-card-monitor",
+        help="Raspagem DOM do card #big-alert do Mend Indicador e publicacao no painel",
+    )
+    mend_card.add_argument("--cdp-url", type=str, default=None, help="URL do Chrome DevTools Protocol")
+    mend_card.add_argument("--poll-interval", type=float, default=0.5)
+    mend_card.add_argument("--dry-run", action="store_true")
+    mend_card.add_argument("--test-once", action="store_true", help="Faz uma leitura DOM de teste e imprime o resultado")
+
+    mend_card_ui = sub.add_parser(
+        "mend-card-monitor-ui",
+        help="Abre a interface visual do monitor do card Mend Indicador",
+    )
+
     return parser
 
 
@@ -509,6 +1354,25 @@ def main(argv: list[str] | None = None) -> int:
 
         return int(run_mt5_log_publisher_ui(getattr(args, "config", None)))
 
+    if args.cmd == "mend-card-monitor":
+        from .mend_card_monitor import main as mend_card_main
+
+        argv = ["mend-card-monitor", "--config", str(args.config)]
+        if getattr(args, "cdp_url", None):
+            argv.extend(["--cdp-url", str(args.cdp_url)])
+        if getattr(args, "poll_interval", None) is not None:
+            argv.extend(["--poll-interval", str(float(args.poll_interval))])
+        if bool(getattr(args, "dry_run", False)):
+            argv.append("--dry-run")
+        if bool(getattr(args, "test_once", False)):
+            argv.append("--test-once")
+        return int(mend_card_main(argv[1:]))
+
+    if args.cmd == "mend-card-monitor-ui":
+        from .mend_card_monitor_ui import run_mend_card_monitor_ui
+
+        return int(run_mend_card_monitor_ui(str(args.config)))
+
     if args.cmd == "mt5-monitor":
         import time
         import json
@@ -566,7 +1430,6 @@ def main(argv: list[str] | None = None) -> int:
         all_dirs = []
         pusher_client = None
         trade_lock = threading.Lock()
-        last_license_check = time.time()
         pause_trading = False
         last_batch_signal_ts: float | None = None
         last_batch_set_at: float = 0.0
@@ -612,6 +1475,20 @@ def main(argv: list[str] | None = None) -> int:
 
         asset_step_delay = getattr(args, "asset_step_delay", None)
         asset_stage_delay = getattr(args, "asset_stage_delay", None)
+        puma_result_history_delay_seconds = float(
+            getattr(bot._gui, "puma_result_history_delay_seconds", 5.0) or 5.0
+        )
+        puma_result_history_delay_seconds = max(0.0, min(60.0, puma_result_history_delay_seconds))
+        puma_timer_read_delay_seconds = float(
+            getattr(bot._gui, "puma_timer_read_delay_seconds", 30.0) or 30.0
+        )
+        puma_timer_read_delay_seconds = max(0.0, min(120.0, puma_timer_read_delay_seconds))
+        puma_history_poll_interval_seconds = float(
+            getattr(bot._gui, "puma_history_poll_interval_seconds", 1.0) or 1.0
+        )
+        puma_history_poll_interval_seconds = max(0.3, min(10.0, puma_history_poll_interval_seconds))
+        panel_result_first_retry_delay_seconds = 10.0
+        manual_single_active_result_buffer_seconds = 30.0
 
         def _try_result_from_history(trade_id: str, symbol: str, prefix: str) -> str | None:
             try:
@@ -619,8 +1496,11 @@ def main(argv: list[str] | None = None) -> int:
                 hist_roi = getattr(g, "trading_history_roi", None)
                 if g.trading_history_click is None or hist_roi is None:
                     return None
-                tag = f"{trade_id}_{prefix}_hist_t{int(time.time())}"
-                hist = bot._detect_last_trade_from_history_roi(g, debug_tag=tag)
+                # Evita gravar debug a cada tentativa (atrasa a leitura).
+                debug_tag = None
+                if bool(getattr(g, "enable_log", False)) or bool(getattr(bot, "_dry_run", False)):
+                    debug_tag = f"{trade_id}_{prefix}_hist_t{int(time.time())}"
+                hist = bot._detect_last_trade_from_history_roi(g, debug_tag=debug_tag)
                 if not isinstance(hist, dict):
                     return None
                 rr = str(hist.get("result") or "").strip().lower()
@@ -629,7 +1509,13 @@ def main(argv: list[str] | None = None) -> int:
                 sym_ok = (not sym_norm) or (sym_norm in txt)
                 if rr in ("win", "loss") and (sym_ok or use_puma_flow):
                     if use_puma_flow:
-                        logger.info("%s: Resultado via histórico PUMA (%s). sym_ok=%s", prefix, rr.upper(), bool(sym_ok))
+                        logger.info(
+                            "%s: Resultado via histórico PUMA (%s). method=%s sym_ok=%s",
+                            prefix,
+                            rr.upper(),
+                            str(hist.get("method") or "-"),
+                            bool(sym_ok),
+                        )
                     else:
                         logger.info("%s: Resultado via histórico (%s).", prefix, rr.upper())
                     return rr
@@ -975,6 +1861,38 @@ def main(argv: list[str] | None = None) -> int:
             )
             return None, obj
 
+        def _try_result_from_panel_first(
+            trade_id: str,
+            symbol: str,
+            direction: str,
+            signal_ctx: dict,
+            prefix: str,
+        ) -> tuple[str | None, dict | None]:
+            if not bool(getattr(bot._gui, "prefer_panel_result_first", False)):
+                return None, None
+            signal_key = str(signal_ctx.get("signal_key") or "").strip()
+            logger.info(
+                "%s: prioridade de resultado via painel ON. Consultando primeiro pelo signal_key=%s trade_id=%s",
+                prefix,
+                signal_key or "-",
+                str(trade_id or "").strip() or "-",
+            )
+            return _fetch_result_from_panel_once(trade_id, symbol, direction, signal_ctx, prefix)
+
+        def _schedule_panel_first_retry(prefix: str, panel_obj: dict | None) -> tuple[float, bool]:
+            if not bool(getattr(bot._gui, "prefer_panel_result_first", False)):
+                return 0.0, True
+            if not isinstance(panel_obj, dict):
+                return 0.0, True
+            trade_found = bool(panel_obj.get("trade_found"))
+            logger.info(
+                "%s: painel ainda pendente; aguardando %ss para tentar novamente antes da leitura local. trade_found=%s",
+                prefix,
+                int(panel_result_first_retry_delay_seconds),
+                bool(trade_found),
+            )
+            return float(time.monotonic()) + float(panel_result_first_retry_delay_seconds), False
+
         def _finalize_pending_panel_trade(tr: dict[str, object], result: str, result_source: str, panel_result_obj: dict | None) -> None:
             symbol = str(tr.get("symbol") or "").strip()
             direction = str(tr.get("direction") or "").strip().lower()
@@ -995,7 +1913,11 @@ def main(argv: list[str] | None = None) -> int:
 
             if result in ("win", "loss"):
                 try:
-                    bot._update_strategy_after_result(result, stake_used=stake_used_num)
+                    bot._update_strategy_after_result(
+                        result,
+                        stake_used=stake_used_num,
+                        is_gale=bool(tr.get("is_gale")),
+                    )
                 except Exception:
                     logger.exception("%s: falha ao atualizar estrategia apos resultado pendente.", overlap_prefix)
             else:
@@ -1145,21 +2067,17 @@ def main(argv: list[str] | None = None) -> int:
                 ]
 
         def process_signal(data: dict):
-            nonlocal last_license_check, pause_trading, last_live_cfg, pending_arm, last_prepared_symbol
-            
-            # Verificação de licença a cada 5 minutos (300 segundos)
-            now_ts = time.time()
-            if now_ts - last_license_check >= 300.0:
-                logger.info("MT5: Revalidando licença periódica (5 min)...")
-                if not bot._check_license():
-                    logger.error("MT5: Licença expirou ou é inválida durante a execução. Desligando robô.")
-                    # Atualiza o estado da estratégia para desligado
-                    from .ui import ConfigTomlEditor
-                    editor = ConfigTomlEditor("config.toml")
-                    editor.save_strategy_state_kv({"enabled": False})
-                    # O robô vai parar de processar novos sinais até ser religado
+            nonlocal pause_trading, last_live_cfg, pending_arm, last_prepared_symbol
+
+            try:
+                from .gui_bot import emergency_stop_requested
+
+                if emergency_stop_requested():
+                    logger.warning("MT5 sinal IGNORADO: robô em parada de emergência / meta do dia.")
+                    _clear_pending_signals()
                     return
-                last_license_check = now_ts
+            except Exception:
+                pass
 
             if pause_trading:
                 logger.warning("MT5 sinal IGNORADO: robô pausado (trade sem resultado confirmado).")
@@ -1177,6 +2095,12 @@ def main(argv: list[str] | None = None) -> int:
             allow_overlap_trades = not bool(
                 getattr(getattr(cfg_for_lock, "gui", None), "prevent_overlapping_trades", True)
             )
+            if copy_trader_broker == "quotex":
+                if allow_overlap_trades:
+                    logger.info(
+                        "QUOTEX: sobreposicao desativada a forca neste fluxo; sinais recebidos durante operacao serao descartados."
+                    )
+                allow_overlap_trades = False
 
             if allow_overlap_trades:
                 trade_lock.acquire()
@@ -1355,16 +2279,53 @@ def main(argv: list[str] | None = None) -> int:
                 cfg_use = live_cfg or last_live_cfg or config
                 current_symbol_upper = str(symbol or "").strip().upper()
                 single_active_mode_enabled = False
+                single_active_skip_asset_selection = False
+                single_active_skip_expiry_selection = False
+                single_active_prepare_value_only = False
+                single_active_ignore_timer_ocr = False
+                single_active_use_internal_result_timer = False
+                timeframe_preference_value = "auto"
                 if cfg_use is not None:
                     try:
+                        st_cfg = cfg_use.strategy_state
                         single_active_mode_enabled = bool(
-                            getattr(cfg_use.strategy_state, "single_active_mode", False)
+                            getattr(st_cfg, "single_active_mode", False)
                         )
+                        if single_active_mode_enabled:
+                            single_active_skip_asset_selection = bool(
+                                getattr(st_cfg, "single_active_skip_asset_selection", False)
+                            )
+                            single_active_skip_expiry_selection = bool(
+                                getattr(st_cfg, "single_active_skip_expiry_selection", False)
+                            )
+                            single_active_prepare_value_only = bool(
+                                getattr(st_cfg, "single_active_prepare_value_only", False)
+                            )
+                            single_active_ignore_timer_ocr = bool(
+                                getattr(st_cfg, "single_active_ignore_timer_ocr", False)
+                            )
+                            single_active_use_internal_result_timer = bool(
+                                getattr(st_cfg, "single_active_use_internal_result_timer", False)
+                            )
                     except Exception:
                         single_active_mode_enabled = False
+                        single_active_skip_asset_selection = False
+                        single_active_skip_expiry_selection = False
+                        single_active_prepare_value_only = False
+                        single_active_ignore_timer_ocr = False
+                        single_active_use_internal_result_timer = False
+                single_active_prepare_value_mode = bool(
+                    single_active_mode_enabled
+                    and (single_active_prepare_value_only or single_active_skip_expiry_selection)
+                )
+                single_active_timer_ocr_disabled = bool(
+                    single_active_mode_enabled
+                    and (single_active_ignore_timer_ocr or single_active_use_internal_result_timer)
+                )
                 iq_single_active_mode = bool((not use_puma_flow) and single_active_mode_enabled)
                 same_last_prepared_symbol = bool(
                     single_active_mode_enabled
+                    and single_active_skip_asset_selection
                     and current_symbol_upper
                     and str(last_prepared_symbol or "").strip().upper() == current_symbol_upper
                 )
@@ -1395,6 +2356,7 @@ def main(argv: list[str] | None = None) -> int:
                         pass
                     try:
                         pref = str(getattr(cfg_use.strategy_state, "timeframe_preference", "auto") or "auto").lower()
+                        timeframe_preference_value = str(pref or "auto").lower()
                         pick = None
                         if pref == "auto":
                             pick = _tf_to_expiry(tf_raw)
@@ -1424,6 +2386,7 @@ def main(argv: list[str] | None = None) -> int:
                             )
                     except Exception:
                         pass
+                if cfg_use is not None:
                     try:
                         st_live2 = cfg_use.strategy_state
                         if bool(getattr(st_live2, "first_half_hour_only", False)):
@@ -1438,18 +2401,9 @@ def main(argv: list[str] | None = None) -> int:
                         pass
                     try:
                         st_live = cfg_use.strategy_state
-                        prof = float(st_live.session_profit)
-                        stop_win = st_live.stop_win_target
-                        stop_loss = st_live.stop_loss_target
-                        stop_hit = False
-                        if stop_win is not None and prof >= float(stop_win):
-                            stop_hit = True
-                        if stop_loss is not None and prof <= -abs(float(stop_loss)):
-                            stop_hit = True
+                        stop_hit, stop_reason = _strategy_should_skip_new_entries(st_live)
                         if stop_hit:
-                            logger.warning(
-                                "MT5 sinal IGNORADO: meta stop atingida (session_profit=%.2f).", float(prof)
-                            )
+                            logger.warning("MT5 sinal IGNORADO: %s.", stop_reason or "meta atingida")
                             _clear_pending_signals()
                             return
                     except Exception:
@@ -1512,17 +2466,24 @@ def main(argv: list[str] | None = None) -> int:
                     if action == "arm" and same_pending_symbol and same_pending_timeframe:
                         if single_active_mode_enabled:
                             try:
-                                prepared_stake = float(bot._prepare_trade_current_asset_only())
-                                if iq_single_active_mode:
+                                if single_active_prepare_value_mode:
+                                    prepared_stake = float(bot._prepare_trade_value_only())
+                                    logger.info(
+                                        "MT5 sinal ARM RENOVADO: modo ativo unico configurado; preparando somente valor."
+                                    )
+                                else:
+                                    prepared_stake = float(bot._prepare_trade_current_asset_only())
+                                if iq_single_active_mode and (not single_active_prepare_value_mode):
                                     logger.info(
                                         "IQ ativo unico: renovando preparacao no ativo atual (%s) com tempo + valor.",
                                         pending_symbol,
                                     )
                                 pending_arm["stake"] = float(prepared_stake)
                                 logger.info(
-                                    "MT5 sinal ARM RENOVADO: %s em modo ativo unico; reaproveitando ativo %s e preparando tempo + valor.",
+                                    "MT5 sinal ARM RENOVADO: %s em modo ativo unico; reaproveitando ativo %s e preparando %s.",
                                     ("PUMA" if use_puma_flow else "IQ"),
                                     pending_symbol,
+                                    ("somente valor" if single_active_prepare_value_mode else "tempo + valor"),
                                 )
                                 if not use_puma_flow:
                                     logger.info("IQ ativo unico reaproveitado: %s", pending_symbol)
@@ -1617,15 +2578,19 @@ def main(argv: list[str] | None = None) -> int:
                     _clear_pending_signals()
 
                     try:
-                        if single_active_mode_enabled:
+                        if single_active_mode_enabled and single_active_skip_asset_selection:
                             logger.info(
-                                "MT5 sinal ARM: %s em modo ativo unico; mantendo o ativo atual %s e preparando apenas tempo + valor.",
+                                "MT5 sinal ARM: %s em modo ativo unico; mantendo o ativo atual %s e preparando %s.",
                                 ("PUMA" if use_puma_flow else "IQ"),
                                 current_symbol_upper or symbol.upper(),
+                                ("somente valor" if single_active_prepare_value_mode else "tempo + valor"),
                             )
-                            if not use_puma_flow:
+                            if not use_puma_flow and (not single_active_prepare_value_mode):
                                 logger.info("IQ ativo unico reaproveitado: %s", current_symbol_upper or symbol.upper())
-                            prepared_stake = float(bot._prepare_trade_current_asset_only())
+                            if single_active_prepare_value_mode:
+                                prepared_stake = float(bot._prepare_trade_value_only())
+                            else:
+                                prepared_stake = float(bot._prepare_trade_current_asset_only())
                         else:
                             # ARM prepara somente o ativo atual, valor, tempo e botao +.
                             _emit_panel_status_event(
@@ -1665,7 +2630,13 @@ def main(argv: list[str] | None = None) -> int:
                                 if active_asset:
                                     logger.info("Ativo detectado na tela: %s", active_asset)
 
-                            prepared_stake = float(bot._prepare_trade())
+                            if single_active_prepare_value_mode:
+                                logger.info(
+                                    "MT5 sinal ARM: ativo do sinal aberto; pulando selecao de tempo e preparando somente valor."
+                                )
+                                prepared_stake = float(bot._prepare_trade_value_only())
+                            else:
+                                prepared_stake = float(bot._prepare_trade_current_asset_only())
                         if current_symbol_upper:
                             last_prepared_symbol = current_symbol_upper
                         wait_expiry_seconds = int(max(60, _resolve_signal_expiry_seconds()))
@@ -1750,7 +2721,7 @@ def main(argv: list[str] | None = None) -> int:
                     if pending_arm is None:
                         # Sem ARM pendente, qualquer sinal não-ARM executa o fluxo completo.
                         _clear_pending_signals()
-                        if single_active_mode_enabled:
+                        if single_active_mode_enabled and single_active_skip_asset_selection:
                             logger.info(
                                 "MT5 sinal EXECUTE: %s em modo ativo unico; mantendo o ativo atual %s e preparando tempo + valor antes do clique.",
                                 ("PUMA" if use_puma_flow else "IQ"),
@@ -1866,7 +2837,9 @@ def main(argv: list[str] | None = None) -> int:
                             str(pending_arm.get("timeframe") or "").strip().upper() or "-",
                         )
                     # 1. Tenta ler o horário de término no menu de expiração
-                    finish_time = bot._find_expiry_finish_time(bot._gui)
+                    finish_time = None
+                    if not single_active_skip_expiry_selection:
+                        finish_time = bot._find_expiry_finish_time(bot._gui)
                     
                     # Executa o Trade
                     stake_used = None
@@ -1901,7 +2874,7 @@ def main(argv: list[str] | None = None) -> int:
                                     "MT5 sinal EXECUTE: PUMA com ARM pendente; mantendo expiracao ja preparada e clicando somente em %s.",
                                     direction.upper(),
                                 )
-                            elif single_active_mode_enabled:
+                            elif single_active_mode_enabled and single_active_skip_asset_selection:
                                 logger.info(
                                     "MT5 sinal EXECUTE: IQ em modo ativo unico com ARM pendente; mantendo o ativo atual e clicando somente em %s.",
                                     direction.upper(),
@@ -1910,15 +2883,26 @@ def main(argv: list[str] | None = None) -> int:
                                 bot._apply_trade_expiry()
                             bot._click_trade_direction(direction, stake_value=stake_used)
                         else:
-                            if single_active_mode_enabled:
+                            if single_active_mode_enabled and single_active_skip_asset_selection:
                                 logger.info(
-                                    "MT5 sinal EXECUTE: %s em modo ativo unico; mantendo o ativo atual, selecionando tempo, preenchendo valor e clicando em %s.",
+                                    "MT5 sinal EXECUTE: %s em modo ativo unico; mantendo o ativo atual, preparando %s e clicando em %s.",
                                     ("PUMA" if use_puma_flow else "IQ"),
+                                    ("somente valor" if single_active_prepare_value_mode else "tempo + valor"),
                                     direction.upper(),
                                 )
-                                if not use_puma_flow:
+                                if not use_puma_flow and (not single_active_prepare_value_mode):
                                     logger.info("IQ ativo unico reaproveitado: %s", current_symbol_upper or symbol.upper())
-                                stake_used = float(bot._prepare_trade_current_asset_only())
+                                if single_active_prepare_value_mode:
+                                    stake_used = float(bot._prepare_trade_value_only())
+                                else:
+                                    stake_used = float(bot._prepare_trade_current_asset_only())
+                                bot._click_trade_direction(direction, stake_value=stake_used)
+                            elif single_active_mode_enabled and single_active_prepare_value_mode:
+                                logger.info(
+                                    "MT5 sinal EXECUTE: ativo do sinal aberto; pulando selecao de tempo e preparando somente valor antes do clique em %s.",
+                                    direction.upper(),
+                                )
+                                stake_used = float(bot._prepare_trade_value_only())
                                 bot._click_trade_direction(direction, stake_value=stake_used)
                             else:
                                 stake_used = float(bot._execute_trade(direction))
@@ -2061,6 +3045,17 @@ def main(argv: list[str] | None = None) -> int:
                     result = None
                     result_source = ""
                     panel_result_obj = None
+                    live_bias_state = None
+                    early_gale_clicked = False
+                    puma_entry_is_crypto_hybrid = False
+                    gale1_early_enabled = False
+                    gale1_crypto_early_s = 4
+                    gale1_normal_early_s = 1
+                    try:
+                        gale1_early_enabled = bool(getattr(cfg_use.strategy_state, "gale1_enabled", True))
+                        gale1_crypto_early_s, gale1_normal_early_s = _puma_gale1_early_thresholds_from_cfg(cfg_use)
+                    except Exception:
+                        gale1_early_enabled = True
 
                     while True:
                         if monitor_retry_count > 0:
@@ -2069,6 +3064,11 @@ def main(argv: list[str] | None = None) -> int:
                                 int(monitor_retry_count + 1),
                                 trade_id,
                             )
+                        _close_puma_live_bias_monitor(live_bias_state)
+                        live_bias_state = None
+                        early_gale_clicked = False
+                        if use_puma_flow:
+                            live_bias_state = _start_puma_live_bias_monitor(bot, symbol, direction)
                         start_wait = time.monotonic()
                         attempt = 0
                         timer_was_red = False
@@ -2080,6 +3080,11 @@ def main(argv: list[str] | None = None) -> int:
                         red_started_at = 0.0
                         result_phase_started_at = 0.0
                         result_phase = False
+                        panel_result_first_checked = False
+                        panel_result_first_retry_at = 0.0
+                        panel_result_first_retry_done = not bool(
+                            getattr(bot._gui, "prefer_panel_result_first", False)
+                        )
                         last_history_check_at = 0.0
                         last_status_log_at = 0.0
                         puma_zero_detected_at = 0.0
@@ -2089,23 +3094,96 @@ def main(argv: list[str] | None = None) -> int:
                         result = None
                         result_source = ""
                         panel_result_obj = None
-                        initial_timer_txt = bot._read_timer_text()
-                        initial_timer_seconds = _parse_timer_text_seconds(initial_timer_txt)
                         monitor_expected_dur = int(expected_dur)
-                        if initial_timer_seconds is not None:
-                            monitor_expected_dur = max(15, int(initial_timer_seconds))
-                        if use_puma_flow and initial_timer_seconds is not None:
-                            monitor_expected_dur = max(int(monitor_expected_dur), int(initial_timer_seconds))
+                        initial_timer_txt = None
+                        initial_timer_seconds = None
+                        puma_timer_not_before = 0.0
+                        if use_puma_flow and float(puma_timer_read_delay_seconds) > 0.0:
+                            puma_timer_not_before = float(start_wait) + float(puma_timer_read_delay_seconds)
+                            logger.info(
+                                "MT5: PUMA aguardando %ss apos abertura antes de ler o cronometro (evita ler trade anterior).",
+                                int(puma_timer_read_delay_seconds),
+                            )
+                            while float(time.monotonic()) < float(puma_timer_not_before):
+                                _tick_puma_live_bias_monitor(bot, live_bias_state)
+                                if gale1_early_enabled and use_puma_flow:
+                                    early = _try_puma_early_bias_result(
+                                        bot,
+                                        live_bias_state,
+                                        direction=direction,
+                                        gale1_enabled=True,
+                                        allow_reentry_click=True,
+                                        crypto_early_seconds=gale1_crypto_early_s,
+                                        normal_early_seconds=gale1_normal_early_s,
+                                    )
+                                    if early and early.get("result") in ("win", "loss"):
+                                        result = str(early["result"])
+                                        result_source = str(early.get("result_source") or "live_bias_early")
+                                        early_gale_clicked = bool(early.get("early_gale_clicked"))
+                                        if early.get("is_crypto_hybrid"):
+                                            puma_entry_is_crypto_hybrid = True
+                                        break
+                                remain = max(0.0, float(puma_timer_not_before) - float(time.monotonic()))
+                                if (float(time.monotonic()) - float(last_status_log_at)) >= 10.0:
+                                    last_status_log_at = float(time.monotonic())
+                                    logger.info(
+                                        "MT5: PUMA aguardando liberacao da leitura do cronometro... faltam~%ds",
+                                        int(round(remain)),
+                                    )
+                                bias_poll = (
+                                    0.10
+                                    if isinstance(live_bias_state, dict) and live_bias_state.get("enabled")
+                                    else 1.0
+                                )
+                                time.sleep(min(float(bias_poll), max(0.15, remain)))
+                            if result in ("win", "loss"):
+                                if isinstance(live_bias_state, dict) and live_bias_state.get("is_crypto_hybrid"):
+                                    puma_entry_is_crypto_hybrid = True
+                                break
+                        if not single_active_timer_ocr_disabled:
+                            initial_timer_txt = bot._read_timer_text()
+                            initial_timer_seconds = _parse_timer_text_seconds(initial_timer_txt)
+                            if initial_timer_seconds is not None:
+                                monitor_expected_dur = max(15, int(initial_timer_seconds))
+                            if use_puma_flow and initial_timer_seconds is not None:
+                                monitor_expected_dur = max(int(monitor_expected_dur), int(initial_timer_seconds))
+                                last_puma_timer_seconds = int(initial_timer_seconds)
+                                last_valid_timer_seconds = int(initial_timer_seconds)
                         grace_after_expiry = 120
-                        max_wait = int(max(120, min(1800, monitor_expected_dur + grace_after_expiry)))
+                        manual_result_not_before = (
+                            float(start_wait)
+                            + float(monitor_expected_dur)
+                            + float(manual_single_active_result_buffer_seconds)
+                        )
+                        max_wait = int(
+                            max(
+                                120,
+                                min(
+                                    1800,
+                                    monitor_expected_dur
+                                    + grace_after_expiry
+                                    + (int(manual_single_active_result_buffer_seconds) if single_active_use_internal_result_timer else 0),
+                                ),
+                            )
+                        )
                         end_deadline = float(start_wait) + float(max_wait)
                         panel_cfg_current = getattr(getattr(cfg_use, "api", None), "panel", None)
                         fallback_delay_seconds = max(
                             0.0,
                             float(getattr(panel_cfg_current, "result_fallback_delay_seconds", 12.0) or 12.0),
                         )
-                        panel_fallback_not_before = float(start_wait) + float(monitor_expected_dur) + float(fallback_delay_seconds)
-                        if initial_timer_seconds is None:
+                        panel_fallback_not_before = (
+                            manual_result_not_before + float(fallback_delay_seconds)
+                            if single_active_use_internal_result_timer
+                            else float(start_wait) + float(monitor_expected_dur) + float(fallback_delay_seconds)
+                        )
+                        if single_active_use_internal_result_timer:
+                            logger.info(
+                                "MT5: Modo ativo unico configurado com cronometro interno. Sem OCR de cronometro; verificacao do resultado inicia apos %ds + %ds.",
+                                int(monitor_expected_dur),
+                                int(manual_single_active_result_buffer_seconds),
+                            )
+                        elif initial_timer_seconds is None:
                             logger.warning(
                                 "MT5: Cronometro inicial ausente/invalido (%s). Emitindo 5 bipes e mantendo fallback de monitoramento.",
                                 str(initial_timer_txt or "<vazio>"),
@@ -2136,9 +3214,17 @@ def main(argv: list[str] | None = None) -> int:
                         while time.monotonic() < end_deadline:
                             attempt += 1
                             prev_puma_timer_seconds = last_puma_timer_seconds
-                            
-                            # NOVO: Ping do cronômetro no console (se ROI configurado)
-                            if use_puma_flow and puma_history_not_before > 0.0:
+                            timer_txt = None
+                            timer_seconds = None
+                            is_red = False
+                            red_ready = False
+
+                            if single_active_timer_ocr_disabled:
+                                pass
+                            elif use_puma_flow and puma_history_not_before > 0.0:
+                                timer_txt = None
+                                timer_seconds = None
+                            elif use_puma_flow and puma_timer_not_before > 0.0 and float(time.monotonic()) < float(puma_timer_not_before):
                                 timer_txt = None
                                 timer_seconds = None
                             else:
@@ -2155,9 +3241,13 @@ def main(argv: list[str] | None = None) -> int:
                                         logger.warning("MT5: Cronômetro lido em formato invalido: %s", timer_txt)
                             elapsed = time.monotonic() - start_wait
     
-                            if use_puma_flow:
-                                is_red = False
-                                red_ready = False
+                            if single_active_use_internal_result_timer:
+                                trade_over_grace = elapsed >= float(
+                                    monitor_expected_dur + manual_single_active_result_buffer_seconds
+                                )
+                            elif single_active_timer_ocr_disabled:
+                                trade_over_grace = elapsed >= float(monitor_expected_dur + 60)
+                            elif use_puma_flow:
                                 timer_gate_seconds = timer_seconds if timer_seconds is not None else last_valid_timer_seconds
                                 if (
                                     valid_timer_mode
@@ -2169,20 +3259,26 @@ def main(argv: list[str] | None = None) -> int:
                                 ):
                                     timer_was_red = True
                                     puma_zero_detected_at = float(time.monotonic())
-                                    puma_history_not_before = float(puma_zero_detected_at) + 3.0
+                                    puma_history_not_before = (
+                                        float(puma_zero_detected_at) + float(puma_result_history_delay_seconds)
+                                    )
                                     logger.info(
-                                        "MT5: PUMA detectou reset do cronômetro (%ss -> %ss). Trade anterior considerado encerrado; aguardando 3s para consultar histórico.",
+                                        "MT5: PUMA detectou reset do cronômetro (%ss -> %ss). Trade anterior considerado encerrado; aguardando %ss para consultar histórico.",
                                         int(prev_puma_timer_seconds),
                                         int(timer_seconds),
+                                        int(puma_result_history_delay_seconds),
                                     )
-                                if valid_timer_mode and timer_gate_seconds is not None and timer_gate_seconds < 5:
+                                if valid_timer_mode and timer_gate_seconds is not None and timer_gate_seconds < 3:
                                     timer_was_red = True
                                     if puma_zero_detected_at <= 0.0:
                                         puma_zero_detected_at = float(time.monotonic())
-                                        puma_history_not_before = float(puma_zero_detected_at) + 5.0
+                                        puma_history_not_before = (
+                                            float(puma_zero_detected_at) + float(puma_result_history_delay_seconds)
+                                        )
                                         logger.info(
-                                            "MT5: PUMA cronômetro na janela final (%s). Parando leitura do cronômetro e aguardando 5s antes de buscar resultado no histórico.",
+                                            "MT5: PUMA cronômetro na janela final (%s). Parando leitura do cronômetro e aguardando %ss antes de buscar resultado no histórico.",
                                             str(timer_txt or f"{int(timer_gate_seconds)}s"),
+                                            int(puma_result_history_delay_seconds),
                                         )
                                 if puma_history_not_before > 0.0 and float(time.monotonic()) >= float(puma_history_not_before):
                                     red_ready = True
@@ -2215,7 +3311,9 @@ def main(argv: list[str] | None = None) -> int:
                                 else:
                                     red_ready = bool(timer_was_red) and (red_started_at > 0.0) and ((time.monotonic() - float(red_started_at)) >= 30.0)
                             trade_over = elapsed >= float(monitor_expected_dur)
-                            if use_puma_flow:
+                            if single_active_use_internal_result_timer:
+                                pass
+                            elif use_puma_flow:
                                 trade_over_grace = (not valid_timer_mode) and (elapsed >= float(monitor_expected_dur + 60))
                             else:
                                 trade_over_grace = elapsed >= float(monitor_expected_dur + 60)
@@ -2223,7 +3321,16 @@ def main(argv: list[str] | None = None) -> int:
                                 last_status_log_at = float(time.monotonic())
                                 rem = max(0, int(float(monitor_expected_dur) - float(elapsed)))
                                 rem_display = int(timer_seconds) if timer_seconds is not None else int(rem)
-                                if use_puma_flow:
+                                if single_active_use_internal_result_timer:
+                                    rem_manual = max(
+                                        0,
+                                        int(round(float(manual_result_not_before) - float(time.monotonic()))),
+                                    )
+                                    logger.info(
+                                        "MT5: modo ativo unico com cronometro interno. Aguardando %ds para iniciar a verificacao do resultado.",
+                                        int(rem_manual),
+                                    )
+                                elif use_puma_flow:
                                     if timer_seconds is not None:
                                         logger.info(
                                             "MT5: PUMA aguardando cronômetro total encerrar... faltam~%ds (OCR=%s).",
@@ -2265,10 +3372,16 @@ def main(argv: list[str] | None = None) -> int:
                                         )
                                     else:
                                         logger.info("MT5: Aguardando cronometro ficar vermelho... faltam~%ds p/ expiracao.", int(rem_display))
-                            should_start_result_phase = red_ready or trade_over_grace
+                            should_start_result_phase = (
+                                trade_over_grace
+                                if single_active_timer_ocr_disabled
+                                else (red_ready or trade_over_grace)
+                            )
                             if (not result_phase) and should_start_result_phase:
                                 result_phase = True
                                 result_phase_started_at = float(time.monotonic())
+                                _close_puma_live_bias_monitor(live_bias_state)
+                                live_bias_state = None
                                 if monitor_retry_count > 0:
                                     logger.info(
                                         "MT5: Trade finalmente encerrou. Recomeçando a rotina de apuração do resultado trade_id=%s",
@@ -2280,6 +3393,10 @@ def main(argv: list[str] | None = None) -> int:
                                         "60",
                                         int(monitor_expected_dur),
                                     )
+                                elif single_active_use_internal_result_timer:
+                                    logger.info("MT5: Janela de verificacao habilitada. modo=cronometro_interno_manual")
+                                elif single_active_timer_ocr_disabled:
+                                    logger.info("MT5: Janela de verificacao habilitada. modo=temporizador_sem_ocr")
                                 elif use_puma_flow:
                                     logger.info("MT5: Janela de verificacao habilitada. modo=historico_puma")
                                 else:
@@ -2289,9 +3406,68 @@ def main(argv: list[str] | None = None) -> int:
                                     )
     
                             if result_phase:
+                                if not panel_result_first_checked:
+                                    panel_result_first_checked = True
+                                    panel_res_first, panel_result_obj = _try_result_from_panel_first(
+                                        trade_id,
+                                        symbol,
+                                        direction,
+                                        signal_ctx,
+                                        "MT5",
+                                    )
+                                    if panel_res_first in ("win", "loss", "draw"):
+                                        result = panel_res_first
+                                        panel_source = ""
+                                        if isinstance(panel_result_obj, dict):
+                                            panel_source = str(
+                                                panel_result_obj.get("effective_result_source") or ""
+                                            ).strip().lower()
+                                        result_source = ("panel_" + panel_source) if panel_source else "panel"
+                                        break
+                                    panel_result_first_retry_at, panel_result_first_retry_done = _schedule_panel_first_retry(
+                                        "MT5",
+                                        panel_result_obj,
+                                    )
+                                elif (
+                                    not panel_result_first_retry_done
+                                    and float(time.monotonic()) >= float(panel_result_first_retry_at)
+                                ):
+                                    panel_result_first_retry_done = True
+                                    panel_res_first, panel_result_obj = _try_result_from_panel_first(
+                                        trade_id,
+                                        symbol,
+                                        direction,
+                                        signal_ctx,
+                                        "MT5",
+                                    )
+                                    if panel_res_first in ("win", "loss", "draw"):
+                                        result = panel_res_first
+                                        panel_source = ""
+                                        if isinstance(panel_result_obj, dict):
+                                            panel_source = str(
+                                                panel_result_obj.get("effective_result_source") or ""
+                                            ).strip().lower()
+                                        result_source = ("panel_" + panel_source) if panel_source else "panel"
+                                        break
+                                if (
+                                    panel_result_first_checked
+                                    and (not panel_result_first_retry_done)
+                                    and float(time.monotonic()) < float(panel_result_first_retry_at)
+                                ):
+                                    if attempt % 5 == 0:
+                                        logger.info(
+                                            "MT5: aguardando nova consulta ao painel antes da leitura local... faltam=%ds",
+                                            max(
+                                                0,
+                                                int(round(float(panel_result_first_retry_at) - float(time.monotonic()))),
+                                            ),
+                                        )
+                                    time.sleep(1.0)
+                                    continue
                                 if use_puma_flow:
                                     now_mono = float(time.monotonic())
-                                    if (now_mono - float(last_history_check_at)) >= 3.0:
+                                    hist_poll = float(puma_history_poll_interval_seconds)
+                                    if (now_mono - float(last_history_check_at)) >= hist_poll:
                                         last_history_check_at = now_mono
                                         puma_history_attempts += 1
                                         hist_res = _try_result_from_history(trade_id, symbol, "MT5")
@@ -2299,7 +3475,7 @@ def main(argv: list[str] | None = None) -> int:
                                             result = hist_res
                                             result_source = "broker_history"
                                             break
-                                    if puma_history_attempts >= 12 or (time.monotonic() - float(result_phase_started_at)) >= 40.0:
+                                    if puma_history_attempts >= 20 or (time.monotonic() - float(result_phase_started_at)) >= 40.0:
                                         break
                                 else:
                                     visual_res = bot._detect_visual_result(bot._gui)
@@ -2313,14 +3489,41 @@ def main(argv: list[str] | None = None) -> int:
                             
                             if attempt % 5 == 0:
                                 logger.info("MT5: Monitorando trade... (%ds decorridos)", int(time.monotonic() - start_wait))
-                                
+
+                            if (not result_phase) and use_puma_flow:
+                                _tick_puma_live_bias_monitor(bot, live_bias_state)
+                                if gale1_early_enabled:
+                                    early = _try_puma_early_bias_result(
+                                        bot,
+                                        live_bias_state,
+                                        direction=direction,
+                                        gale1_enabled=True,
+                                        allow_reentry_click=True,
+                                        crypto_early_seconds=gale1_crypto_early_s,
+                                        normal_early_seconds=gale1_normal_early_s,
+                                    )
+                                    if early and early.get("result") in ("win", "loss"):
+                                        result = str(early["result"])
+                                        result_source = str(early.get("result_source") or "live_bias_early")
+                                        early_gale_clicked = bool(early.get("early_gale_clicked"))
+                                        if early.get("is_crypto_hybrid"):
+                                            puma_entry_is_crypto_hybrid = True
+                                        break
+
                             if result_phase:
                                 sleep_s = 1.0
                             elif timer_was_red or is_red:
                                 sleep_s = 1.0
+                            elif use_puma_flow and isinstance(live_bias_state, dict) and live_bias_state.get("enabled"):
+                                sleep_s = 0.10
                             else:
                                 sleep_s = 2.0
                             time.sleep(float(sleep_s))
+
+                        if isinstance(live_bias_state, dict) and live_bias_state.get("is_crypto_hybrid"):
+                            puma_entry_is_crypto_hybrid = True
+                        _close_puma_live_bias_monitor(live_bias_state)
+                        live_bias_state = None
 
                         if not result:
                             if not use_puma_flow:
@@ -2398,7 +3601,7 @@ def main(argv: list[str] | None = None) -> int:
                                 str(signal_ctx.get("signal_key") or "").strip() or "-",
                             )
                             _beep_result(result)
-                            bot._update_strategy_after_result(result, stake_used=float(stake_used))
+                            bot._update_strategy_after_result(result, stake_used=float(stake_used), is_gale=False)
     
                             from .config import load_config
     
@@ -2480,14 +3683,12 @@ def main(argv: list[str] | None = None) -> int:
                             _dismiss_notification_cards("MT5")
     
                             try:
-                                prof = float(st.session_profit)
-                                stop_hit = False
-                                if st.stop_win_target is not None and prof >= float(st.stop_win_target):
-                                    stop_hit = True
-                                if st.stop_loss_target is not None and prof <= -abs(float(st.stop_loss_target)):
-                                    stop_hit = True
+                                stop_hit, stop_reason = _strategy_should_skip_new_entries(st)
                                 if stop_hit:
-                                    logger.warning("MT5: Meta atingida. Ignorando próximos sinais até religar.")
+                                    logger.warning(
+                                        "MT5: Meta atingida (%s). Ignorando próximos sinais até religar/próximo dia.",
+                                        stop_reason or "meta",
+                                    )
                                     _clear_pending_signals()
                                     return
                             except Exception:
@@ -2499,17 +3700,21 @@ def main(argv: list[str] | None = None) -> int:
                                     st_after = live_cfg_after.strategy_state
                                     gale1_ok = bool(getattr(st_after, "gale1_enabled", True))
                                 except Exception:
+                                    live_cfg_after = None
+                                    st_after = None
                                     gale1_ok = True
-    
+
                                 if not gale1_ok:
                                     logger.info("MT5: LOSS confirmado. Re-entrada (Gale 1) desativada nas estratégias.")
                                     return
-    
+
                                 logger.info("MT5: LOSS confirmado. Executando Re-entrada (Gale 1)...")
                                 logger.info("MT5 (Gale): mantendo ativo atual (sem reabrir) para Re-entrada.")
-    
-                                finish_time_gale = bot._find_expiry_finish_time(bot._gui)
-    
+
+                                finish_time_gale = None
+                                if not single_active_skip_expiry_selection:
+                                    finish_time_gale = bot._find_expiry_finish_time(bot._gui)
+
                                 _emit_panel_trade_event(
                                     "trade_started",
                                     {
@@ -2525,7 +3730,7 @@ def main(argv: list[str] | None = None) -> int:
                                     signal_ctx,
                                     "MT5 (Gale)",
                                 )
-    
+
                                 _emit_panel_trade_event(
                                     "trade_opened",
                                     {
@@ -2539,11 +3744,55 @@ def main(argv: list[str] | None = None) -> int:
                                     signal_ctx,
                                     "MT5 (Gale)",
                                 )
-    
+
                                 stake_gale_used = float(stake_used) if stake_used is not None else None
+                                # PUMA + Gale1: não altera valor/tempo — só cliques (já feitos no early ou agora).
+                                # Demais brokers: reentrada = mão que deu LOSS + bônus %.
+                                if not use_puma_flow:
+                                    try:
+                                        from .gui_bot import _gale1_stake_bonus_percent, _gale1_stake_from_loss
+
+                                        bonus_pct = 20.0
+                                        if st_after is not None:
+                                            bonus_pct = float(_gale1_stake_bonus_percent(st_after))
+                                        loss_hand_stake = None
+                                        if stake_used is not None and float(stake_used) > 0:
+                                            loss_hand_stake = float(stake_used)
+                                        if loss_hand_stake is None and st_after is not None:
+                                            try:
+                                                cur = float(getattr(st_after, "current_stake", 0.0) or 0.0)
+                                            except Exception:
+                                                cur = 0.0
+                                            level_up = str(
+                                                getattr(st_after, "soros_gale_level_up_on", "every_loss") or "every_loss"
+                                            ).strip().lower()
+                                            if level_up in {"gale_loss_only", "gale_only", "only_gale", "somente_gale"} and cur > 0:
+                                                stake_gale_used = float(cur)
+                                                loss_hand_stake = None
+                                            elif cur > 0 and bonus_pct > 0:
+                                                loss_hand_stake = float(cur) / (1.0 + bonus_pct / 100.0)
+                                            elif cur > 0:
+                                                loss_hand_stake = float(cur)
+                                        if loss_hand_stake is not None and float(loss_hand_stake) > 0:
+                                            stake_gale_used = float(
+                                                _gale1_stake_from_loss(float(loss_hand_stake), float(bonus_pct))
+                                            )
+                                            logger.info(
+                                                "MT5 (Gale): stake da reentrada = mão $ %.2f + %.0f%% => $ %.2f",
+                                                float(loss_hand_stake),
+                                                float(bonus_pct),
+                                                float(stake_gale_used),
+                                            )
+                                    except Exception:
+                                        logger.exception("MT5 (Gale): falha ao calcular stake mão+bônus; usando fallback.")
+                                else:
+                                    logger.info(
+                                        "PUMA (Gale): mantendo valor/tempo atuais (stake contábil=$ %.2f).",
+                                        float(stake_gale_used or 0.0),
+                                    )
                                 payout_gale = None
                                 try:
-                                    live_cfg_g = load_config(args.config)
+                                    live_cfg_g = live_cfg_after if live_cfg_after is not None else load_config(args.config)
                                 except Exception:
                                     live_cfg_g = None
                                 if live_cfg_g is not None:
@@ -2557,13 +3806,42 @@ def main(argv: list[str] | None = None) -> int:
                                     except Exception:
                                         stake_gale_used = None
                                 try:
-                                    if single_active_mode_enabled:
+                                    if use_puma_flow:
+                                        if early_gale_clicked:
+                                            logger.info(
+                                                "PUMA (Gale): reentrada já aplicada com 2 cliques antecipados em %s.",
+                                                direction.upper(),
+                                            )
+                                        else:
+                                            logger.info(
+                                                "PUMA (Gale): 2 cliques em %s sem alterar valor/tempo.",
+                                                direction.upper(),
+                                            )
+                                            bot._click_trade_direction(direction, clicks=2)
+                                    elif single_active_mode_enabled and single_active_skip_asset_selection:
                                         logger.info(
-                                            "MT5 (Gale): %s em modo ativo unico; mantendo o ativo atual, selecionando tempo, preenchendo valor e clicando em %s.",
+                                            "MT5 (Gale): %s em modo ativo unico; mantendo o ativo atual, preparando %s e clicando em %s.",
                                             ("PUMA" if use_puma_flow else "IQ"),
+                                            ("somente valor" if single_active_prepare_value_mode else "tempo + valor"),
                                             direction.upper(),
                                         )
-                                        stake_gale_used = float(bot._prepare_trade_current_asset_only(stake_override=stake_gale_used))
+                                        if single_active_prepare_value_mode:
+                                            stake_gale_used = float(
+                                                bot._prepare_trade_value_only(stake_override=stake_gale_used)
+                                            )
+                                        else:
+                                            stake_gale_used = float(
+                                                bot._prepare_trade_current_asset_only(stake_override=stake_gale_used)
+                                            )
+                                        bot._click_trade_direction(direction, stake_value=stake_gale_used)
+                                    elif single_active_mode_enabled and single_active_prepare_value_mode:
+                                        logger.info(
+                                            "MT5 (Gale): ativo do sinal aberto; pulando selecao de tempo e preparando somente valor antes do clique em %s.",
+                                            direction.upper(),
+                                        )
+                                        stake_gale_used = float(
+                                            bot._prepare_trade_value_only(stake_override=stake_gale_used)
+                                        )
                                         bot._click_trade_direction(direction, stake_value=stake_gale_used)
                                     else:
                                         stake_gale_used = float(bot._execute_trade(direction, stake_override=stake_gale_used))
@@ -2666,7 +3944,8 @@ def main(argv: list[str] | None = None) -> int:
                                     expected_dur_gale = 300
                                 manual_recheck_delay_seconds_gale = 2.0
                                 monitor_retry_count_gale = 0
-    
+                                live_bias_state_gale = None
+
                                 while True:
                                     if monitor_retry_count_gale > 0:
                                         logger.info(
@@ -2674,6 +3953,15 @@ def main(argv: list[str] | None = None) -> int:
                                             int(monitor_retry_count_gale + 1),
                                             trade_id,
                                         )
+                                    _close_puma_live_bias_monitor(live_bias_state_gale)
+                                    live_bias_state_gale = None
+                                    if use_puma_flow:
+                                        live_bias_state_gale = _start_puma_live_bias_monitor(bot, symbol, direction)
+                                        if (
+                                            isinstance(live_bias_state_gale, dict)
+                                            and puma_entry_is_crypto_hybrid
+                                        ):
+                                            live_bias_state_gale["is_crypto_hybrid"] = True
                                     start_wait_gale = time.monotonic()
                                     final_res = None
                                     final_res_source = ""
@@ -2685,6 +3973,11 @@ def main(argv: list[str] | None = None) -> int:
                                     red_started_at_gale = 0.0
                                     result_phase_started_at_gale = 0.0
                                     result_phase_gale = False
+                                    panel_result_first_checked_gale = False
+                                    panel_result_first_retry_at_gale = 0.0
+                                    panel_result_first_retry_done_gale = not bool(
+                                        getattr(bot._gui, "prefer_panel_result_first", False)
+                                    )
                                     last_history_check_at_gale = 0.0
                                     last_status_log_at_gale = 0.0
                                     puma_zero_detected_at_gale = 0.0
@@ -2694,18 +3987,85 @@ def main(argv: list[str] | None = None) -> int:
                                     last_timer_txt_gale = None
                                     last_valid_timer_seconds_gale = None
                                     last_puma_timer_seconds_gale = None
-                                    initial_timer_txt_gale = bot._read_timer_text()
-                                    initial_timer_seconds_gale = _parse_timer_text_seconds(initial_timer_txt_gale)
                                     monitor_expected_dur_gale = int(expected_dur_gale)
-                                    if initial_timer_seconds_gale is not None:
-                                        monitor_expected_dur_gale = max(15, int(initial_timer_seconds_gale))
-                                    if use_puma_flow and initial_timer_seconds_gale is not None:
-                                        monitor_expected_dur_gale = max(int(monitor_expected_dur_gale), int(initial_timer_seconds_gale))
+                                    initial_timer_txt_gale = None
+                                    initial_timer_seconds_gale = None
+                                    puma_timer_not_before_gale = 0.0
+                                    if use_puma_flow and float(puma_timer_read_delay_seconds) > 0.0:
+                                        puma_timer_not_before_gale = (
+                                            float(start_wait_gale) + float(puma_timer_read_delay_seconds)
+                                        )
+                                        logger.info(
+                                            "MT5 (Gale): PUMA aguardando %ss apos abertura antes de ler o cronometro.",
+                                            int(puma_timer_read_delay_seconds),
+                                        )
+                                        while float(time.monotonic()) < float(puma_timer_not_before_gale):
+                                            _tick_puma_live_bias_monitor(bot, live_bias_state_gale)
+                                            remain = max(
+                                                0.0,
+                                                float(puma_timer_not_before_gale) - float(time.monotonic()),
+                                            )
+                                            if (float(time.monotonic()) - float(last_status_log_at_gale)) >= 10.0:
+                                                last_status_log_at_gale = float(time.monotonic())
+                                                logger.info(
+                                                    "MT5 (Gale): PUMA aguardando liberacao da leitura do cronometro... faltam~%ds",
+                                                    int(round(remain)),
+                                                )
+                                            bias_poll = (
+                                                0.10
+                                                if isinstance(live_bias_state_gale, dict)
+                                                and live_bias_state_gale.get("enabled")
+                                                else 1.0
+                                            )
+                                            time.sleep(min(float(bias_poll), max(0.15, remain)))
+                                    if not single_active_timer_ocr_disabled:
+                                        initial_timer_txt_gale = bot._read_timer_text()
+                                        initial_timer_seconds_gale = _parse_timer_text_seconds(initial_timer_txt_gale)
+                                        if initial_timer_seconds_gale is not None:
+                                            monitor_expected_dur_gale = max(15, int(initial_timer_seconds_gale))
+                                        if use_puma_flow and initial_timer_seconds_gale is not None:
+                                            monitor_expected_dur_gale = max(
+                                                int(monitor_expected_dur_gale),
+                                                int(initial_timer_seconds_gale),
+                                            )
+                                            last_puma_timer_seconds_gale = int(initial_timer_seconds_gale)
+                                            last_valid_timer_seconds_gale = int(initial_timer_seconds_gale)
                                     grace_after_expiry_gale = 120
-                                    max_wait_gale = int(max(120, min(1800, monitor_expected_dur_gale + grace_after_expiry_gale)))
+                                    manual_result_not_before_gale = (
+                                        float(start_wait_gale)
+                                        + float(monitor_expected_dur_gale)
+                                        + float(manual_single_active_result_buffer_seconds)
+                                    )
+                                    max_wait_gale = int(
+                                        max(
+                                            120,
+                                            min(
+                                                1800,
+                                                monitor_expected_dur_gale
+                                                + grace_after_expiry_gale
+                                                + (
+                                                    int(manual_single_active_result_buffer_seconds)
+                                                    if single_active_use_internal_result_timer
+                                                    else 0
+                                                ),
+                                            ),
+                                        )
+                                    )
                                     end_deadline_gale = float(start_wait_gale) + float(max_wait_gale)
-                                    panel_fallback_not_before_gale = float(start_wait_gale) + float(monitor_expected_dur_gale) + float(fallback_delay_seconds)
-                                    if initial_timer_seconds_gale is None:
+                                    panel_fallback_not_before_gale = (
+                                        manual_result_not_before_gale + float(fallback_delay_seconds)
+                                        if single_active_use_internal_result_timer
+                                        else float(start_wait_gale)
+                                        + float(monitor_expected_dur_gale)
+                                        + float(fallback_delay_seconds)
+                                    )
+                                    if single_active_use_internal_result_timer:
+                                        logger.info(
+                                            "MT5 (Gale): modo ativo unico configurado com cronometro interno. Sem OCR de cronometro; verificacao do resultado inicia apos %ds + %ds.",
+                                            int(monitor_expected_dur_gale),
+                                            int(manual_single_active_result_buffer_seconds),
+                                        )
+                                    elif initial_timer_seconds_gale is None:
                                         logger.warning(
                                             "MT5 (Gale): Cronometro inicial ausente/invalido (%s). Emitindo 5 bipes e mantendo fallback de monitoramento.",
                                             str(initial_timer_txt_gale or "<vazio>"),
@@ -2736,8 +4096,21 @@ def main(argv: list[str] | None = None) -> int:
                                     while time.monotonic() < end_deadline_gale:
                                         attempt_gale += 1
                                         prev_puma_timer_seconds_gale = last_puma_timer_seconds_gale
-        
-                                        if use_puma_flow and puma_history_not_before_gale > 0.0:
+                                        timer_txt = None
+                                        timer_seconds_gale = None
+                                        is_red_gale = False
+                                        red_ready_gale = False
+
+                                        if single_active_timer_ocr_disabled:
+                                            pass
+                                        elif use_puma_flow and puma_history_not_before_gale > 0.0:
+                                            timer_txt = None
+                                            timer_seconds_gale = None
+                                        elif (
+                                            use_puma_flow
+                                            and puma_timer_not_before_gale > 0.0
+                                            and float(time.monotonic()) < float(puma_timer_not_before_gale)
+                                        ):
                                             timer_txt = None
                                             timer_seconds_gale = None
                                         else:
@@ -2754,9 +4127,16 @@ def main(argv: list[str] | None = None) -> int:
                                                     logger.warning("MT5 (Gale): Cronometro lido em formato invalido: %s", timer_txt)
                                         elapsed_gale = time.monotonic() - start_wait_gale
         
-                                        if use_puma_flow:
-                                            is_red_gale = False
-                                            red_ready_gale = False
+                                        if single_active_use_internal_result_timer:
+                                            trade_over_grace_gale = elapsed_gale >= float(
+                                                monitor_expected_dur_gale
+                                                + manual_single_active_result_buffer_seconds
+                                            )
+                                        elif single_active_timer_ocr_disabled:
+                                            trade_over_grace_gale = elapsed_gale >= float(
+                                                monitor_expected_dur_gale + 60
+                                            )
+                                        elif use_puma_flow:
                                             timer_gate_seconds_gale = (
                                                 timer_seconds_gale if timer_seconds_gale is not None else last_valid_timer_seconds_gale
                                             )
@@ -2770,20 +4150,26 @@ def main(argv: list[str] | None = None) -> int:
                                             ):
                                                 timer_was_red_gale = True
                                                 puma_zero_detected_at_gale = float(time.monotonic())
-                                                puma_history_not_before_gale = float(puma_zero_detected_at_gale) + 3.0
+                                                puma_history_not_before_gale = (
+                                                    float(puma_zero_detected_at_gale) + float(puma_result_history_delay_seconds)
+                                                )
                                                 logger.info(
-                                                    "MT5 (Gale): PUMA detectou reset do cronômetro (%ss -> %ss). Trade anterior considerado encerrado; aguardando 3s para consultar histórico.",
+                                                    "MT5 (Gale): PUMA detectou reset do cronômetro (%ss -> %ss). Trade anterior considerado encerrado; aguardando %ss para consultar histórico.",
                                                     int(prev_puma_timer_seconds_gale),
                                                     int(timer_seconds_gale),
+                                                    int(puma_result_history_delay_seconds),
                                                 )
-                                            if valid_timer_mode_gale and timer_gate_seconds_gale is not None and timer_gate_seconds_gale < 5:
+                                            if valid_timer_mode_gale and timer_gate_seconds_gale is not None and timer_gate_seconds_gale < 3:
                                                 timer_was_red_gale = True
                                                 if puma_zero_detected_at_gale <= 0.0:
                                                     puma_zero_detected_at_gale = float(time.monotonic())
-                                                    puma_history_not_before_gale = float(puma_zero_detected_at_gale) + 5.0
+                                                    puma_history_not_before_gale = (
+                                                        float(puma_zero_detected_at_gale) + float(puma_result_history_delay_seconds)
+                                                    )
                                                     logger.info(
-                                                        "MT5 (Gale): PUMA cronômetro na janela final (%s). Parando leitura do cronômetro e aguardando 5s antes de buscar resultado no histórico.",
+                                                        "MT5 (Gale): PUMA cronômetro na janela final (%s). Parando leitura do cronômetro e aguardando %ss antes de buscar resultado no histórico.",
                                                         str(timer_txt or f"{int(timer_gate_seconds_gale)}s"),
+                                                        int(puma_result_history_delay_seconds),
                                                     )
                                             if puma_history_not_before_gale > 0.0 and float(time.monotonic()) >= float(puma_history_not_before_gale):
                                                 red_ready_gale = True
@@ -2827,7 +4213,13 @@ def main(argv: list[str] | None = None) -> int:
                                                     (time.monotonic() - float(red_started_at_gale)) >= 30.0
                                                 )
                                         trade_over_gale = elapsed_gale >= float(monitor_expected_dur_gale)
-                                        if use_puma_flow:
+                                        if single_active_use_internal_result_timer:
+                                            pass
+                                        elif single_active_timer_ocr_disabled:
+                                            trade_over_grace_gale = elapsed_gale >= float(
+                                                monitor_expected_dur_gale + 60
+                                            )
+                                        elif use_puma_flow:
                                             trade_over_grace_gale = (not valid_timer_mode_gale) and (
                                                 elapsed_gale >= float(monitor_expected_dur_gale + 60)
                                             )
@@ -2837,7 +4229,21 @@ def main(argv: list[str] | None = None) -> int:
                                             last_status_log_at_gale = float(time.monotonic())
                                             rem = max(0, int(float(monitor_expected_dur_gale) - float(elapsed_gale)))
                                             rem_display = int(timer_seconds_gale) if timer_seconds_gale is not None else int(rem)
-                                            if use_puma_flow:
+                                            if single_active_use_internal_result_timer:
+                                                rem_manual_gale = max(
+                                                    0,
+                                                    int(
+                                                        round(
+                                                            float(manual_result_not_before_gale)
+                                                            - float(time.monotonic())
+                                                        )
+                                                    ),
+                                                )
+                                                logger.info(
+                                                    "MT5 (Gale): modo ativo unico com cronometro interno. Aguardando %ds para iniciar a verificacao do resultado.",
+                                                    int(rem_manual_gale),
+                                                )
+                                            elif use_puma_flow:
                                                 if timer_seconds_gale is not None:
                                                     logger.info(
                                                         "MT5 (Gale): PUMA aguardando cronômetro total encerrar... faltam~%ds (OCR=%s).",
@@ -2884,10 +4290,16 @@ def main(argv: list[str] | None = None) -> int:
                                                         "MT5 (Gale): Aguardando cronometro ficar vermelho... faltam~%ds p/ expiracao.",
                                                         int(rem_display),
                                                     )
-                                        should_start_result_phase_gale = red_ready_gale or trade_over_grace_gale
+                                        should_start_result_phase_gale = (
+                                            trade_over_grace_gale
+                                            if single_active_timer_ocr_disabled
+                                            else (red_ready_gale or trade_over_grace_gale)
+                                        )
                                         if (not result_phase_gale) and should_start_result_phase_gale:
                                             result_phase_gale = True
                                             result_phase_started_at_gale = float(time.monotonic())
+                                            _close_puma_live_bias_monitor(live_bias_state_gale)
+                                            live_bias_state_gale = None
                                             if monitor_retry_count_gale > 0:
                                                 logger.info(
                                                     "MT5 (Gale): Trade finalmente encerrou. Recomeçando a rotina de apuração do resultado trade_id=%s",
@@ -2899,6 +4311,14 @@ def main(argv: list[str] | None = None) -> int:
                                                     "60",
                                                     int(monitor_expected_dur_gale),
                                                 )
+                                            elif single_active_use_internal_result_timer:
+                                                logger.info(
+                                                    "MT5 (Gale): Janela de verificacao habilitada. modo=cronometro_interno_manual"
+                                                )
+                                            elif single_active_timer_ocr_disabled:
+                                                logger.info(
+                                                    "MT5 (Gale): Janela de verificacao habilitada. modo=temporizador_sem_ocr"
+                                                )
                                             elif use_puma_flow:
                                                 logger.info("MT5 (Gale): Janela de verificacao habilitada. modo=historico_puma")
                                             else:
@@ -2908,9 +4328,82 @@ def main(argv: list[str] | None = None) -> int:
                                                 )
         
                                         if result_phase_gale:
+                                            if not panel_result_first_checked_gale:
+                                                panel_result_first_checked_gale = True
+                                                panel_res_first_gale, panel_result_obj_gale = _try_result_from_panel_first(
+                                                    trade_id,
+                                                    symbol,
+                                                    direction,
+                                                    signal_ctx,
+                                                    "MT5 (Gale)",
+                                                )
+                                                if panel_res_first_gale in ("win", "loss", "draw"):
+                                                    final_res = panel_res_first_gale
+                                                    panel_source_gale = ""
+                                                    if isinstance(panel_result_obj_gale, dict):
+                                                        panel_source_gale = str(
+                                                            panel_result_obj_gale.get("effective_result_source") or ""
+                                                        ).strip().lower()
+                                                    final_res_source = (
+                                                        "panel_" + panel_source_gale
+                                                    ) if panel_source_gale else "panel"
+                                                    break
+                                                (
+                                                    panel_result_first_retry_at_gale,
+                                                    panel_result_first_retry_done_gale,
+                                                ) = _schedule_panel_first_retry(
+                                                    "MT5 (Gale)",
+                                                    panel_result_obj_gale,
+                                                )
+                                            elif (
+                                                not panel_result_first_retry_done_gale
+                                                and float(time.monotonic())
+                                                >= float(panel_result_first_retry_at_gale)
+                                            ):
+                                                panel_result_first_retry_done_gale = True
+                                                panel_res_first_gale, panel_result_obj_gale = _try_result_from_panel_first(
+                                                    trade_id,
+                                                    symbol,
+                                                    direction,
+                                                    signal_ctx,
+                                                    "MT5 (Gale)",
+                                                )
+                                                if panel_res_first_gale in ("win", "loss", "draw"):
+                                                    final_res = panel_res_first_gale
+                                                    panel_source_gale = ""
+                                                    if isinstance(panel_result_obj_gale, dict):
+                                                        panel_source_gale = str(
+                                                            panel_result_obj_gale.get("effective_result_source") or ""
+                                                        ).strip().lower()
+                                                    final_res_source = (
+                                                        "panel_" + panel_source_gale
+                                                    ) if panel_source_gale else "panel"
+                                                    break
+                                            if (
+                                                panel_result_first_checked_gale
+                                                and (not panel_result_first_retry_done_gale)
+                                                and float(time.monotonic())
+                                                < float(panel_result_first_retry_at_gale)
+                                            ):
+                                                if attempt_gale % 5 == 0:
+                                                    logger.info(
+                                                        "MT5 (Gale): aguardando nova consulta ao painel antes da leitura local... faltam=%ds",
+                                                        max(
+                                                            0,
+                                                            int(
+                                                                round(
+                                                                    float(panel_result_first_retry_at_gale)
+                                                                    - float(time.monotonic())
+                                                                )
+                                                            ),
+                                                        ),
+                                                    )
+                                                time.sleep(1.0)
+                                                continue
                                             if use_puma_flow:
                                                 now_mono = float(time.monotonic())
-                                                if (now_mono - float(last_history_check_at_gale)) >= 3.0:
+                                                hist_poll = float(puma_history_poll_interval_seconds)
+                                                if (now_mono - float(last_history_check_at_gale)) >= hist_poll:
                                                     last_history_check_at_gale = now_mono
                                                     puma_history_attempts_gale += 1
                                                     hist_res = _try_result_from_history(trade_id, symbol, "MT5 (Gale)")
@@ -2918,7 +4411,7 @@ def main(argv: list[str] | None = None) -> int:
                                                         final_res = hist_res
                                                         final_res_source = "broker_history"
                                                         break
-                                                if puma_history_attempts_gale >= 12 or (
+                                                if puma_history_attempts_gale >= 20 or (
                                                     time.monotonic() - float(result_phase_started_at_gale)
                                                 ) >= 40.0:
                                                     break
@@ -2936,14 +4429,26 @@ def main(argv: list[str] | None = None) -> int:
                                                 if (time.monotonic() - float(result_phase_started_at_gale)) >= 70.0:
                                                     break
         
+                                        if (not result_phase_gale) and use_puma_flow:
+                                            _tick_puma_live_bias_monitor(bot, live_bias_state_gale)
+
                                         if result_phase_gale:
                                             sleep_s = 1.0
                                         elif timer_was_red_gale or is_red_gale:
                                             sleep_s = 1.0
+                                        elif (
+                                            use_puma_flow
+                                            and isinstance(live_bias_state_gale, dict)
+                                            and live_bias_state_gale.get("enabled")
+                                        ):
+                                            sleep_s = 0.10
                                         else:
                                             sleep_s = 2.0
                                         time.sleep(float(sleep_s))
     
+                                    _close_puma_live_bias_monitor(live_bias_state_gale)
+                                    live_bias_state_gale = None
+
                                     if not final_res:
                                         if not use_puma_flow:
                                             try:
@@ -3022,7 +4527,11 @@ def main(argv: list[str] | None = None) -> int:
                                             str(signal_ctx.get("signal_key") or "").strip() or "-",
                                         )
                                         _beep_result(final_res)
-                                        bot._update_strategy_after_result(final_res, stake_used=float(stake_gale_used))
+                                        bot._update_strategy_after_result(
+                                            final_res,
+                                            stake_used=float(stake_gale_used),
+                                            is_gale=True,
+                                        )
         
                                         updated_cfg = load_config(args.config)
                                         st = updated_cfg.strategy_state
@@ -3388,6 +4897,14 @@ def main(argv: list[str] | None = None) -> int:
                     logger.error("O cliente WebSocket não pôde ser iniciado. Verifique se a biblioteca 'pysher' está instalada.")
                     logger.error("O robô ficará em espera e NÃO monitorará pastas locais por segurança.")
                     while True:
+                        try:
+                            from .gui_bot import emergency_stop_requested
+
+                            if emergency_stop_requested():
+                                logger.warning("CopyTrader: parada solicitada (meta do dia / emergência). Encerrando.")
+                                break
+                        except Exception:
+                            pass
                         _process_pending_panel_trades()
                         _maybe_refresh_puma_page()
                         time.sleep(30)
@@ -3395,9 +4912,30 @@ def main(argv: list[str] | None = None) -> int:
                 logger.info("CopyTrader: >>> MODO NUVEM ATIVO <<< Ignorando pastas locais.")
                 logger.info("Ouvindo sinais apenas via WebSockets.")
                 while True:
+                    try:
+                        from .gui_bot import emergency_stop_requested
+
+                        if emergency_stop_requested():
+                            logger.warning(
+                                "CopyTrader: meta do dia/parada — desconectando WebSocket e encerrando o robô."
+                            )
+                            try:
+                                if pusher_client is not None:
+                                    disconnect = getattr(pusher_client, "disconnect", None)
+                                    if callable(disconnect):
+                                        disconnect()
+                                    else:
+                                        conn = getattr(pusher_client, "connection", None)
+                                        if conn is not None and hasattr(conn, "disconnect"):
+                                            conn.disconnect()
+                            except Exception as exc:
+                                logger.warning("CopyTrader: falha ao desconectar WebSocket: %s", exc)
+                            break
+                    except Exception:
+                        pass
                     _process_pending_panel_trades()
                     _maybe_refresh_puma_page()
-                    time.sleep(10) # Mantém o loop vivo apenas para o WebSocket
+                    time.sleep(2)  # responde rápido à meta do dia / emergência
             else:
                 # --- MODO LOCAL: Configura pastas locais APENAS se não for nuvem ---
                 all_dirs = find_mt_dirs()
@@ -3432,6 +4970,16 @@ def main(argv: list[str] | None = None) -> int:
                 logger.info("Ouvindo sinais (Rede + Arquivo Local)...")
                 
                 while True:
+                    try:
+                        from .gui_bot import emergency_stop_requested
+
+                        if emergency_stop_requested():
+                            logger.warning(
+                                "CopyTrader LOCAL: meta do dia/parada — encerrando monitoramento de sinais."
+                            )
+                            break
+                    except Exception:
+                        pass
                     _process_pending_panel_trades()
                     _maybe_refresh_puma_page()
                     # Agora monitoramos TODAS as pastas detectadas (caso o usuário tenha vários MT4 abertos)
@@ -3471,6 +5019,47 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             server.stop()
             return 0
+
+        # Meta em dias: após meta do dia, processo fica vivo até o próximo dia e religa sozinho.
+        try:
+            from .gui_bot import wait_meta_dias_auto_resume
+
+            if wait_meta_dias_auto_resume(str(args.config), poll_seconds=60.0):
+                logger.warning(
+                    "META EM DIAS: religado automaticamente — reiniciando Copy Trader (mt5-monitor)..."
+                )
+                try:
+                    server.stop()
+                except Exception:
+                    pass
+                try:
+                    if pusher_client is not None:
+                        disconnect = getattr(pusher_client, "disconnect", None)
+                        if callable(disconnect):
+                            disconnect()
+                except Exception:
+                    pass
+                # Substitui o processo atual pelo mesmo comando (mantém o pipe de logs da UI).
+                try:
+                    import sys as _sys
+
+                    os.execv(_sys.executable, [_sys.executable] + list(_sys.argv))
+                except Exception as reexec_exc:
+                    logger.error(
+                        "META EM DIAS: falha ao reiniciar processo após religamento: %s. "
+                        "Inicie o Copy Trader de novo no Manager.",
+                        reexec_exc,
+                    )
+                    return 1
+        except KeyboardInterrupt:
+            try:
+                server.stop()
+            except Exception:
+                pass
+            return 0
+        except Exception as wait_exc:
+            logger.warning("META EM DIAS: espera de religamento encerrada: %s", wait_exc)
+
         return 0
 
     if args.cmd == "mousepos":

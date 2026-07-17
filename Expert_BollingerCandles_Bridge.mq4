@@ -5,9 +5,10 @@
 
 enum ENUM_BB_SIGNAL_MODE
 {
-   BB_SIGNAL_TOUCH_RSI = 0,
-   BB_SIGNAL_TOUCH_PATTERN = 1,
-   BB_SIGNAL_TOUCH_RSI_PATTERN = 2
+   BB_SIGNAL_TOUCH_ONLY = 0,
+   BB_SIGNAL_TOUCH_RSI = 1,
+   BB_SIGNAL_TOUCH_PATTERN = 2,
+   BB_SIGNAL_TOUCH_RSI_PATTERN = 3
 };
 
 enum ENUM_BB_FILTER_PRESET
@@ -25,7 +26,7 @@ enum ENUM_BB_SKIP_LOSS_MODE
 
 #define BB_EVENT_FORCE_SCORE_REFRESH 1
 #define BB_EVENT_FORCE_CONFIG_REFRESH 2
-#define BB_PATTERN_SCORE_COUNT 12
+#define BB_PATTERN_SCORE_COUNT 13
 #define BB_SKIP_WAIT_LOSS 0
 #define BB_SKIP_SEND_NEXT 1
 
@@ -87,17 +88,17 @@ input bool InpBackfillAoIniciar = true; // Reconstruir historico ao iniciar | Re
 input int InpCandlesBackfill = 3800; // Quantidade de candles do historico | Limite do backfill visual
 
 input group "Sinais e Filtros"
-input ENUM_BB_SIGNAL_MODE InpModoSinal = BB_SIGNAL_TOUCH_RSI_PATTERN; // Modo de entrada | Toque + RSI | Toque + Padrao | Toque + RSI + Padrao
-input int InpToleranciaProximidadeBandaPontos = 2; // Tolerancia de proximidade da banda | Aceita quase toque sem encostar exato, em pontos
-input int InpPenetracaoMinimaBandaPontos = 1; // Penetracao minima na banda | Exige invasao real da banda antes do sinal, em pontos
+input ENUM_BB_SIGNAL_MODE InpModoSinal = BB_SIGNAL_TOUCH_RSI_PATTERN; // Modo de entrada | Toque | Toque + RSI | Toque + Padrao | Toque + RSI + Padrao
+input int InpToleranciaProximidadeBandaPontos = 8; // Tolerancia de proximidade da banda | Aceita quase toque sem encostar exato, em pontos
+input int InpPenetracaoMinimaBandaPontos = 2; // Penetracao minima na banda | Exige invasao real da banda antes do sinal, em pontos
 input bool InpExigirFechamentoDentroBanda = true; // Exigir fechamento dentro da banda | So valida se o candle fechar do lado interno
-input int InpMemoriaToqueCandles = 3; // Memoria do toque | Quantos candles ainda podem aproveitar o ultimo toque
+input int InpMemoriaToqueCandles = 2; // Memoria do toque | Quantos candles ainda podem aproveitar o ultimo toque
 input bool InpAtivarCooldownEntreSinais = true; // Cooldown entre sinais | Evita sinais muito proximos no mesmo ativo
-input int InpMinutosEntreSinaisMesmoAtivo = 15; // Tempo minimo entre sinais do mesmo ativo | Espera em minutos
+input int InpMinutosEntreSinaisMesmoAtivo = 20; // Tempo minimo entre sinais do mesmo ativo | Espera em minutos
 input bool InpUsarFiltroRsi = true; // Usar filtro RSI | So libera compra na sobrevenda e venda na sobrecompra
-input int InpPeriodoRsi = 14; // Periodo do RSI | Quantidade de candles usada no calculo do RSI
-input double InpRsiSobrevendido = 20.0; // RSI de sobrevenda | Abaixo deste valor libera compras
-input double InpRsiSobrecomprado = 80.0; // RSI de sobrecompra | Acima deste valor libera vendas
+input int InpPeriodoRsi = 19; // Periodo do RSI | Quantidade de candles usada no calculo do RSI
+input double InpRsiSobrevendido = 28.0; // RSI de sobrevenda | Abaixo deste valor libera compras
+input double InpRsiSobrecomprado = 72.0; // RSI de sobrecompra | Acima deste valor libera vendas
 input bool InpUsarFiltroEma = true; // Usar filtro EMA de tendencia | Filtra entradas contra a direcao da tendencia
 input int InpPeriodoEmaLenta = 50; // Periodo da EMA lenta | EMA principal da tendencia
 input int InpLookbackTendencia = 40; // Candles para medir a inclinacao da tendencia | Lookback do filtro EMA
@@ -105,11 +106,11 @@ input int InpLookbackTendencia = 40; // Candles para medir a inclinacao da tende
 input group "Padroes Candlestick"
 input bool InpAtivarEngolfoAlta = true; // Usar Engolfo de Alta | Ativa este padrao de reversao compradora
 input bool InpAtivarEngolfoBaixa = true; // Usar Engolfo de Baixa | Ativa este padrao de reversao vendedora
-input bool InpAtivarHaramiAlta = true; // Usar Harami de Alta | Ativa este padrao de reversao compradora
-input bool InpAtivarHaramiBaixa = true; // Usar Harami de Baixa | Ativa este padrao de reversao vendedora
+input bool InpAtivarHaramiAlta = false; // Usar Harami de Alta | Ativa este padrao de reversao compradora
+input bool InpAtivarHaramiBaixa = false; // Usar Harami de Baixa | Ativa este padrao de reversao vendedora
 input bool InpAtivarMartelo = true; // Usar Martelo | Ativa este padrao de reversao compradora
 input bool InpAtivarEstrelaCadente = true; // Usar Estrela Cadente | Ativa este padrao de reversao vendedora
-input bool InpAtivarDoji = true; // Usar Doji | Ativa leitura de indecisao como padrao
+input bool InpAtivarDoji = false; // Usar Doji | Ativa leitura de indecisao como padrao
 input bool InpAtivarLinhaPerfurante = true; // Usar Linha Perfurante | Ativa este padrao comprador
 input bool InpAtivarNuvemNegra = true; // Usar Nuvem Negra | Ativa este padrao vendedor
 input bool InpAtivarEstrelaManha = true; // Usar Estrela da Manha | Ativa este padrao comprador
@@ -122,8 +123,10 @@ input double InpPavioOpostoMaxCorpo = 0.7; // Pavio oposto maximo | Percentual d
 input group "Ciclo e Pre-Close"
 input int InpToleranciaResultadoPontos = 0; // Tolerancia do resultado | Margem em pontos para considerar empate (draw)
 input int InpPreCloseSegundos = 5; // Pre-close | Segundos antes do fechamento da vela para antecipar o sinal
-input bool InpConfirmarCorProximaVela = false; // Confirmar pela cor da proxima vela | So envia se a vela seguinte fechar a favor
-input ENUM_BB_SKIP_LOSS_MODE InpModoSkipLoss = BB_SKIP_MODE_DISABLED; // Modo skip loss | Desativado | Pular 1 loss | Pular 2 losses seguidos
+input bool InpConfirmarCorProximaVela = true; // Confirmar pela cor da proxima vela | So envia se a vela seguinte fechar a favor
+input bool InpInvertSignalDirection = false; // Inverter sinal | Onde for compra gera venda e onde for venda gera compra
+input ENUM_BB_SKIP_LOSS_MODE InpModoSkipLoss = BB_SKIP_MODE_WAIT_1_LOSS; // Modo skip loss | Desativado | Pular 1 loss | Pular 2 losses seguidos
+input bool InpSalvarRelatorioBacktestTxt = true; // Salvar relatorio no backtest | Gera TXT com wins/losses por data e por ano no tester/files
 input bool InpBloquearSequenciaLoss = true; // Bloquear apos sequencia de losses | Pausa sinais depois de varias perdas
 input int InpQtdLossesBloqueio = 2; // Quantidade de losses para bloquear | Limite da sequencia de perdas
 input int InpQtdSinaisBloquear = 3; // Quantidade de sinais a bloquear | Proximos sinais ignorados apos o limite
@@ -157,43 +160,54 @@ string   g_pendingPattern = "";
 bool     g_pendingUseEntryBarOpen = false;
 int      g_consecutiveLosses = 0;
 int      g_blockRemainingSignals = 0;
-ENUM_BB_SIGNAL_MODE g_signalModeCurrent = BB_SIGNAL_TOUCH_RSI;
+ENUM_BB_SIGNAL_MODE g_signalModeCurrent = BB_SIGNAL_TOUCH_RSI_PATTERN;
 bool     g_enableBullishEngulfing = true;
 bool     g_enableBearishEngulfing = true;
-bool     g_enableHaramiAlta = true;
-bool     g_enableHaramiBaixa = true;
+bool     g_enableHaramiAlta = false;
+bool     g_enableHaramiBaixa = false;
 bool     g_enableHammer = true;
 bool     g_enableShootingStar = true;
-bool     g_enableDoji = true;
+bool     g_enableDoji = false;
 bool     g_enablePiercingLine = true;
 bool     g_enableDarkCloudCover = true;
 bool     g_enableMorningStar = true;
 bool     g_enableEveningStar = true;
-bool     g_useEmaTrendFilter = false;
+bool     g_useEmaTrendFilter = true;
 int      g_scoreWins = 0;
 int      g_scoreLosses = 0;
 int      g_scoreDraws = 0;
 int      g_scoreSignals = 0;
+string   g_backtestDateKeys[];
+int      g_backtestDateWins[];
+int      g_backtestDateLosses[];
+int      g_backtestDateDraws[];
+string   g_backtestYearKeys[];
+int      g_backtestYearWins[];
+int      g_backtestYearLosses[];
+int      g_backtestYearDraws[];
+datetime g_backtestFirstResultTs = 0;
+datetime g_backtestLastResultTs = 0;
 int      g_emaSlowPeriodCurrent = 50;
 int      g_trendSlopeLookbackCurrent = 30;
-ENUM_BB_FILTER_PRESET g_filterPresetCurrent = BB_FILTER_PRESET_M15;
-double   g_rsiOversoldCurrent = 20.0;
-double   g_rsiOverboughtCurrent = 80.0;
-int      g_rsiPeriodCurrent = 14;
-int      g_rsiPeriodM15Current = 14;
-double   g_rsiOversoldM15Current = 20.0;
-double   g_rsiOverboughtM15Current = 80.0;
-int      g_rsiPeriodM5Current = 14;
+ENUM_BB_FILTER_PRESET g_filterPresetCurrent = BB_FILTER_PRESET_M5;
+double   g_rsiOversoldCurrent = 28.0;
+double   g_rsiOverboughtCurrent = 72.0;
+int      g_rsiPeriodCurrent = 19;
+int      g_rsiPeriodM15Current = 19;
+double   g_rsiOversoldM15Current = 28.0;
+double   g_rsiOverboughtM15Current = 72.0;
+int      g_rsiPeriodM5Current = 19;
 double   g_rsiOversoldM5Current = 28.0;
 double   g_rsiOverboughtM5Current = 72.0;
-int      g_bandNearToleranceCurrent = 2;
-int      g_bandMinPenetrationCurrent = 1;
-int      g_bandNearToleranceM15Current = 2;
-int      g_bandMinPenetrationM15Current = 1;
-int      g_bandNearToleranceM5Current = 4;
-int      g_bandMinPenetrationM5Current = 0;
-bool     g_skipUntilLossEnabled = false;
-int      g_skipUntilLossMode = BB_SKIP_MODE_DISABLED;
+int      g_bandNearToleranceCurrent = 8;
+int      g_bandMinPenetrationCurrent = 2;
+int      g_bandNearToleranceM15Current = 8;
+int      g_bandMinPenetrationM15Current = 2;
+int      g_bandNearToleranceM5Current = 8;
+int      g_bandMinPenetrationM5Current = 2;
+bool     g_skipUntilLossEnabled = true;
+bool     g_invertSignalDirection = false;
+int      g_skipUntilLossMode = BB_SKIP_MODE_WAIT_1_LOSS;
 bool     g_skipPendingActive = false;
 bool     g_skipPendingSent = false;
 bool     g_skipPendingIsCall = false;
@@ -207,9 +221,10 @@ string   g_skipPendingPattern = "";
 string   g_skipLastResult = "";
 string   g_skipLastSymbol = "";
 bool     g_skipLastSent = false;
-bool     g_preCloseEnabled = false;
+bool     g_preCloseEnabled = true;
 bool     g_enableSignalCooldown = true;
 bool     g_nextCandleColorConfirmEnabled = false;
+bool     g_requireCloseInsideBand = true;
 bool     g_nextCandleColorPendingActive = false;
 bool     g_nextCandleColorPendingIsCall = false;
 double   g_nextCandleColorPendingBandPrice = 0.0;
@@ -363,24 +378,27 @@ int OnInit()
    g_signalModeCurrent = InpModoSinal;
    _LoadPatternTogglesFromInputs();
    g_useEmaTrendFilter = InpUsarFiltroEma;
+   g_invertSignalDirection = InpInvertSignalDirection;
     g_emaSlowPeriodCurrent = MathMax(2, InpPeriodoEmaLenta);
    g_trendSlopeLookbackCurrent = MathMax(1, InpLookbackTendencia);
    g_rsiPeriodM15Current = MathMax(2, InpPeriodoRsi);
    g_rsiOversoldM15Current = InpRsiSobrevendido;
    g_rsiOverboughtM15Current = InpRsiSobrecomprado;
    g_rsiPeriodM5Current = MathMax(2, InpPeriodoRsi);
-   g_rsiOversoldM5Current = 28.0;
-   g_rsiOverboughtM5Current = 72.0;
+   g_rsiOversoldM5Current = InpRsiSobrevendido;
+   g_rsiOverboughtM5Current = InpRsiSobrecomprado;
    g_bandNearToleranceM15Current = InpToleranciaProximidadeBandaPontos;
    g_bandMinPenetrationM15Current = InpPenetracaoMinimaBandaPontos;
-   g_bandNearToleranceM5Current = 4;
-   g_bandMinPenetrationM5Current = 0;
+   g_bandNearToleranceM5Current = InpToleranciaProximidadeBandaPontos;
+   g_bandMinPenetrationM5Current = InpPenetracaoMinimaBandaPontos;
    g_skipUntilLossMode = _NormalizeSkipLossMode((int)InpModoSkipLoss);
    g_skipUntilLossEnabled = _IsSkipLossEnabled();
-   g_preCloseEnabled = false;
+   // Com confirmacao da proxima vela, entrada antecipada fica OFF por padrao.
+   g_preCloseEnabled = !InpConfirmarCorProximaVela;
    g_enableSignalCooldown = InpAtivarCooldownEntreSinais;
    g_nextCandleColorConfirmEnabled = InpConfirmarCorProximaVela;
-   _ApplyFilterPreset(BB_FILTER_PRESET_M15);
+   g_requireCloseInsideBand = InpExigirFechamentoDentroBanda;
+   _ApplyFilterPreset(BB_FILTER_PRESET_M5);
    _LoadSharedSignalMode();
    _LoadSharedTrendFilterEnabled();
    _LoadSharedEmaPeriods();
@@ -390,9 +408,11 @@ int OnInit()
    _LoadSharedFilterPreset();
    _LoadSharedPatternToggles();
    _LoadSharedSkipUntilLossEnabled();
+   _LoadSharedInvertSignalDirection();
    _LoadSharedPreCloseEnabled();
    _LoadSharedSignalCooldownEnabled();
    _LoadSharedNextCandleColorConfirmEnabled();
+   _LoadSharedRequireCloseInsideBand();
    if(InpLogsDetalhados)
       Print("EA Bollinger Candles Bridge iniciado. fonte=", _ResolveSignalFonte(""), " tf=", _GetTimeframeString());
    _DeleteObjectsByPrefix("BB_SIG_");
@@ -410,6 +430,7 @@ int OnInit()
 
 void OnDeinit(const int reason)
 {
+   _WriteBacktestReportTxt();
    if(_UseMasterUiMode() && _CurrentMasterUiChartId() == ChartID())
       GlobalVariableDel(_SharedMasterUiChartKey());
    _DeleteBollingerVisuals();
@@ -434,6 +455,7 @@ void OnTick()
    if(_LoadSharedFilterPreset()) sharedConfigChanged = true;
    if(_LoadSharedPatternToggles()) sharedConfigChanged = true;
    if(_LoadSharedSkipUntilLossEnabled()) sharedConfigChanged = true;
+   if(_LoadSharedInvertSignalDirection()) sharedConfigChanged = true;
    if(_LoadSharedPreCloseEnabled()) sharedConfigChanged = true;
    if(_LoadSharedSignalCooldownEnabled()) sharedConfigChanged = true;
    if(_LoadSharedNextCandleColorConfirmEnabled()) sharedConfigChanged = true;
@@ -485,9 +507,11 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       if(_LoadSharedFilterPreset()) changed = true;
       if(_LoadSharedPatternToggles()) changed = true;
       if(_LoadSharedSkipUntilLossEnabled()) changed = true;
+      if(_LoadSharedInvertSignalDirection()) changed = true;
       if(_LoadSharedPreCloseEnabled()) changed = true;
       if(_LoadSharedSignalCooldownEnabled()) changed = true;
       if(_LoadSharedNextCandleColorConfirmEnabled()) changed = true;
+      if(_LoadSharedRequireCloseInsideBand()) changed = true;
       if(changed)
          _RebuildSignalVisuals();
       else
@@ -509,6 +533,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       return;
    }
 
+   if(sparam == "BB_UI_MODE_TOUCH_ONLY")
+   {
+      _SetSignalMode(BB_SIGNAL_TOUCH_ONLY, true);
+      return;
+   }
+
    if(sparam == "BB_UI_MODE_TOUCH_RSI_PATTERN")
    {
       _SetSignalMode(BB_SIGNAL_TOUCH_RSI_PATTERN, true);
@@ -524,6 +554,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    if(sparam == "BB_UI_TREND_TOGGLE")
    {
       _ToggleTrendFilter();
+      return;
+   }
+
+   if(sparam == "BB_UI_INVERT_SIGNAL_TOGGLE")
+   {
+      _ToggleInvertSignalDirection();
       return;
    }
 
@@ -554,6 +590,18 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    if(sparam == "BB_UI_FILTER_PRESET")
    {
       _ToggleFilterPreset();
+      return;
+   }
+
+   if(sparam == "BB_UI_FILTER_PRESET_M5")
+   {
+      _SetFilterPreset(BB_FILTER_PRESET_M5);
+      return;
+   }
+
+   if(sparam == "BB_UI_FILTER_PRESET_M15")
+   {
+      _SetFilterPreset(BB_FILTER_PRESET_M15);
       return;
    }
 
@@ -644,6 +692,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    if(sparam == "BB_UI_NEXT_CANDLE_COLOR_TOGGLE")
    {
       _ToggleNextCandleColorConfirm();
+      return;
+   }
+
+   if(sparam == "BB_UI_REQUIRE_CLOSE_IN_BAND_TOGGLE")
+   {
+      _ToggleRequireCloseInsideBand();
       return;
    }
 
@@ -841,14 +895,23 @@ void _RefreshChartUi()
 
    int x = InpUiPosicaoX;
    int y = InpUiPosicaoY;
+   bool touchOnly = (g_signalModeCurrent == BB_SIGNAL_TOUCH_ONLY);
    bool touchRsi = (g_signalModeCurrent == BB_SIGNAL_TOUCH_RSI);
    bool touchPattern = (g_signalModeCurrent == BB_SIGNAL_TOUCH_PATTERN);
    bool touchRsiPattern = (g_signalModeCurrent == BB_SIGNAL_TOUCH_RSI_PATTERN);
    _CreateUiLabel("BB_UI_TITLE", "Modo do sinal", x, y, clrWhite, 9);
+   _CreateUiButton("BB_UI_MODE_TOUCH_ONLY",
+      "Toque",
+      x,
+      y + 16,
+      InpUiLarguraBotao,
+      InpUiAlturaBotao,
+      (touchOnly ? clrDarkSlateBlue : C'45,45,45'),
+      clrWhite);
    _CreateUiButton("BB_UI_MODE_TOUCH_RSI",
       "Toque + RSI",
       x,
-      y + 16,
+      y + 16 + InpUiAlturaBotao + 4,
       InpUiLarguraBotao,
       InpUiAlturaBotao,
       (touchRsi ? clrDarkGreen : C'45,45,45'),
@@ -856,7 +919,7 @@ void _RefreshChartUi()
    _CreateUiButton("BB_UI_MODE_TOUCH_PATTERN",
       "Toque + Padrao",
       x,
-      y + 16 + InpUiAlturaBotao + 4,
+      y + 16 + (InpUiAlturaBotao + 4) * 2,
       InpUiLarguraBotao,
       InpUiAlturaBotao,
       (touchPattern ? clrDarkGoldenrod : C'45,45,45'),
@@ -864,18 +927,18 @@ void _RefreshChartUi()
    _CreateUiButton("BB_UI_MODE_TOUCH_RSI_PATTERN",
       "Toque + RSI + Padrao",
       x,
-      y + 16 + (InpUiAlturaBotao + 4) * 2,
+      y + 16 + (InpUiAlturaBotao + 4) * 3,
       InpUiLarguraBotao,
       InpUiAlturaBotao,
       (touchRsiPattern ? clrDarkBlue : C'45,45,45'),
       clrWhite);
    _CreateUiLabel("BB_UI_INFO",
-      (touchRsi ? "Modo atual: toque + RSI" : (touchPattern ? "Modo atual: toque + padrao" : "Modo atual: toque + RSI + padrao")),
+      (touchOnly ? "Modo atual: toque" : (touchRsi ? "Modo atual: toque + RSI" : (touchPattern ? "Modo atual: toque + padrao" : "Modo atual: toque + RSI + padrao"))),
       x,
-      y + 16 + (InpUiAlturaBotao + 4) * 3 + 2,
+      y + 16 + (InpUiAlturaBotao + 4) * 4 + 2,
       clrSilver,
       8);
-   int trendY = y + 16 + (InpUiAlturaBotao + 4) * 3 + 15;
+   int trendY = y + 16 + (InpUiAlturaBotao + 4) * 4 + 15;
    int trendW = MathMax(InpUiLarguraBotao + 90, 240);
    _CreateUiBox("BB_UI_TREND_BOX", x - 4, trendY - 2, trendW, 20, C'25,25,25', clrDimGray);
    _CreateUiButton("BB_UI_TREND_TOGGLE",
@@ -900,11 +963,27 @@ void _RefreshChartUi()
       8);
    _CreateUiButton("BB_UI_TREND_LOOKBACK_DEC", "-5", x + trendW + 6, trendY + 21, 50, 18, C'60,60,60', clrWhite);
    _CreateUiButton("BB_UI_TREND_LOOKBACK_INC", "+5", x + trendW + 64, trendY + 21, 50, 18, C'60,60,60', clrWhite);
-   _CreateUiButton("BB_UI_FILTER_PRESET",
-      "Preset ativo: " + _FilterPresetName(g_filterPresetCurrent),
+   _CreateUiButton("BB_UI_FILTER_PRESET_M5",
+      "Preset: M5",
       x,
       trendY + 44,
-      InpUiLarguraBotao + 24,
+      84,
+      20,
+      (g_filterPresetCurrent == BB_FILTER_PRESET_M5 ? clrDarkGreen : C'55,55,55'),
+      clrWhite);
+   _CreateUiButton("BB_UI_FILTER_PRESET_M15",
+      "Preset: M15",
+      x + 88,
+      trendY + 44,
+      88,
+      20,
+      (g_filterPresetCurrent == BB_FILTER_PRESET_M15 ? clrDarkGreen : C'55,55,55'),
+      clrWhite);
+   _CreateUiButton("BB_UI_FILTER_PRESET",
+      "Alternar preset",
+      x + 180,
+      trendY + 44,
+      102,
       20,
       C'55,55,55',
       clrWhite);
@@ -944,10 +1023,24 @@ void _RefreshChartUi()
    _CreateUiLabel("BB_UI_BAND_PEN_LABEL", "Penetr. minima: " + IntegerToString(g_bandMinPenetrationCurrent), x + 4, trendY + 170, clrWhite, 8);
    _CreateUiButton("BB_UI_BAND_PEN_DEC", "-1", x + InpUiLarguraBotao + 32, trendY + 167, 40, 18, C'60,60,60', clrWhite);
    _CreateUiButton("BB_UI_BAND_PEN_INC", "+1", x + InpUiLarguraBotao + 76, trendY + 167, 40, 18, C'60,60,60', clrWhite);
+   _CreateUiButton("BB_UI_REQUIRE_CLOSE_IN_BAND_TOGGLE",
+      (g_requireCloseInsideBand ? "Fecha dentro banda: ON" : "Fecha dentro banda: OFF"),
+      x,
+      trendY + 194,
+      InpUiLarguraBotao + 24,
+      20,
+      (g_requireCloseInsideBand ? clrDarkGreen : C'55,55,55'),
+      clrWhite);
+   _CreateUiLabel("BB_UI_REQUIRE_CLOSE_IN_BAND_INFO",
+      "Exige fechamento do candle pelo lado interno da Bollinger",
+      x + InpUiLarguraBotao + 32,
+      trendY + 197,
+      clrSilver,
+      8);
    _CreateUiButton("BB_UI_SKIP_CYCLE_TOGGLE",
       "Skip loss: " + _SkipLossModeText(g_skipUntilLossMode),
       x,
-      trendY + 194,
+      trendY + 218,
       InpUiLarguraBotao + 24,
       20,
       (_IsSkipLossEnabled() ? clrDarkGreen : C'55,55,55'),
@@ -963,7 +1056,7 @@ void _RefreshChartUi()
    _CreateUiButton("BB_UI_PRECLOSE_TOGGLE",
       (g_preCloseEnabled ? "Entrada antecip.: ON" : "Entrada antecip.: OFF"),
       x,
-      trendY + 218,
+      trendY + 242,
       InpUiLarguraBotao + 24,
       20,
       (g_preCloseEnabled ? clrDarkGreen : C'55,55,55'),
@@ -971,13 +1064,13 @@ void _RefreshChartUi()
    _CreateUiLabel("BB_UI_PRECLOSE_INFO",
       _PreCloseStatusText(),
       x + InpUiLarguraBotao + 32,
-      trendY + 221,
+      trendY + 245,
       clrSilver,
       8);
    _CreateUiButton("BB_UI_SIGNAL_COOLDOWN_TOGGLE",
       (g_enableSignalCooldown ? "Pausa entre sinais: ON" : "Pausa entre sinais: OFF"),
       x,
-      trendY + 242,
+      trendY + 266,
       InpUiLarguraBotao + 24,
       20,
       (g_enableSignalCooldown ? clrDarkGreen : C'55,55,55'),
@@ -985,13 +1078,13 @@ void _RefreshChartUi()
    _CreateUiLabel("BB_UI_SIGNAL_COOLDOWN_INFO",
       "Espera " + IntegerToString(MathMax(0, InpMinutosEntreSinaisMesmoAtivo)) + " min antes de repetir sinal no ativo",
       x + InpUiLarguraBotao + 32,
-      trendY + 245,
+      trendY + 269,
       clrSilver,
       8);
    _CreateUiButton("BB_UI_NEXT_CANDLE_COLOR_TOGGLE",
       (g_nextCandleColorConfirmEnabled ? "Confirmar prox. vela: ON" : "Confirmar prox. vela: OFF"),
       x,
-      trendY + 266,
+      trendY + 290,
       InpUiLarguraBotao + 24,
       20,
       (g_nextCandleColorConfirmEnabled ? clrDarkGreen : C'55,55,55'),
@@ -999,11 +1092,25 @@ void _RefreshChartUi()
    _CreateUiLabel("BB_UI_NEXT_CANDLE_COLOR_INFO",
       _NextCandleColorConfirmStatusText(),
       x + InpUiLarguraBotao + 32,
-      trendY + 269,
+      trendY + 293,
+      clrSilver,
+      8);
+   _CreateUiButton("BB_UI_INVERT_SIGNAL_TOGGLE",
+      (g_invertSignalDirection ? "Inverter sinal: ON" : "Inverter sinal: OFF"),
+      x,
+      trendY + 314,
+      InpUiLarguraBotao + 24,
+      20,
+      (g_invertSignalDirection ? clrDarkOrange : C'55,55,55'),
+      clrWhite);
+   _CreateUiLabel("BB_UI_INVERT_SIGNAL_INFO",
+      "Inverte o sinal, o historico, os placares e o painel",
+      x + InpUiLarguraBotao + 32,
+      trendY + 317,
       clrSilver,
       8);
 
-   int patternY = y + 16 + (InpUiAlturaBotao + 4) * 3 + 304;
+   int patternY = y + 16 + (InpUiAlturaBotao + 4) * 3 + 352;
    int patternW = MathMax(68, (InpUiLarguraBotao / 2) - 4);
    int gap = 4;
    _CreateUiLabel("BB_UI_PATTERNS_TITLE", "Padroes ligados", x, patternY, clrWhite, 9);
@@ -1131,6 +1238,7 @@ void _SetSignalMode(ENUM_BB_SIGNAL_MODE newMode, bool redraw)
 
 string _SignalModeName(ENUM_BB_SIGNAL_MODE mode)
 {
+   if(mode == BB_SIGNAL_TOUCH_ONLY) return("toque");
    if(mode == BB_SIGNAL_TOUCH_RSI) return("toque+rsi");
    if(mode == BB_SIGNAL_TOUCH_PATTERN) return("toque+padrao");
    return("toque+rsi+padrao");
@@ -1152,7 +1260,7 @@ bool _LoadSharedSignalMode()
    }
 
    int shared = (int)MathRound(GlobalVariableGet(key));
-   if(shared < (int)BB_SIGNAL_TOUCH_RSI || shared > (int)BB_SIGNAL_TOUCH_RSI_PATTERN)
+   if(shared < (int)BB_SIGNAL_TOUCH_ONLY || shared > (int)BB_SIGNAL_TOUCH_RSI_PATTERN)
       shared = (int)InpModoSinal;
    if(shared == current) return(false);
 
@@ -1173,7 +1281,8 @@ string _CurrentFilterConfigText()
           DoubleToString(g_rsiOverboughtCurrent, 0) +
           " | EMA: " + IntegerToString(g_emaSlowPeriodCurrent) +
           " | Quase toque: " + IntegerToString(g_bandNearToleranceCurrent) +
-          " | Penetr. minima: " + IntegerToString(g_bandMinPenetrationCurrent));
+          " | Penetr. minima: " + IntegerToString(g_bandMinPenetrationCurrent) +
+          " | Fecha dentro: " + string(g_requireCloseInsideBand ? "ON" : "OFF"));
 }
 
 double _ClampRsiOversoldValue(double value, double overboughtValue)
@@ -1305,7 +1414,7 @@ string _SkipCycleStatusLine1()
 string _SkipCycleStatusLine2()
 {
    if(!_IsSkipLossEnabled()) return("Estado: NORMAL");
-   return("Estado: " + _SkipCycleStateLabel(_GetSkipCycleState()));
+   return("Estado geral: " + _SkipCycleStateLabel(_GetSkipCycleState()));
 }
 
 color _SkipCycleStateColor()
@@ -1349,8 +1458,8 @@ string _SkipCycleStatusLine4()
       return("Em analise: " + _Symbol + " " + _GetTimeframeString() + " " +
              (g_pendingIsCall ? "CALL" : "PUT") + patt2 + " [sent]");
    }
-   if(_SharedSkipCyclePendingActive())
-      return("Em analise: outro grafico");
+   if(_SharedSkipCyclePendingActive() && !g_skipPendingActive)
+      return("Em analise: pendencia anterior deste ativo");
    return("Em analise: nenhum");
 }
 
@@ -1525,6 +1634,17 @@ void _ToggleTrendFilter()
    _BroadcastConfigRefresh();
 }
 
+void _ToggleInvertSignalDirection()
+{
+   g_invertSignalDirection = !g_invertSignalDirection;
+   GlobalVariableSet(_SharedInvertSignalDirectionKey(), (g_invertSignalDirection ? 1.0 : 0.0));
+   if(InpLogsDetalhados)
+      Print("UI: inversao de sinal = ", (g_invertSignalDirection ? "ON" : "OFF"));
+   _BumpGlobalScoreRevision();
+   _RebuildSignalVisuals();
+   _BroadcastConfigRefresh();
+}
+
 string _SharedTrendLookbackKey()
 {
    return("BB_CFG_TREND_LOOKBACK");
@@ -1580,14 +1700,31 @@ string _SharedSkipUntilLossEnabledKey()
    return("BB_CFG_SKIP_UNTIL_LOSS_ENABLED");
 }
 
+string _SharedInvertSignalDirectionKey()
+{
+   return("BB_CFG_INVERT_SIGNAL_DIRECTION");
+}
+
+string _SkipCycleSymbolTfSuffix()
+{
+   string sym = _Symbol;
+   StringToUpper(sym);
+   StringReplace(sym, ".", "_");
+   StringReplace(sym, "#", "_");
+   StringReplace(sym, " ", "_");
+   return(sym + "_" + _GetTimeframeString());
+}
+
+// Contador de losses compartilhado no placar geral (todos os ativos).
 string _SharedSkipCycleStateKey()
 {
    return("BB_SKIP_CYCLE_STATE");
 }
 
+// Avaliacao virtual apenas do ativo que gerou o sinal (nao trava outros graficos).
 string _SharedSkipCyclePendingKey()
 {
-   return("BB_SKIP_CYCLE_PENDING_UNTIL");
+   return("BB_SKIP_CYCLE_PENDING_UNTIL_" + _SkipCycleSymbolTfSuffix());
 }
 
 string _SharedPreCloseEnabledKey()
@@ -1603,6 +1740,11 @@ string _SharedSignalCooldownEnabledKey()
 string _SharedNextCandleColorConfirmEnabledKey()
 {
    return("BB_CFG_NEXT_CANDLE_COLOR_CONFIRM_ENABLED");
+}
+
+string _SharedRequireCloseInsideBandKey()
+{
+   return("BB_CFG_REQUIRE_CLOSE_IN_BAND");
 }
 
 bool _LoadSharedSingleRsiPreset(ENUM_BB_FILTER_PRESET preset, int &periodValue, double &oversoldValue, double &overboughtValue)
@@ -1806,6 +1948,22 @@ bool _LoadSharedSkipUntilLossEnabled()
    return(true);
 }
 
+bool _LoadSharedInvertSignalDirection()
+{
+   string key = _SharedInvertSignalDirectionKey();
+   bool current = g_invertSignalDirection;
+   if(!GlobalVariableCheck(key))
+   {
+      GlobalVariableSet(key, (current ? 1.0 : 0.0));
+      return(false);
+   }
+
+   bool shared = (MathRound(GlobalVariableGet(key)) != 0);
+   if(shared == current) return(false);
+   g_invertSignalDirection = shared;
+   return(true);
+}
+
 bool _LoadSharedPreCloseEnabled()
 {
    string key = _SharedPreCloseEnabledKey();
@@ -1853,6 +2011,22 @@ bool _LoadSharedNextCandleColorConfirmEnabled()
    g_nextCandleColorConfirmEnabled = shared;
    if(!g_nextCandleColorConfirmEnabled)
       _ClearNextCandleColorPending();
+   return(true);
+}
+
+bool _LoadSharedRequireCloseInsideBand()
+{
+   string key = _SharedRequireCloseInsideBandKey();
+   bool current = g_requireCloseInsideBand;
+   if(!GlobalVariableCheck(key))
+   {
+      GlobalVariableSet(key, (current ? 1.0 : 0.0));
+      return(false);
+   }
+
+   bool shared = (MathRound(GlobalVariableGet(key)) != 0);
+   if(shared == current) return(false);
+   g_requireCloseInsideBand = shared;
    return(true);
 }
 
@@ -1916,14 +2090,32 @@ void _StartSkipCyclePending(bool sent, bool isCall, double entryPrice, datetime 
    GlobalVariableSet(_SharedSkipCyclePendingKey(), double(activeUntil));
 }
 
-void _ToggleFilterPreset()
+void _SetFilterPreset(ENUM_BB_FILTER_PRESET preset)
 {
-   ENUM_BB_FILTER_PRESET nextPreset = (g_filterPresetCurrent == BB_FILTER_PRESET_M15 ? BB_FILTER_PRESET_M5 : BB_FILTER_PRESET_M15);
+   ENUM_BB_FILTER_PRESET nextPreset = (preset == BB_FILTER_PRESET_M15 ? BB_FILTER_PRESET_M15 : BB_FILTER_PRESET_M5);
+   if(g_filterPresetCurrent == nextPreset) return;
    _ApplyFilterPreset(nextPreset);
    GlobalVariableSet(_SharedFilterPresetKey(), (double)g_filterPresetCurrent);
    if(InpLogsDetalhados)
       Print("UI: preset de filtros = ", _FilterPresetName(g_filterPresetCurrent),
             " | ", _CurrentFilterConfigText());
+   _BumpGlobalScoreRevision();
+   _RebuildSignalVisuals();
+   _BroadcastConfigRefresh();
+}
+
+void _ToggleFilterPreset()
+{
+   ENUM_BB_FILTER_PRESET nextPreset = (g_filterPresetCurrent == BB_FILTER_PRESET_M15 ? BB_FILTER_PRESET_M5 : BB_FILTER_PRESET_M15);
+   _SetFilterPreset(nextPreset);
+}
+
+void _ToggleRequireCloseInsideBand()
+{
+   g_requireCloseInsideBand = !g_requireCloseInsideBand;
+   GlobalVariableSet(_SharedRequireCloseInsideBandKey(), (g_requireCloseInsideBand ? 1.0 : 0.0));
+   if(InpLogsDetalhados)
+      Print("UI: fechamento dentro da banda = ", (g_requireCloseInsideBand ? "ON" : "OFF"));
    _BumpGlobalScoreRevision();
    _RebuildSignalVisuals();
    _BroadcastConfigRefresh();
@@ -1936,6 +2128,9 @@ void _ResetUiDefaults()
 
    g_useEmaTrendFilter = InpUsarFiltroEma;
    GlobalVariableSet(_SharedTrendFilterEnabledKey(), (g_useEmaTrendFilter ? 1.0 : 0.0));
+
+   g_invertSignalDirection = InpInvertSignalDirection;
+   GlobalVariableSet(_SharedInvertSignalDirectionKey(), (g_invertSignalDirection ? 1.0 : 0.0));
 
    g_emaSlowPeriodCurrent = MathMax(2, InpPeriodoEmaLenta);
    GlobalVariableSet(_SharedEmaSlowPeriodKey(), g_emaSlowPeriodCurrent);
@@ -1950,8 +2145,8 @@ void _ResetUiDefaults()
    g_rsiOversoldM15Current = InpRsiSobrevendido;
    g_rsiOverboughtM15Current = InpRsiSobrecomprado;
    g_rsiPeriodM5Current = MathMax(2, InpPeriodoRsi);
-   g_rsiOversoldM5Current = 28.0;
-   g_rsiOverboughtM5Current = 72.0;
+   g_rsiOversoldM5Current = InpRsiSobrevendido;
+   g_rsiOverboughtM5Current = InpRsiSobrecomprado;
    GlobalVariableSet(_SharedRsiPeriodKey(BB_FILTER_PRESET_M15), g_rsiPeriodM15Current);
    GlobalVariableSet(_SharedRsiOversoldKey(BB_FILTER_PRESET_M15), g_rsiOversoldM15Current);
    GlobalVariableSet(_SharedRsiOverboughtKey(BB_FILTER_PRESET_M15), g_rsiOverboughtM15Current);
@@ -1961,14 +2156,14 @@ void _ResetUiDefaults()
 
    g_bandNearToleranceM15Current = InpToleranciaProximidadeBandaPontos;
    g_bandMinPenetrationM15Current = InpPenetracaoMinimaBandaPontos;
-   g_bandNearToleranceM5Current = 4;
-   g_bandMinPenetrationM5Current = 0;
+   g_bandNearToleranceM5Current = InpToleranciaProximidadeBandaPontos;
+   g_bandMinPenetrationM5Current = InpPenetracaoMinimaBandaPontos;
    GlobalVariableSet(_SharedBandNearToleranceKey(BB_FILTER_PRESET_M15), g_bandNearToleranceM15Current);
    GlobalVariableSet(_SharedBandPenetrationKey(BB_FILTER_PRESET_M15), g_bandMinPenetrationM15Current);
    GlobalVariableSet(_SharedBandNearToleranceKey(BB_FILTER_PRESET_M5), g_bandNearToleranceM5Current);
    GlobalVariableSet(_SharedBandPenetrationKey(BB_FILTER_PRESET_M5), g_bandMinPenetrationM5Current);
 
-   g_filterPresetCurrent = BB_FILTER_PRESET_M15;
+   g_filterPresetCurrent = BB_FILTER_PRESET_M5;
    GlobalVariableSet(_SharedFilterPresetKey(), (double)g_filterPresetCurrent);
    _ApplyFilterPreset(g_filterPresetCurrent);
 
@@ -1979,8 +2174,8 @@ void _ResetUiDefaults()
    _ClearSharedSkipCyclePending();
    _ClearLocalSkipCyclePending();
 
-   g_preCloseEnabled = false;
-   GlobalVariableSet(_SharedPreCloseEnabledKey(), 0.0);
+   g_preCloseEnabled = !InpConfirmarCorProximaVela;
+   GlobalVariableSet(_SharedPreCloseEnabledKey(), (g_preCloseEnabled ? 1.0 : 0.0));
 
    g_enableSignalCooldown = InpAtivarCooldownEntreSinais;
    GlobalVariableSet(_SharedSignalCooldownEnabledKey(), (g_enableSignalCooldown ? 1.0 : 0.0));
@@ -1988,6 +2183,9 @@ void _ResetUiDefaults()
    g_nextCandleColorConfirmEnabled = InpConfirmarCorProximaVela;
    GlobalVariableSet(_SharedNextCandleColorConfirmEnabledKey(), (g_nextCandleColorConfirmEnabled ? 1.0 : 0.0));
    _ClearNextCandleColorPending();
+
+   g_requireCloseInsideBand = InpExigirFechamentoDentroBanda;
+   GlobalVariableSet(_SharedRequireCloseInsideBandKey(), (g_requireCloseInsideBand ? 1.0 : 0.0));
 
    if(InpLogsDetalhados)
       Print("UI: configuracoes padrao restauradas | modo=", _SignalModeName(g_signalModeCurrent),
@@ -2344,6 +2542,7 @@ void _RenderLocalScoreUi(int x, int scoreY)
 void _DeleteMainControlUi()
 {
    ObjectDelete(0, "BB_UI_TITLE");
+   ObjectDelete(0, "BB_UI_MODE_TOUCH_ONLY");
    ObjectDelete(0, "BB_UI_MODE_TOUCH_RSI");
    ObjectDelete(0, "BB_UI_MODE_TOUCH_PATTERN");
    ObjectDelete(0, "BB_UI_MODE_TOUCH_RSI_PATTERN");
@@ -2355,6 +2554,8 @@ void _DeleteMainControlUi()
    ObjectDelete(0, "BB_UI_TREND_LOOKBACK_DEC");
    ObjectDelete(0, "BB_UI_TREND_LOOKBACK_INC");
    ObjectDelete(0, "BB_UI_FILTER_PRESET");
+   ObjectDelete(0, "BB_UI_FILTER_PRESET_M5");
+   ObjectDelete(0, "BB_UI_FILTER_PRESET_M15");
    ObjectDelete(0, "BB_UI_RESET_DEFAULTS");
    ObjectDelete(0, "BB_UI_FILTER_INFO");
    ObjectDelete(0, "BB_UI_RSI_ACTIVE_INFO");
@@ -2374,6 +2575,8 @@ void _DeleteMainControlUi()
    ObjectDelete(0, "BB_UI_BAND_PEN_LABEL");
    ObjectDelete(0, "BB_UI_BAND_PEN_DEC");
    ObjectDelete(0, "BB_UI_BAND_PEN_INC");
+   ObjectDelete(0, "BB_UI_REQUIRE_CLOSE_IN_BAND_TOGGLE");
+   ObjectDelete(0, "BB_UI_REQUIRE_CLOSE_IN_BAND_INFO");
    ObjectDelete(0, "BB_UI_SKIP_CYCLE_TOGGLE");
    ObjectDelete(0, "BB_UI_SKIP_STATUS_BOX");
    ObjectDelete(0, "BB_UI_SKIP_CYCLE_INFO");
@@ -2407,6 +2610,16 @@ void _ResetLocalScores()
    g_scoreLosses = 0;
    g_scoreDraws = 0;
    g_scoreSignals = 0;
+   ArrayResize(g_backtestDateKeys, 0);
+   ArrayResize(g_backtestDateWins, 0);
+   ArrayResize(g_backtestDateLosses, 0);
+   ArrayResize(g_backtestDateDraws, 0);
+   ArrayResize(g_backtestYearKeys, 0);
+   ArrayResize(g_backtestYearWins, 0);
+   ArrayResize(g_backtestYearLosses, 0);
+   ArrayResize(g_backtestYearDraws, 0);
+   g_backtestFirstResultTs = 0;
+   g_backtestLastResultTs = 0;
    for(int i = 0; i < BB_PATTERN_SCORE_COUNT; i++)
    {
       g_patternWins[i] = 0;
@@ -2416,9 +2629,154 @@ void _ResetLocalScores()
    }
 }
 
+bool _ShouldWriteBacktestReport()
+{
+   return(IsTesting() && InpSalvarRelatorioBacktestTxt);
+}
+
+void _BacktestAccumulateBucket(string &keys[], int &wins[], int &losses[], int &draws[], string bucketKey, string resultNorm)
+{
+   if(StringLen(bucketKey) == 0) return;
+   int idx = ArraySize(keys);
+   for(int i = 0; i < idx; i++)
+   {
+      if(keys[i] == bucketKey)
+      {
+         idx = i;
+         break;
+      }
+   }
+   if(idx >= ArraySize(keys))
+   {
+      ArrayResize(keys, idx + 1);
+      ArrayResize(wins, idx + 1);
+      ArrayResize(losses, idx + 1);
+      ArrayResize(draws, idx + 1);
+      keys[idx] = bucketKey;
+      wins[idx] = 0;
+      losses[idx] = 0;
+      draws[idx] = 0;
+   }
+   if(resultNorm == "win") wins[idx]++;
+   else if(resultNorm == "loss") losses[idx]++;
+   else if(resultNorm == "draw") draws[idx]++;
+}
+
+void _BacktestRegisterResult(string resultValue, datetime resultTs)
+{
+   if(!_ShouldWriteBacktestReport()) return;
+   string resultNorm = _ToLower(StringTrimLeft(StringTrimRight(resultValue)));
+   if(resultNorm != "win" && resultNorm != "loss" && resultNorm != "draw") return;
+   if(resultTs <= 0) return;
+
+   if(g_backtestFirstResultTs <= 0 || resultTs < g_backtestFirstResultTs)
+      g_backtestFirstResultTs = resultTs;
+   if(resultTs > g_backtestLastResultTs)
+      g_backtestLastResultTs = resultTs;
+
+   string dateKey = TimeToString(resultTs, TIME_DATE);
+   string yearKey = IntegerToString(TimeYear(resultTs));
+   _BacktestAccumulateBucket(g_backtestDateKeys, g_backtestDateWins, g_backtestDateLosses, g_backtestDateDraws, dateKey, resultNorm);
+   _BacktestAccumulateBucket(g_backtestYearKeys, g_backtestYearWins, g_backtestYearLosses, g_backtestYearDraws, yearKey, resultNorm);
+}
+
+string _BacktestReportSafeName(string value)
+{
+   string out = value;
+   StringReplace(out, "/", "_");
+   StringReplace(out, "\\", "_");
+   StringReplace(out, ":", "_");
+   StringReplace(out, "*", "_");
+   StringReplace(out, "?", "_");
+   StringReplace(out, "\"", "_");
+   StringReplace(out, "<", "_");
+   StringReplace(out, ">", "_");
+   StringReplace(out, "|", "_");
+   StringReplace(out, " ", "_");
+   return(out);
+}
+
+string _BacktestReportFileName()
+{
+   string sym = _BacktestReportSafeName(_Symbol);
+   string tf = _BacktestReportSafeName(_GetTimeframeString());
+   string started = (g_backtestFirstResultTs > 0 ? TimeToString(g_backtestFirstResultTs, TIME_DATE) : "sem_dados");
+   started = _BacktestReportSafeName(started);
+   return("bb_backtest_report_" + sym + "_" + tf + "_" + started + ".txt");
+}
+
+void _WriteBacktestReportTxt()
+{
+   if(!_ShouldWriteBacktestReport()) return;
+   if(g_scoreSignals <= 0) return;
+
+   string fileName = _BacktestReportFileName();
+   int handle = FileOpen(fileName, FILE_WRITE | FILE_TXT | FILE_ANSI);
+   if(handle == INVALID_HANDLE)
+   {
+      Print("Backtest relatorio: falha ao abrir arquivo ", fileName, " erro=", IntegerToString(GetLastError()));
+      return;
+   }
+
+   string firstDate = (g_backtestFirstResultTs > 0 ? TimeToString(g_backtestFirstResultTs, TIME_DATE) : "-");
+   string lastDate = (g_backtestLastResultTs > 0 ? TimeToString(g_backtestLastResultTs, TIME_DATE) : "-");
+   FileWrite(handle, "RELATORIO DE BACKTEST - BOLLINGER CANDLES BRIDGE");
+   FileWrite(handle, "Ativo: " + _Symbol);
+   FileWrite(handle, "Timeframe: " + _GetTimeframeString());
+   FileWrite(handle, "Fonte: " + _ResolveSignalFonte(""));
+   FileWrite(handle, "Modo do sinal: " + _SignalModeName(g_signalModeCurrent));
+   FileWrite(handle, "Inverter sinal: " + string(g_invertSignalDirection ? "ON" : "OFF"));
+   FileWrite(handle, "Skip loss: " + _SkipLossModeText(g_skipUntilLossMode));
+   FileWrite(handle, "Periodo analisado: " + firstDate + " ate " + lastDate);
+   FileWrite(handle, "");
+   FileWrite(handle, "RESUMO GERAL");
+   FileWrite(handle, "Wins: " + IntegerToString(g_scoreWins));
+   FileWrite(handle, "Losses: " + IntegerToString(g_scoreLosses));
+   FileWrite(handle, "Draws: " + IntegerToString(g_scoreDraws));
+   FileWrite(handle, "Sinais: " + IntegerToString(g_scoreSignals));
+   FileWrite(handle, "Assertividade: " + _HitRateText(g_scoreWins, g_scoreLosses));
+   FileWrite(handle, "");
+   FileWrite(handle, "POR ANO");
+   FileWrite(handle, "Ano | Ativo | Wins | Losses | Draws | Sinais | Hit");
+   for(int y = 0; y < ArraySize(g_backtestYearKeys); y++)
+   {
+      int yearSignals = g_backtestYearWins[y] + g_backtestYearLosses[y] + g_backtestYearDraws[y];
+      FileWrite(
+         handle,
+         g_backtestYearKeys[y] +
+         " | " + _Symbol +
+         " | " + IntegerToString(g_backtestYearWins[y]) +
+         " | " + IntegerToString(g_backtestYearLosses[y]) +
+         " | " + IntegerToString(g_backtestYearDraws[y]) +
+         " | " + IntegerToString(yearSignals) +
+         " | " + _HitRateText(g_backtestYearWins[y], g_backtestYearLosses[y])
+      );
+   }
+   FileWrite(handle, "");
+   FileWrite(handle, "POR DATA");
+   FileWrite(handle, "Data | Ativo | Wins | Losses | Draws | Sinais | Hit");
+   for(int d = 0; d < ArraySize(g_backtestDateKeys); d++)
+   {
+      int daySignals = g_backtestDateWins[d] + g_backtestDateLosses[d] + g_backtestDateDraws[d];
+      FileWrite(
+         handle,
+         g_backtestDateKeys[d] +
+         " | " + _Symbol +
+         " | " + IntegerToString(g_backtestDateWins[d]) +
+         " | " + IntegerToString(g_backtestDateLosses[d]) +
+         " | " + IntegerToString(g_backtestDateDraws[d]) +
+         " | " + IntegerToString(daySignals) +
+         " | " + _HitRateText(g_backtestDateWins[d], g_backtestDateLosses[d])
+      );
+   }
+   FileClose(handle);
+   Print("Backtest relatorio salvo em tester/files: ", fileName);
+}
+
 int _PatternScoreIndex(string pattern)
 {
    string p = _ToLower(StringTrimLeft(StringTrimRight(pattern)));
+   if(p == "touch") return(12);
    if(p == "bullish_engulfing") return(0);
    if(p == "bearish_engulfing") return(1);
    if(p == "hammer") return(2);
@@ -2436,6 +2794,7 @@ int _PatternScoreIndex(string pattern)
 
 string _PatternScoreLabel(int patternIndex)
 {
+   if(patternIndex == 12) return("Toque");
    if(patternIndex == 0) return("Engolfo alta");
    if(patternIndex == 1) return("Engolfo baixa");
    if(patternIndex == 2) return("Martelo");
@@ -2475,7 +2834,7 @@ void _ApplyResultToPatternScores(string pattern, string resultValue)
    else g_patternDraws[patternIndex]++;
 }
 
-void _ApplyResultToLocalScores(string resultValue, string pattern)
+void _ApplyResultToLocalScores(string resultValue, string pattern, datetime resultTs = 0)
 {
    string resultNorm = _ToLower(StringTrimLeft(StringTrimRight(resultValue)));
    if(resultNorm != "win" && resultNorm != "loss" && resultNorm != "draw") return;
@@ -2483,7 +2842,22 @@ void _ApplyResultToLocalScores(string resultValue, string pattern)
    if(resultNorm == "win") g_scoreWins++;
    else if(resultNorm == "loss") g_scoreLosses++;
    else g_scoreDraws++;
+   _BacktestRegisterResult(resultNorm, resultTs);
    _ApplyResultToPatternScores(pattern, resultValue);
+}
+
+string _ApplyInversionToResult(string resultValue)
+{
+   string resultNorm = _ToLower(StringTrimLeft(StringTrimRight(resultValue)));
+   if(!g_invertSignalDirection) return(resultNorm);
+   if(resultNorm == "win") return("loss");
+   if(resultNorm == "loss") return("win");
+   return(resultNorm);
+}
+
+void _ApplyHistoricalResultToLocalScores(string resultValue, string pattern, datetime resultTs = 0)
+{
+   _ApplyResultToLocalScores(_ApplyInversionToResult(resultValue), pattern, resultTs);
 }
 
 string _ScoreLine1(int wins, int losses)
@@ -2769,9 +3143,19 @@ void _DrawNextCandleColorFlow(string direction,
                               datetime entryBarTime,
                               double entryAnchorPrice)
 {
-   _DrawPatternStageLabel("BB_PAT_PATTERN_", direction, _PatternShortLabel(pattern), patternBarTime, patternAnchorPrice, _PatternColor(pattern, direction), 0);
-   _DrawNextCandleColorConfirmationLabel(direction, confirmationBarTime, confirmationAnchorPrice);
-   _DrawSignalArrow(direction, entryBarTime, entryAnchorPrice);
+   string dir = _ResolveOperationalDirection(direction);
+   int patternShift = iBarShift(_Symbol, _Period, patternBarTime, true);
+   if(patternShift >= 0 && patternShift < Bars)
+      patternAnchorPrice = (dir == "call" ? Low[patternShift] : High[patternShift]);
+   int confirmShift = iBarShift(_Symbol, _Period, confirmationBarTime, true);
+   if(confirmShift >= 0 && confirmShift < Bars)
+      confirmationAnchorPrice = (dir == "call" ? Low[confirmShift] : High[confirmShift]);
+   int entryShift = iBarShift(_Symbol, _Period, entryBarTime, true);
+   if(entryShift >= 0 && entryShift < Bars)
+      entryAnchorPrice = (dir == "call" ? Low[entryShift] : High[entryShift]);
+   _DrawPatternStageLabel("BB_PAT_PATTERN_", dir, _PatternShortLabel(pattern), patternBarTime, patternAnchorPrice, _PatternColor(pattern, dir), 0);
+   _DrawNextCandleColorConfirmationLabel(dir, confirmationBarTime, confirmationAnchorPrice);
+   _DrawSignalArrow(dir, entryBarTime, entryAnchorPrice);
 }
 
 void _DrawTouchMarker(bool isLowerBand, datetime barTime, double anchorPrice)
@@ -2892,14 +3276,14 @@ bool _AcceptHistoricalSignalByCooldown(datetime signalBarTime, datetime &lastAcc
 bool _HandleSkipCycleCandidate(string direction, string pattern, double bandPrice, datetime touchBarTime, datetime signalBarTime)
 {
    if(!g_skipUntilLossEnabled) return(false);
-   if(_SharedSkipCyclePendingActive())
+   if(g_skipPendingActive)
    {
       if(InpLogsDetalhados)
          Print("Skip loss: sinal ignorado durante avaliacao pendente. sym=", _Symbol, " dir=", direction, " pattern=", pattern);
       return(true);
    }
 
-   string dir = _NormalizeDirection(direction);
+   string dir = _ResolveOperationalDirection(direction);
    if(!_CanEmitLiveSignal(signalBarTime, dir, pattern))
       return(true);
    string tf = _GetTimeframeString();
@@ -3055,7 +3439,7 @@ bool _TriggerSignalAdvanced(string direction,
                             bool drawDefaultVisuals)
 {
    string tf = _GetTimeframeString();
-   string dir = _NormalizeDirection(direction);
+   string dir = _ResolveOperationalDirection(direction);
    if(!_CanEmitLiveSignal(signalBarTime, dir, pattern))
       return(false);
    string fonte = _ResolveSignalFonte("");
@@ -3069,6 +3453,9 @@ bool _TriggerSignalAdvanced(string direction,
 
    if(drawDefaultVisuals)
    {
+      int signalShift = iBarShift(_Symbol, _Period, signalBarTime, true);
+      if(signalShift >= 0 && signalShift < Bars)
+         signalAnchorPrice = (dir == "call" ? Low[signalShift] : High[signalShift]);
       _DrawSignalArrow(dir, signalBarTime, signalAnchorPrice);
       _DrawPatternLabel(dir, pattern, signalBarTime, signalAnchorPrice);
    }
@@ -3099,7 +3486,7 @@ bool _TryPreCloseSignal()
    if(!g_preCloseEnabled) return(false);
    if(g_nextCandleColorConfirmEnabled) return(false);
    if(g_pendingActive) return(false);
-   if(g_skipUntilLossEnabled && _SharedSkipCyclePendingActive()) return(false);
+   if(g_skipUntilLossEnabled && g_skipPendingActive) return(false);
    if(Bars < MathMax(10, InpPeriodoBandas + 5)) return(false);
 
    int tfSeconds = _CurrentTfSeconds();
@@ -3117,17 +3504,18 @@ bool _TryPreCloseSignal()
 
    bool touchedLower = _TouchesLowerBand(0, lowerBand);
    bool touchedUpper = _TouchesUpperBand(0, upperBand);
-   if(_UseTouchRsiOnlyMode())
+   if(_UseTouchOnlyMode() || _UseTouchRsiOnlyMode())
    {
+      string touchPattern = (_UseTouchOnlyMode() ? "touch" : "rsi");
       if(touchedLower && _TrendAllowsDirection("call", 0) && _AllowsDirectionForMode("call", 0))
       {
          datetime nextBarTime = currentBarTime + tfSeconds;
-         return(_TriggerSignalAdvanced("call", "rsi", lowerBand, currentBarTime, currentBarTime, Low[0], nextBarTime, true, true));
+         return(_TriggerSignalAdvanced("call", touchPattern, lowerBand, currentBarTime, currentBarTime, Low[0], nextBarTime, true, true));
       }
       if(touchedUpper && _TrendAllowsDirection("put", 0) && _AllowsDirectionForMode("put", 0))
       {
          datetime nextBarTime2 = currentBarTime + tfSeconds;
-         return(_TriggerSignalAdvanced("put", "rsi", upperBand, currentBarTime, currentBarTime, High[0], nextBarTime2, true, true));
+         return(_TriggerSignalAdvanced("put", touchPattern, upperBand, currentBarTime, currentBarTime, High[0], nextBarTime2, true, true));
       }
       return(false);
    }
@@ -3235,30 +3623,31 @@ void _OnNewClosedBar()
    }
 
    if(g_pendingActive) return;
-   if(g_skipUntilLossEnabled && _SharedSkipCyclePendingActive()) return;
+   if(g_skipUntilLossEnabled && g_skipPendingActive) return;
 
-   if(_UseTouchRsiOnlyMode())
+   if(_UseTouchOnlyMode() || _UseTouchRsiOnlyMode())
    {
+      string touchPattern = (_UseTouchOnlyMode() ? "touch" : "rsi");
       if(touchedLower && _TrendAllowsDirection("call", shift) && _AllowsDirectionForMode("call", shift))
       {
          if(g_nextCandleColorConfirmEnabled)
          {
-            _StartNextCandleColorPending("call", "rsi", lowerBand, Time[shift], Time[shift], Low[shift]);
+            _StartNextCandleColorPending("call", touchPattern, lowerBand, Time[shift], Time[shift], Low[shift]);
             g_lowerTouchActive = false;
             g_lowerTouchBarsLeft = 0;
             return;
          }
          if(g_skipUntilLossEnabled)
          {
-            if(_HandleSkipCycleCandidate("call", "rsi", lowerBand, Time[shift], Time[shift]))
+            if(_HandleSkipCycleCandidate("call", touchPattern, lowerBand, Time[shift], Time[shift]))
             {
                g_lowerTouchActive = false;
                g_lowerTouchBarsLeft = 0;
                return;
             }
          }
-         if(_ConsumeBlockedSignal("call", "rsi")) return;
-         _TriggerSignal("call", "rsi", lowerBand, Time[shift]);
+         if(_ConsumeBlockedSignal("call", touchPattern)) return;
+         _TriggerSignal("call", touchPattern, lowerBand, Time[shift]);
          g_lowerTouchActive = false;
          g_lowerTouchBarsLeft = 0;
          return;
@@ -3268,22 +3657,22 @@ void _OnNewClosedBar()
       {
          if(g_nextCandleColorConfirmEnabled)
          {
-            _StartNextCandleColorPending("put", "rsi", upperBand, Time[shift], Time[shift], High[shift]);
+            _StartNextCandleColorPending("put", touchPattern, upperBand, Time[shift], Time[shift], High[shift]);
             g_upperTouchActive = false;
             g_upperTouchBarsLeft = 0;
             return;
          }
          if(g_skipUntilLossEnabled)
          {
-            if(_HandleSkipCycleCandidate("put", "rsi", upperBand, Time[shift], Time[shift]))
+            if(_HandleSkipCycleCandidate("put", touchPattern, upperBand, Time[shift], Time[shift]))
             {
                g_upperTouchActive = false;
                g_upperTouchBarsLeft = 0;
                return;
             }
          }
-         if(_ConsumeBlockedSignal("put", "rsi")) return;
-         _TriggerSignal("put", "rsi", upperBand, Time[shift]);
+         if(_ConsumeBlockedSignal("put", touchPattern)) return;
+         _TriggerSignal("put", touchPattern, upperBand, Time[shift]);
          g_upperTouchActive = false;
          g_upperTouchBarsLeft = 0;
          return;
@@ -3376,7 +3765,7 @@ bool _TouchesLowerBand(int shift, double lowerBand)
    double close = Close[shift];
    if(low > (lowerBand + nearTol)) return(false);
    if(penetration > 0.0 && low > (lowerBand - penetration)) return(false);
-   if(InpExigirFechamentoDentroBanda && close < lowerBand) return(false);
+   if(g_requireCloseInsideBand && close < lowerBand) return(false);
    return(true);
 }
 
@@ -3388,7 +3777,7 @@ bool _TouchesUpperBand(int shift, double upperBand)
    double close = Close[shift];
    if(high < (upperBand - nearTol)) return(false);
    if(penetration > 0.0 && high < (upperBand + penetration)) return(false);
-   if(InpExigirFechamentoDentroBanda && close > upperBand) return(false);
+   if(g_requireCloseInsideBand && close > upperBand) return(false);
    return(true);
 }
 
@@ -3443,7 +3832,7 @@ void _BackfillHistoricalVisuals()
                         Time[shift - 1],
                         (histNextCandleConfirmIsCall ? Low[shift - 1] : High[shift - 1])
                      );
-                     _ApplyResultToLocalScores(histConfirmedResult, histNextCandleConfirmPattern);
+                     _ApplyHistoricalResultToLocalScores(histConfirmedResult, histNextCandleConfirmPattern, Time[shift - 1]);
                   }
                   histSkipCycleState = _SkipCycleNextStateFromResult(histConfirmedResult, histSkipCycleState);
                }
@@ -3465,7 +3854,7 @@ void _BackfillHistoricalVisuals()
                         (histNextCandleConfirmIsCall ? Low[shift - 1] : High[shift - 1])
                      );
                      _UpdateHistoricalLossBlockState(confirmDir, shift, histConsecutiveLosses, histBlockRemainingSignals);
-                     _ApplyResultToLocalScores(histConfirmedResult, histNextCandleConfirmPattern);
+                     _ApplyHistoricalResultToLocalScores(histConfirmedResult, histNextCandleConfirmPattern, Time[shift - 1]);
                   }
                }
             }
@@ -3510,15 +3899,16 @@ void _BackfillHistoricalVisuals()
       if(touchedLower)
       {
          _DrawTouchMarker(true, Time[shift], Low[shift]);
-         if(_UseTouchRsiOnlyMode() && _TrendAllowsDirection("call", shift) && _AllowsDirectionForMode("call", shift))
+      if((_UseTouchOnlyMode() || _UseTouchRsiOnlyMode()) && _TrendAllowsDirection("call", shift) && _AllowsDirectionForMode("call", shift))
          {
+         string touchPattern = (_UseTouchOnlyMode() ? "touch" : "rsi");
             if(g_nextCandleColorConfirmEnabled)
             {
                histNextCandleConfirmActive = true;
                histNextCandleConfirmIsCall = true;
                histNextCandleConfirmBandPrice = lowerBand;
                histNextCandleConfirmTouchBarTime = Time[shift];
-               histNextCandleConfirmPattern = "rsi";
+            histNextCandleConfirmPattern = touchPattern;
                histNextCandlePatternShift = shift;
                continue;
             }
@@ -3530,8 +3920,8 @@ void _BackfillHistoricalVisuals()
                   if(_ShouldSendSkipCycleSignal(histSkipCycleState) &&
                      _AcceptHistoricalSignalByCooldown(Time[shift], histLastAcceptedSignalTime))
                   {
-                     _DrawHistoricalSignal("call", "rsi", shift, lowerBand, Time[shift]);
-                     _ApplyResultToLocalScores(histResult, "rsi");
+                    _DrawHistoricalSignal("call", touchPattern, shift, lowerBand, Time[shift]);
+                    _ApplyHistoricalResultToLocalScores(histResult, touchPattern, Time[shift - 1]);
                   }
                   histSkipCycleState = _SkipCycleNextStateFromResult(histResult, histSkipCycleState);
                }
@@ -3541,9 +3931,9 @@ void _BackfillHistoricalVisuals()
                {
                   if(_AcceptHistoricalSignalByCooldown(Time[shift], histLastAcceptedSignalTime))
                   {
-                     _DrawHistoricalSignal("call", "rsi", shift, lowerBand, Time[shift]);
+                     _DrawHistoricalSignal("call", touchPattern, shift, lowerBand, Time[shift]);
                      _UpdateHistoricalLossBlockState("call", shift, histConsecutiveLosses, histBlockRemainingSignals);
-                     _ApplyResultToLocalScores(histResult, "rsi");
+                     _ApplyHistoricalResultToLocalScores(histResult, touchPattern, Time[shift - 1]);
                   }
                }
             }
@@ -3560,15 +3950,16 @@ void _BackfillHistoricalVisuals()
       if(touchedUpper)
       {
          _DrawTouchMarker(false, Time[shift], High[shift]);
-         if(_UseTouchRsiOnlyMode() && _TrendAllowsDirection("put", shift) && _AllowsDirectionForMode("put", shift))
+      if((_UseTouchOnlyMode() || _UseTouchRsiOnlyMode()) && _TrendAllowsDirection("put", shift) && _AllowsDirectionForMode("put", shift))
          {
+         string touchPattern = (_UseTouchOnlyMode() ? "touch" : "rsi");
             if(g_nextCandleColorConfirmEnabled)
             {
                histNextCandleConfirmActive = true;
                histNextCandleConfirmIsCall = false;
                histNextCandleConfirmBandPrice = upperBand;
                histNextCandleConfirmTouchBarTime = Time[shift];
-               histNextCandleConfirmPattern = "rsi";
+            histNextCandleConfirmPattern = touchPattern;
                histNextCandlePatternShift = shift;
                continue;
             }
@@ -3580,8 +3971,8 @@ void _BackfillHistoricalVisuals()
                   if(_ShouldSendSkipCycleSignal(histSkipCycleState) &&
                      _AcceptHistoricalSignalByCooldown(Time[shift], histLastAcceptedSignalTime))
                   {
-                     _DrawHistoricalSignal("put", "rsi", shift, upperBand, Time[shift]);
-                     _ApplyResultToLocalScores(histResult2, "rsi");
+                    _DrawHistoricalSignal("put", touchPattern, shift, upperBand, Time[shift]);
+                    _ApplyHistoricalResultToLocalScores(histResult2, touchPattern, Time[shift - 1]);
                   }
                   histSkipCycleState = _SkipCycleNextStateFromResult(histResult2, histSkipCycleState);
                }
@@ -3591,9 +3982,9 @@ void _BackfillHistoricalVisuals()
                {
                   if(_AcceptHistoricalSignalByCooldown(Time[shift], histLastAcceptedSignalTime))
                   {
-                     _DrawHistoricalSignal("put", "rsi", shift, upperBand, Time[shift]);
+                     _DrawHistoricalSignal("put", touchPattern, shift, upperBand, Time[shift]);
                      _UpdateHistoricalLossBlockState("put", shift, histConsecutiveLosses, histBlockRemainingSignals);
-                     _ApplyResultToLocalScores(histResult2, "rsi");
+                     _ApplyHistoricalResultToLocalScores(histResult2, touchPattern, Time[shift - 1]);
                   }
                }
             }
@@ -3607,7 +3998,7 @@ void _BackfillHistoricalVisuals()
          }
       }
 
-      if(_UseTouchRsiOnlyMode())
+      if(_UseTouchOnlyMode() || _UseTouchRsiOnlyMode())
          continue;
 
       string pattern = "";
@@ -3634,7 +4025,7 @@ void _BackfillHistoricalVisuals()
                   _AcceptHistoricalSignalByCooldown(Time[shift], histLastAcceptedSignalTime))
                {
                   _DrawHistoricalSignal("call", pattern, shift, lowerBandPrice, lowerTouchBarTime);
-                  _ApplyResultToLocalScores(histResult3, pattern);
+                  _ApplyHistoricalResultToLocalScores(histResult3, pattern, Time[shift - 1]);
                }
                histSkipCycleState = _SkipCycleNextStateFromResult(histResult3, histSkipCycleState);
             }
@@ -3646,7 +4037,7 @@ void _BackfillHistoricalVisuals()
                {
                   _DrawHistoricalSignal("call", pattern, shift, lowerBandPrice, lowerTouchBarTime);
                   _UpdateHistoricalLossBlockState("call", shift, histConsecutiveLosses, histBlockRemainingSignals);
-                  _ApplyResultToLocalScores(histResult3, pattern);
+                  _ApplyHistoricalResultToLocalScores(histResult3, pattern, Time[shift - 1]);
                }
             }
          }
@@ -3676,7 +4067,7 @@ void _BackfillHistoricalVisuals()
                   _AcceptHistoricalSignalByCooldown(Time[shift], histLastAcceptedSignalTime))
                {
                   _DrawHistoricalSignal("put", pattern, shift, upperBandPrice, upperTouchBarTime);
-                  _ApplyResultToLocalScores(histResult4, pattern);
+                  _ApplyHistoricalResultToLocalScores(histResult4, pattern, Time[shift - 1]);
                }
                histSkipCycleState = _SkipCycleNextStateFromResult(histResult4, histSkipCycleState);
             }
@@ -3688,7 +4079,7 @@ void _BackfillHistoricalVisuals()
                {
                   _DrawHistoricalSignal("put", pattern, shift, upperBandPrice, upperTouchBarTime);
                   _UpdateHistoricalLossBlockState("put", shift, histConsecutiveLosses, histBlockRemainingSignals);
-                  _ApplyResultToLocalScores(histResult4, pattern);
+                  _ApplyHistoricalResultToLocalScores(histResult4, pattern, Time[shift - 1]);
                }
             }
          }
@@ -3700,7 +4091,7 @@ void _BackfillHistoricalVisuals()
 
 void _DrawHistoricalSignal(string direction, string pattern, int shift, double bandPrice, datetime touchBarTime)
 {
-   string dir = _NormalizeDirection(direction);
+   string dir = _ResolveOperationalDirection(direction);
    if(dir == "unknown" || shift < 1 || shift >= Bars) return;
    _DrawSignalArrow(dir, Time[shift], (dir == "call" ? Low[shift] : High[shift]));
    _DrawPatternLabel(dir, pattern, Time[shift], (dir == "call" ? Low[shift] : High[shift]));
@@ -3708,7 +4099,12 @@ void _DrawHistoricalSignal(string direction, string pattern, int shift, double b
 
 bool _UseCandlePatternMode()
 {
-   return(g_signalModeCurrent != BB_SIGNAL_TOUCH_RSI);
+   return(g_signalModeCurrent == BB_SIGNAL_TOUCH_PATTERN || g_signalModeCurrent == BB_SIGNAL_TOUCH_RSI_PATTERN);
+}
+
+bool _UseTouchOnlyMode()
+{
+   return(g_signalModeCurrent == BB_SIGNAL_TOUCH_ONLY);
 }
 
 bool _UseTouchRsiOnlyMode()
@@ -3861,9 +4257,16 @@ void _UpdateHistoricalLossBlockState(string direction, int signalShift, int &con
 bool _RsiAllowsDirection(string direction, int shift)
 {
    if(!InpUsarFiltroRsi) return(true);
+   if(shift < 0 || shift >= Bars) return(false);
 
    int period = MathMax(2, g_rsiPeriodCurrent);
-   double rsi = iRSI(_Symbol, _Period, period, PRICE_CLOSE, shift);
+   datetime barTime = Time[shift];
+   if(barTime <= 0) return(false);
+
+   int rsiShift = iBarShift(_Symbol, PERIOD_M15, barTime, false);
+   if(rsiShift < 0) return(false);
+
+   double rsi = iRSI(_Symbol, PERIOD_M15, period, PRICE_CLOSE, rsiShift);
    if(rsi <= 0.0 || rsi > 100.0) return(false);
 
    string dir = _NormalizeDirection(direction);
@@ -4109,7 +4512,7 @@ double _LowerWick(int shift)
 
 void _TriggerSignal(string direction, string pattern, double bandPrice, datetime touchBarTime)
 {
-   string dir = _NormalizeDirection(direction);
+   string dir = _ResolveOperationalDirection(direction);
    _TriggerSignalAdvanced(direction,
                           pattern,
                           bandPrice,
@@ -4185,7 +4588,7 @@ bool _HasOpenScalperTrade()
 
 bool _TryOpenScalperTrade(string direction, string signalKey, string pattern)
 {
-   string dir = _NormalizeDirection(direction);
+   string dir = _ResolveOperationalDirection(direction);
    if(dir == "unknown")
       return(false);
 
@@ -4304,7 +4707,7 @@ void _ProcessPendingVirtualResult()
    g_skipLastResult = _ToUpper(resultValue);
    g_skipLastSymbol = _Symbol;
    g_skipLastSent = true;
-   _ApplyResultToLocalScores(resultValue, g_pendingPattern);
+   _ApplyResultToLocalScores(resultValue, g_pendingPattern, iTime(_Symbol, _Period, shift));
    _UpdateLossBlockState(resultValue);
    _SyncGlobalScoreboard();
    _RefreshChartUi();
@@ -4323,6 +4726,7 @@ void _ProcessPendingVirtualResult()
 
 bool _SendCloudExecuteSignal(string symbol, string direction, string timeframe, double bandPrice, string levelId, datetime signalTs, string signalKey, string pattern, datetime touchBarTime)
 {
+   if(IsTesting()) return(false);
    string sym = _NormalizeSymbol(symbol);
    string dir = _NormalizeDirection(direction);
    string tf = _NormalizeTf(timeframe);
@@ -4366,6 +4770,7 @@ bool _SendCloudExecuteSignal(string symbol, string direction, string timeframe, 
 
 bool _SendCloudSignalResult(string symbol, string direction, string timeframe, datetime signalTs, string signalKey, string resultValue, double profitEstimate, double closePrice, datetime resolvedTs, string fonte)
 {
+   if(IsTesting()) return(false);
    string sym = _NormalizeSymbol(symbol);
    string dir = _NormalizeDirection(direction);
    string tf = _NormalizeTf(timeframe);
@@ -4406,6 +4811,12 @@ bool _SendCloudSignalResult(string symbol, string direction, string timeframe, d
 
 bool _PostSignalJson(string json, string requestLabel, string &responseText, int &statusCode)
 {
+   if(IsTesting())
+   {
+      responseText = "backtest_mode";
+      statusCode = 0;
+      return(false);
+   }
    char data[];
    char result[];
    string result_headers;
@@ -4499,6 +4910,15 @@ string _NormalizeDirection(string direction)
    string d = _ToUpper(StringTrimLeft(StringTrimRight(direction)));
    if(d == "CALL" || d == "BUY" || d == "UP") return("call");
    if(d == "PUT" || d == "SELL" || d == "DOWN") return("put");
+   return("unknown");
+}
+
+string _ResolveOperationalDirection(string direction)
+{
+   string dir = _NormalizeDirection(direction);
+   if(!g_invertSignalDirection) return(dir);
+   if(dir == "call") return("put");
+   if(dir == "put") return("call");
    return("unknown");
 }
 

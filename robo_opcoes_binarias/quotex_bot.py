@@ -199,8 +199,8 @@ class QuotexGuiBot(IqOptionGuiBot):
         profile_norm = str(profile or "generic").strip().lower()
         if profile_norm in {"percent", "payout"}:
             stage_definitions = [
-                (["gray", "bright", "otsu"], (3.0, 4.5), (7, 8, 13)),
-                (["clahe", "bright_inv", "otsu_inv"], (6.0,), (7, 8, 13)),
+                (["gray", "bright", "otsu"], (3.0,), (7, 13)),
+                (["clahe", "bright_inv"], (4.5,), (7,)),
             ]
         elif profile_norm in {"pair", "name"}:
             fast_scales = (3.0, 4.5) if max(h_local, w_local) >= 60 else (4.0, 6.0)
@@ -241,7 +241,10 @@ class QuotexGuiBot(IqOptionGuiBot):
                     continue
                 for scale in scales:
                     try:
-                        resized = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+                        interp = cv2.INTER_CUBIC
+                        if profile_norm in {"percent", "payout"} and scale <= 3.2:
+                            interp = cv2.INTER_LINEAR
+                        resized = cv2.resize(img, None, fx=scale, fy=scale, interpolation=interp)
                     except Exception:
                         continue
                     try:
@@ -250,11 +253,18 @@ class QuotexGuiBot(IqOptionGuiBot):
                         pass
                     for psm in psms:
                         try:
+                            extra_cfg = ""
+                            if profile_norm in {"percent", "payout"}:
+                                extra_cfg = (
+                                    "-c classify_bln_numeric_mode=1 "
+                                    "-c tessedit_do_invert=0 "
+                                )
                             raw = pytesseract.image_to_string(
                                 resized,
                                 config=(
-                                    f"--psm {int(psm)} "
+                                    f"--oem 1 --psm {int(psm)} "
                                     f"-c tessedit_char_whitelist={safe_whitelist} "
+                                    f"{extra_cfg}"
                                     "-c preserve_interword_spaces=1"
                                 ),
                             )
@@ -510,41 +520,105 @@ class QuotexGuiBot(IqOptionGuiBot):
                 "min_payout": min_payout,
                 "accepted": False,
             }
+
+        def _normalize_percent_ocr(txt: str) -> str:
+            s = str(txt or "").upper().strip()
+            s = s.replace("O", "0").replace("Q", "0").replace("D", "0")
+            s = s.replace("I", "1").replace("L", "1").replace("|", "1")
+            s = s.replace("S", "5").replace("B", "8")
+            s = re.sub(r"\s+", " ", s)
+            return s
+
+        def _extract_best_payout(*texts: str) -> tuple[float | None, str, int]:
+            best_value: float | None = None
+            best_reason = "percent_not_found"
+            best_score = -1
+
+            def _register_candidate(candidate_text: str, explicit_percent: bool, origin: str) -> None:
+                nonlocal best_value, best_reason, best_score
+                digits = re.sub(r"\D+", "", str(candidate_text or ""))
+                raw_candidate = str(candidate_text or "").strip().replace(",", ".")
+                possibilities: list[tuple[float, str]] = []
+
+                try:
+                    if raw_candidate:
+                        possibilities.append((float(raw_candidate), origin))
+                except Exception:
+                    pass
+
+                if len(digits) >= 3:
+                    for trim_size in (1, 2):
+                        trimmed = digits[:-trim_size]
+                        if not trimmed:
+                            continue
+                        try:
+                            possibilities.append((float(trimmed), f"{origin}_trimmed_{digits}"))
+                        except Exception:
+                            pass
+
+                for parsed, parsed_reason in possibilities:
+                    if not (0.0 <= float(parsed) <= 100.0):
+                        continue
+                    score = 0
+                    if explicit_percent:
+                        score += 120
+                    if len(str(int(parsed))) == 2:
+                        score += 12
+                    if float(parsed) >= max(0.0, float(min_payout) - 8.0):
+                        score += 25
+                    if 70.0 <= float(parsed) <= 100.0:
+                        score += 10
+                    if float(parsed).is_integer():
+                        score += 4
+                    if score > best_score or (score == best_score and (best_value is None or float(parsed) > float(best_value))):
+                        best_value = float(parsed)
+                        best_reason = parsed_reason
+                        best_score = score
+
+            for idx, source in enumerate(texts, start=1):
+                normalized = _normalize_percent_ocr(str(source or ""))
+                if not normalized:
+                    continue
+                for candidate in re.findall(r"(\d{1,4}(?:[.,]\d+)?)\s*%", normalized):
+                    _register_candidate(candidate, True, f"ocr_percent_src{idx}")
+                for candidate in re.findall(r"\b(\d{1,4}(?:[.,]\d+)?)\b", normalized):
+                    _register_candidate(candidate, False, f"ocr_digits_src{idx}")
+
+            return best_value, best_reason, best_score
+
         text, raw = self._quotex_ocr_text(
             crop,
             whitelist="0123456789%., ",
-            psm_list=(6, 7, 8, 11, 13),
+            psm_list=(7, 13),
             profile="percent",
         )
-        payout = None
-        reason = "percent_not_found"
-        source_text = str(text or raw or "")
-        candidates = re.findall(r"(\d{1,4})(?:[.,]\d+)?\s*%", source_text)
-        for candidate in candidates:
+        payout, reason, score = _extract_best_payout(text, raw)
+
+        if payout is None or float(payout) < max(45.0, float(min_payout) - 10.0):
             try:
-                parsed = float(str(candidate).strip())
+                h_local, w_local = crop.shape[:2]
+                x0 = max(0, int(w_local * 0.02))
+                x1 = min(w_local, int(w_local * 0.98))
+                y0 = max(0, int(h_local * 0.08))
+                y1 = min(h_local, int(h_local * 0.92))
+                focused_crop = crop[y0:y1, x0:x1]
             except Exception:
-                continue
-            if 0.0 <= float(parsed) <= 100.0:
-                payout = float(parsed)
-                reason = "ocr_percent"
-                break
-            digits = re.sub(r"\D+", "", str(candidate))
-            if len(digits) >= 3:
-                for trim_size in (1, 2):
-                    trimmed = digits[:-trim_size]
-                    if not trimmed:
-                        continue
-                    try:
-                        parsed_trimmed = float(trimmed)
-                    except Exception:
-                        continue
-                    if 0.0 <= float(parsed_trimmed) <= 100.0:
-                        payout = float(parsed_trimmed)
-                        reason = f"ocr_percent_trimmed_{digits}"
-                        break
-            if payout is not None:
-                break
+                focused_crop = None
+            if focused_crop is not None and getattr(focused_crop, "size", 0) > 0:
+                text2, raw2 = self._quotex_ocr_text(
+                    focused_crop,
+                    whitelist="0123456789%., ",
+                    psm_list=(7, 13),
+                    profile="percent",
+                )
+                payout2, reason2, score2 = _extract_best_payout(text2, raw2)
+                if payout2 is not None and (score2 > score or (score2 == score and (payout is None or float(payout2) > float(payout)))):
+                    payout = payout2
+                    reason = reason2
+                    if str(text2 or "").strip():
+                        text = text2
+                    if str(raw2 or "").strip():
+                        raw = raw2
         return {
             "ok": payout is not None,
             "payout": payout,
@@ -774,11 +848,13 @@ class QuotexGuiBot(IqOptionGuiBot):
             logger.warning("QUOTEX: Campo de valor nao configurado (quotex_invest_click)")
             return float(stake_value)
 
-        if abs(float(stake_value) - round(float(stake_value))) < 0.001:
-            stake_text = str(int(round(float(stake_value))))
-        else:
-            stake_text = f"{float(stake_value):.2f}".rstrip("0").rstrip(".")
-        logger.info("QUOTEX: Definindo valor %.2f", stake_value)
+        stake_value_typed = max(1, int(float(stake_value)))
+        stake_text = str(stake_value_typed)
+        logger.info(
+            "QUOTEX: Definindo valor %.2f -> digitando inteiro %s",
+            stake_value,
+            stake_text,
+        )
         self._do_click(invest_click)
         time.sleep(0.08)
         self._do_click(invest_click)
@@ -803,7 +879,7 @@ class QuotexGuiBot(IqOptionGuiBot):
         except Exception:
             pass
         time.sleep(0.08)
-        return float(stake_value)
+        return float(stake_value_typed)
 
     def _format_expiry_input_text(self, seconds: int) -> str:
         safe_seconds = max(60, int(seconds or 0))
@@ -904,6 +980,33 @@ class QuotexGuiBot(IqOptionGuiBot):
         except Exception:
             return None
 
+        read_mode = self._history_result_read_mode(self._cfg.gui)
+        cv_hit = self._detect_history_value_cv(crop, x_start=0.45, y_start=0.10)
+        cv_result = str(cv_hit.get("result") or "").strip().lower()
+        if read_mode == "cv_only" or (read_mode == "cv_first" and cv_result in {"win", "loss"}):
+            out = {
+                "result": cv_result,
+                "text": "",
+                "raw_text": "",
+                "green_ratio": float(cv_hit.get("green_ratio") or 0.0),
+                "red_ratio": float(cv_hit.get("red_ratio") or 0.0),
+                "zero_like": False,
+                "detection_reason": str(cv_hit.get("detection_reason") or ""),
+                "method": "cv",
+            }
+            if cv_result in {"win", "loss"}:
+                logger.info(
+                    "QUOTEX histórico CV: result=%s reason=%s green_ratio=%.4f red_ratio=%.4f mode=%s",
+                    cv_result.upper(),
+                    str(cv_hit.get("detection_reason") or "-"),
+                    float(cv_hit.get("green_ratio") or 0.0),
+                    float(cv_hit.get("red_ratio") or 0.0),
+                    read_mode,
+                )
+                return out
+            if read_mode == "cv_only":
+                return out
+
         text, raw = self._quotex_ocr_text(
             crop,
             whitelist="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789$R.+-:/() ",
@@ -955,6 +1058,7 @@ class QuotexGuiBot(IqOptionGuiBot):
             "red_ratio": red_ratio,
             "zero_like": zero_like,
             "detection_reason": detection_reason,
+            "method": "ocr",
         }
 
     def _detect_visual_result(self, gui: GuiConfig) -> str | None:

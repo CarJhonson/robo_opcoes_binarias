@@ -1,0 +1,43 @@
+; Preset conservador M5 - Expert_BollingerCandles_Bridge_MT5
+; Carregar em: Inputs do EA -> Load -> BB_M5_Conservador.set
+; Objetivo: menos sinais, maior seletividade (tendencia + RSI apertado + padroes fortes + confirm next)
+
+InpSignalMode=2
+InpInvertSignalDirection=false
+InpFilterPreset=1
+InpBandNearTolerancePoints=8
+InpBandMinPenetrationPoints=2
+InpRequireCloseInsideBand=true
+InpTouchMemoryBars=2
+InpEnableSignalCooldown=true
+InpMinMinutesBetweenSignals=20
+InpUseRsiFilter=true
+InpRsiPeriod=19
+InpRsiOversold=28.0
+InpRsiOverbought=72.0
+InpUseEmaTrendFilter=true
+InpTrendFastEmaPeriod=21
+InpTrendSlowEmaPeriod=50
+InpTrendSlopeLookback=40
+InpTrendMinSeparationPoints=8.0
+InpEnableBullishEngulfing=true
+InpEnableBearishEngulfing=true
+InpEnableHaramiAlta=false
+InpEnableHaramiBaixa=false
+InpEnableHammer=true
+InpEnableShootingStar=true
+InpEnableDoji=false
+InpEnablePiercingLine=true
+InpEnableDarkCloudCover=true
+InpEnableMorningStar=true
+InpEnableEveningStar=true
+InpMinBodyPoints=8.0
+InpDojiMaxBodyPoints=3.0
+InpHammerShadowBodyRatio=2.0
+InpOppositeShadowMaxBodyRatio=0.20
+InpPreCloseLeadSeconds=5
+InpConfirmNextCandleColor=true
+InpEnableSkipUntilLossCycle=true
+InpEnableLossStreakBlock=true
+InpLossStreakThreshold=2
+InpBlockNextSignalsCount=3

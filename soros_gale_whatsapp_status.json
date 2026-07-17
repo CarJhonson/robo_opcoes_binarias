@@ -1,8 +1,8 @@
 {
-  "updated_at": "2026-06-22 08:16:10",
+  "updated_at": "2026-07-17 18:03:17",
   "status": "enviado",
-  "detail": "Mensagem enviada com sucesso",
-  "message": "ROBO SOROS GALE\nResultado: LOSS\nFechou: nivel 5/10 mao 1/2\nProximo nivel: nivel 6/10 mao 1/2\nSessao: prejuizo de $ 267.99\nProxima entrada: $ 12.66",
-  "sent_count": 2,
+  "detail": "sent=1 errors=0",
+  "message": "ROBO META EM DIAS \u2014 NOVO DIA (RELIGADO)\nDia 2/30\nMeta do dia: $ 23.59 (2.247%)\nOps planejadas: ate a meta\nBanca atual: $ 1050.00\nMeta total: $ 1050.00 / $ 2000.00 (5.0%)\nMao base: $ 9.74\nStatus: estrategia ligada e pronta para sinais.",
+  "sent_count": 1,
   "error_count": 0
 }

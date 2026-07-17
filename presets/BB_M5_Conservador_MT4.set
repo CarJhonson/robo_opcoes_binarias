@@ -1,0 +1,35 @@
+; Preset conservador M5 - Expert_BollingerCandles_Bridge (MT4)
+; Carregar em: Inputs do EA -> Load -> BB_M5_Conservador_MT4.set
+
+InpModoSinal=3
+InpToleranciaProximidadeBandaPontos=8
+InpPenetracaoMinimaBandaPontos=2
+InpExigirFechamentoDentroBanda=true
+InpMemoriaToqueCandles=2
+InpAtivarCooldownEntreSinais=true
+InpMinutosEntreSinaisMesmoAtivo=20
+InpUsarFiltroRsi=true
+InpPeriodoRsi=19
+InpRsiSobrevendido=28.0
+InpRsiSobrecomprado=72.0
+InpUsarFiltroEma=true
+InpPeriodoEmaLenta=50
+InpLookbackTendencia=40
+InpAtivarEngolfoAlta=true
+InpAtivarEngolfoBaixa=true
+InpAtivarHaramiAlta=false
+InpAtivarHaramiBaixa=false
+InpAtivarMartelo=true
+InpAtivarEstrelaCadente=true
+InpAtivarDoji=false
+InpAtivarLinhaPerfurante=true
+InpAtivarNuvemNegra=true
+InpAtivarEstrelaManha=true
+InpAtivarEstrelaNoite=true
+InpPreCloseSegundos=5
+InpConfirmarCorProximaVela=true
+InpInvertSignalDirection=false
+InpModoSkipLoss=1
+InpBloquearSequenciaLoss=true
+InpQtdLossesBloqueio=2
+InpQtdSinaisBloquear=3

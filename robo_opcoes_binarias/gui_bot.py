@@ -236,6 +236,14 @@ def request_emergency_stop() -> None:
     _EMERGENCY_STOP.set()
 
 
+def emergency_stop_requested() -> bool:
+    return bool(_EMERGENCY_STOP.is_set())
+
+
+def clear_emergency_stop() -> None:
+    _EMERGENCY_STOP.clear()
+
+
 class IqOptionGuiBot:
     def __init__(self, config: BotConfig, dry_run: bool = False, disable_alerts: bool = False):
         self._cfg = config
@@ -976,9 +984,11 @@ class IqOptionGuiBot:
                     )
         return out
 
-    def _update_strategy_after_result(self, result: str, stake_used: float | None = None) -> None:
+    def _update_strategy_after_result(
+        self, result: str, stake_used: float | None = None, *, is_gale: bool = False
+    ) -> None:
         """Atualiza o estado da estratégia após um resultado (win/loss)."""
-        _update_strategy_after_result(result, stake_used=stake_used)
+        _update_strategy_after_result(result, stake_used=stake_used, is_gale=is_gale)
 
     def _reset_strategy_after_unknown(self) -> None:
         """Reseta a proxima entrada para a mao base quando o resultado nao e confirmado."""
@@ -2144,6 +2154,9 @@ class IqOptionGuiBot:
                 return False
             
             # Se o status de OTC bate, vamos ser flexíveis com o nome (como solicitado pelo usuário)
+            if self._ocr_asset_symbols_match(want, current_name, current_name_raw):
+                logger.info("OK: Ativo confirmado (Fuzzy OCR): %s (OTC: %s)", current_name, is_current_otc)
+                return True
             # 1. Verifica se um está contido no outro
             if want in current_name or current_name in want:
                 logger.info("OK: Ativo confirmado (Contido): %s (OTC: %s)", current_name, is_current_otc)
@@ -2974,6 +2987,9 @@ class IqOptionGuiBot:
         for old, new in replacements.items():
             if old in s:
                 s = s.replace(old, new)
+
+        # Remove lixo inicial comum antes de moedas (ex.: YEURNZD -> EURNZD).
+        s = re.sub(r"^[YI17L]+(?=(EUR|USD|GBP|AUD|NZD|CAD|CHF|JPY|BTC))", "", s)
         
         currencies = ["USD", "EUR", "JPY", "GBP", "CAD", "CHF", "AUD", "NZD", "BTC", "ETH", "LTC"]
         hits: list[tuple[int, str]] = []
@@ -2994,8 +3010,85 @@ class IqOptionGuiBot:
                     break
             if len(uniq) >= 2:
                 return "".join(uniq)
+
+        pair_match = re.match(r"^([A-Z]{6,7})", s)
+        if pair_match is not None:
+            return str(pair_match.group(1) or "")
         
         return s
+
+    @staticmethod
+    def _levenshtein_distance(a: str, b: str) -> int:
+        left = str(a or "")
+        right = str(b or "")
+        if left == right:
+            return 0
+        if not left:
+            return len(right)
+        if not right:
+            return len(left)
+        prev = list(range(len(right) + 1))
+        for i, ch_left in enumerate(left, start=1):
+            curr = [i]
+            for j, ch_right in enumerate(right, start=1):
+                cost = 0 if ch_left == ch_right else 1
+                curr.append(min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost))
+            prev = curr
+        return int(prev[-1])
+
+    def _symbols_match_fuzzy(self, expected: str, candidate: str) -> bool:
+        exp = self._clean_ocr_asset_name(expected)[:7]
+        cand = self._clean_ocr_asset_name(candidate)[:7]
+        if not exp or not cand:
+            return False
+        if exp == cand:
+            return True
+        if exp in cand or cand in exp:
+            return True
+        exp6 = exp[:6]
+        cand6 = cand[:6]
+        if len(exp6) == 6 and len(cand6) >= 6:
+            cand6 = cand6[:6]
+            if exp6 == cand6:
+                return True
+            # OCR costuma trocar Z/D no ultimo caractere do par.
+            if exp6[:5] == cand6[:5] and {exp6[5], cand6[5]} <= {"Z", "D"}:
+                return True
+            if self._levenshtein_distance(exp6, cand6) <= 1:
+                return True
+        return False
+
+    def _ocr_asset_symbols_match(self, expected: str, ocr_clean: str, ocr_raw: str = "") -> bool:
+        exp = self._clean_ocr_asset_name(expected)
+        if not exp or len(exp) < 6:
+            return False
+        candidates: list[str] = []
+        for source in (ocr_clean, ocr_raw):
+            text = str(source or "")
+            if not text.strip():
+                continue
+            cleaned = self._clean_ocr_asset_name(text)
+            if cleaned:
+                candidates.append(cleaned)
+            compact = re.sub(r"[^A-Z0-9]", "", text.upper())
+            if compact:
+                stripped = re.sub(r"^[YI17L]+(?=(EUR|USD|GBP|AUD|NZD|CAD|CHF|JPY|BTC))", "", compact)
+                if stripped:
+                    candidates.append(self._clean_ocr_asset_name(stripped))
+                for start in range(0, max(1, len(compact) - 5)):
+                    for length in (6, 7):
+                        end = start + length
+                        if end <= len(compact):
+                            candidates.append(compact[start:end])
+        seen: set[str] = set()
+        for cand in candidates:
+            token = str(cand or "").upper()
+            if not token or token in seen:
+                continue
+            seen.add(token)
+            if self._symbols_match_fuzzy(exp, token):
+                return True
+        return False
 
     def _get_active_asset_name(self) -> str:
         """Lê o nome do ativo aberto no topo esquerdo via OCR."""
@@ -4196,7 +4289,11 @@ class IqOptionGuiBot:
                 "empty": bool(status.get("empty")),
                 "closed": bool(status.get("closed")),
                 "has_otc": bool(status.get("has_otc")) or ("OTC" in text.upper()),
-                "symbol_match": bool(clean and expected_symbol_clean and clean == expected_symbol_clean),
+                "symbol_match": self._ocr_asset_symbols_match(
+                    expected_symbol_clean,
+                    clean,
+                    text,
+                ),
             }
 
         def _read_closed_header_status() -> dict[str, object]:
@@ -4258,6 +4355,33 @@ class IqOptionGuiBot:
                 for entry in entries
                 if bool(entry.get("listed")) and not bool(entry.get("empty")) and not bool(entry.get("closed"))
             ]
+            require_symbol_match = bool(getattr(gui, "asset_require_symbol_match", False))
+
+            def _open_candidates_relaxed() -> list[dict[str, object]]:
+                if not open_entries:
+                    return []
+                if not expect_otc and bool(getattr(gui, "asset_avoid_otc", True)):
+                    non_otc_entries = [entry for entry in open_entries if not bool(entry.get("has_otc"))]
+                    if non_otc_entries:
+                        return non_otc_entries
+                if expect_otc:
+                    otc_entries = [entry for entry in open_entries if bool(entry.get("has_otc"))]
+                    if otc_entries:
+                        return otc_entries
+                return list(open_entries)
+
+            if not require_symbol_match:
+                relaxed = _open_candidates_relaxed()
+                if relaxed:
+                    chosen = sorted(relaxed, key=lambda item: int(item.get("index", 99)))[0]
+                    logger.info(
+                        "IQ/Bullex: selecionando resultado %d sem exigir match OCR do nome "
+                        "(asset_require_symbol_match=desligado) OCR='%s'",
+                        int(chosen.get("index", 1) or 1),
+                        str(chosen.get("text") or "").strip(),
+                    )
+                    return chosen
+
             symbol_entries = [entry for entry in open_entries if bool(entry.get("symbol_match"))]
             exact_entries = [entry for entry in symbol_entries if bool(entry.get("has_otc")) == expect_otc]
             if exact_entries:
@@ -4275,6 +4399,8 @@ class IqOptionGuiBot:
                         int(non_otc_entries[0].get("index", 99) or 99),
                     )
                     return non_otc_entries[0]
+            if len(open_entries) == 1 and bool(open_entries[0].get("symbol_match")):
+                return open_entries[0]
             return None
 
         def _attempt_failure_reason(entries: list[dict[str, object]], fallback_reason: str) -> str:
@@ -4285,6 +4411,8 @@ class IqOptionGuiBot:
                 if bool(entry.get("symbol_match")) and bool(entry.get("listed")) and not bool(entry.get("empty")):
                     return "otc_mismatch"
             if any(bool(entry.get("listed")) for entry in entries):
+                if not bool(getattr(gui, "asset_require_symbol_match", False)):
+                    return fallback_reason or "empty_roi"
                 return "result_not_matching_signal"
             return fallback_reason or "empty_roi"
 
@@ -8654,6 +8782,87 @@ class IqOptionGuiBot:
                 left_click(history_click.x, history_click.y)
             time.sleep(0.5)
 
+    def _history_result_read_mode(self, gui: GuiConfig) -> str:
+        mode = str(getattr(gui, "history_result_read_mode", "cv_first") or "cv_first").strip().lower()
+        if mode not in {"cv_first", "cv_only", "ocr"}:
+            return "cv_first"
+        return mode
+
+    def _detect_history_value_cv(
+        self,
+        crop_bgr,
+        *,
+        x_start: float = 0.0,
+        y_start: float = 0.0,
+        min_pixels: int = 80,
+        min_ratio: float = 0.008,
+        dominance_factor: float = 1.25,
+    ) -> dict[str, object]:
+        try:
+            import cv2
+            import numpy as np
+        except Exception:
+            return {"result": "", "detection_reason": "cv_unavailable", "method": "cv"}
+
+        if crop_bgr is None or getattr(crop_bgr, "size", 0) == 0:
+            return {"result": "", "detection_reason": "empty_crop", "method": "cv"}
+
+        h, w = crop_bgr.shape[:2]
+        x0 = max(0, int(w * float(x_start)))
+        y0 = max(0, int(h * float(y_start)))
+        roi = crop_bgr[y0:h, x0:w]
+        if roi.size == 0:
+            roi = crop_bgr
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        green_mask = cv2.inRange(hsv, np.array([35, 50, 50]), np.array([95, 255, 255]))
+        red_mask = cv2.bitwise_or(
+            cv2.inRange(hsv, np.array([0, 50, 50]), np.array([15, 255, 255])),
+            cv2.inRange(hsv, np.array([165, 50, 50]), np.array([180, 255, 255])),
+        )
+        green_count = int(cv2.countNonZero(green_mask))
+        red_count = int(cv2.countNonZero(red_mask))
+        area = max(1, int(roi.shape[0] * roi.shape[1]))
+        green_ratio = float(green_count) / float(area)
+        red_ratio = float(red_count) / float(area)
+
+        result = ""
+        reason = ""
+        if (
+            green_count >= int(min_pixels)
+            and green_ratio >= float(min_ratio)
+            and green_ratio >= red_ratio * float(dominance_factor)
+        ):
+            result = "win"
+            reason = "green_dominant"
+        elif (
+            red_count >= int(min_pixels)
+            and red_ratio >= float(min_ratio)
+            and red_ratio >= green_ratio * float(dominance_factor)
+        ):
+            result = "loss"
+            reason = "red_dominant"
+
+        confidence = 0.0
+        if result == "win":
+            confidence = min(1.0, green_ratio / max(red_ratio, 0.0001))
+        elif result == "loss":
+            confidence = min(1.0, red_ratio / max(green_ratio, 0.0001))
+
+        return {
+            "result": result,
+            "green_count": green_count,
+            "red_count": red_count,
+            "green_ratio": green_ratio,
+            "red_ratio": red_ratio,
+            "detection_reason": reason,
+            "method": "cv",
+            "confidence": confidence,
+            "value_roi": roi,
+            "green_mask": green_mask,
+            "red_mask": red_mask,
+        }
+
     def _detect_last_trade_from_history_roi(
         self,
         gui: GuiConfig,
@@ -8913,6 +9122,45 @@ class IqOptionGuiBot:
                 if yb2 > ya:
                     crop_row = crop[ya:yb2, 0:w]
 
+            read_mode = self._history_result_read_mode(gui)
+            cv_hit = self._detect_history_value_cv(crop_row, x_start=0.55, y_start=0.35)
+            cv_result = str(cv_hit.get("result") or "").strip().lower()
+            if read_mode == "cv_only" or (read_mode == "cv_first" and cv_result in {"win", "loss"}):
+                out = {
+                    "result": cv_result,
+                    "profit": None,
+                    "text": "",
+                    "profit_text": "",
+                    "g_ratio": float(cv_hit.get("green_ratio") or 0.0),
+                    "r_ratio": float(cv_hit.get("red_ratio") or 0.0),
+                    "picked_row": pick_idx,
+                    "picked_score": pick_score,
+                    "picked_g": int(cv_hit.get("green_count") or 0),
+                    "picked_r": int(cv_hit.get("red_count") or 0),
+                    "detection_reason": str(cv_hit.get("detection_reason") or ""),
+                    "method": "cv",
+                }
+                if cv_result in {"win", "loss"}:
+                    if debug_tag:
+                        try:
+                            dbg_dir = os.path.join(os.getcwd(), "debug_images")
+                            os.makedirs(dbg_dir, exist_ok=True)
+                            cv2.imwrite(os.path.join(dbg_dir, f"history_roi_{debug_tag}.png"), crop)
+                            cv2.imwrite(os.path.join(dbg_dir, f"history_row_{debug_tag}.png"), crop_row)
+                            cv2.imwrite(
+                                os.path.join(dbg_dir, f"history_mask_g_{debug_tag}.png"),
+                                cv_hit.get("green_mask"),
+                            )
+                            cv2.imwrite(
+                                os.path.join(dbg_dir, f"history_mask_r_{debug_tag}.png"),
+                                cv_hit.get("red_mask"),
+                            )
+                        except Exception:
+                            pass
+                    return out
+                if read_mode == "cv_only":
+                    return out
+
             hsv = cv2.cvtColor(crop_row, cv2.COLOR_BGR2HSV)
             lower_green = np.array([35, 50, 50])
             upper_green = np.array([90, 255, 255])
@@ -9025,6 +9273,7 @@ class IqOptionGuiBot:
                 "picked_score": pick_score,
                 "picked_g": pick_g,
                 "picked_r": pick_r,
+                "method": "ocr",
             }
         except Exception as e:
             logger.error("Erro no histórico (ROI): %s", e)
@@ -9548,6 +9797,27 @@ def _round_money(value: float) -> float:
     return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
+def _gale1_stake_bonus_percent(state: object) -> float:
+    try:
+        return max(0.0, float(getattr(state, "gale1_stake_bonus_percent", 20.0) or 0.0))
+    except Exception:
+        return 20.0
+
+
+def _gale1_stake_from_loss(loss_stake: float, bonus_percent: float) -> float:
+    """Valor da reentrada = mão que deu LOSS + bônus %."""
+    factor = 1.0 + max(0.0, float(bonus_percent)) / 100.0
+    return _round_money(max(0.01, float(loss_stake)) * factor)
+
+
+def _gale1_loss_stake_from_gale(gale_stake: float, bonus_percent: float) -> float:
+    """Inverso: recupera a mão original a partir do valor da reentrada."""
+    factor = 1.0 + max(0.0, float(bonus_percent)) / 100.0
+    if factor <= 0:
+        return _round_money(max(0.01, float(gale_stake)))
+    return _round_money(max(0.01, float(gale_stake)) / factor)
+
+
 def _soros_gale_level_base_from_current_stake(current_stake: float, payout_rate: float, hand: int) -> float:
     safe_current = max(0.01, float(current_stake))
     safe_payout = max(0.0, float(payout_rate))
@@ -9581,9 +9851,453 @@ def _soros_gale_level_values(initial_stake: float, payout_rate: float, target_le
 
 def _resolve_strategy_mode(state: object) -> str:
     mode = str(getattr(state, "strategy_mode", "") or "").strip().lower()
-    if mode in {"classic", "soros_gale", "soros_100"}:
+    if mode in {"classic", "soros_gale", "soros_100", "meta_dias"}:
         return mode
     return "soros_gale" if bool(getattr(state, "soros_gale_enabled", False)) else "classic"
+
+
+def _meta_dias_daily_pct(initial: float, target: float, days: int) -> float:
+    bank0 = max(0.01, float(initial))
+    bank_t = max(bank0, float(target))
+    n = max(1, int(days))
+    if bank_t <= bank0:
+        return 0.0
+    try:
+        return float((bank_t / bank0) ** (1.0 / float(n)) - 1.0)
+    except Exception:
+        return 0.0
+
+
+def _meta_dias_cycle_profit_factor(payout_rate: float) -> float:
+    """Lucro de um ciclo WIN (mão + soros) como múltiplo da mão base."""
+    p = max(0.01, float(payout_rate))
+    return float(p * (2.0 + p))
+
+
+def _meta_dias_calc_base_stake(
+    *,
+    daily_goal: float,
+    ops_per_day: int,
+    payout_rate: float,
+) -> float:
+    factor = _meta_dias_cycle_profit_factor(payout_rate)
+    goal = max(0.0, float(daily_goal))
+    if factor <= 0 or goal <= 0:
+        return 0.01
+    ops = max(0, int(ops_per_day))
+    per_op = goal / float(ops) if ops > 0 else goal
+    return max(0.01, _round_money(per_op / factor))
+
+
+def _meta_dias_plan_snapshot(
+    *,
+    bank_initial: float,
+    bank_target: float,
+    days: int,
+    ops_per_day: int,
+    payout_rate: float,
+    current_bank: float | None = None,
+    day_index: int = 1,
+) -> dict[str, float | int]:
+    daily_pct = _meta_dias_daily_pct(bank_initial, bank_target, days)
+    bank = float(bank_initial if current_bank is None else current_bank)
+    idx = max(1, min(int(days), int(day_index)))
+    # Meta do dia: crescimento composto sobre a banca atual (replaneja o restante).
+    days_left = max(1, int(days) - idx + 1)
+    remaining_target = max(bank, float(bank_target))
+    if bank > 0 and remaining_target > bank and days_left > 0:
+        day_pct = _meta_dias_daily_pct(bank, remaining_target, days_left)
+    else:
+        day_pct = daily_pct
+    day_goal = _round_money(bank * day_pct)
+    base_stake = _meta_dias_calc_base_stake(
+        daily_goal=day_goal,
+        ops_per_day=ops_per_day,
+        payout_rate=payout_rate,
+    )
+    return {
+        "daily_pct": float(daily_pct),
+        "day_pct": float(day_pct),
+        "day_goal": float(day_goal),
+        "base_stake": float(base_stake),
+        "day_index": int(idx),
+        "days_left": int(days_left),
+        "total_goal_profit": float(_round_money(max(0.0, float(bank_target) - float(bank_initial)))),
+    }
+
+
+def _meta_dias_build_plan_kv(
+    *,
+    bank_initial: float,
+    bank_target: float,
+    days: int,
+    ops_per_day: int,
+    payout_rate: float,
+    reset_progress: bool = True,
+) -> dict[str, object]:
+    today = datetime.datetime.now().strftime("%Y-%m-%d")
+    snap = _meta_dias_plan_snapshot(
+        bank_initial=bank_initial,
+        bank_target=bank_target,
+        days=days,
+        ops_per_day=ops_per_day,
+        payout_rate=payout_rate,
+        current_bank=bank_initial if reset_progress else None,
+        day_index=1,
+    )
+    base_stake = float(snap["base_stake"])
+    kv: dict[str, object] = {
+        "strategy_mode": "meta_dias",
+        "soros_gale_enabled": False,
+        "meta_bank_initial": float(bank_initial),
+        "meta_bank_target": float(bank_target),
+        "meta_days": int(days),
+        "meta_ops_per_day": int(ops_per_day),
+        "meta_day_pct": float(snap["day_pct"]),
+        "meta_day_goal": float(snap["day_goal"]),
+        "meta_base_stake": float(base_stake),
+        "initial_stake": float(base_stake),
+        "current_stake": float(base_stake),
+        "meta_soros_pending": False,
+        "meta_awaiting_gale": False,
+        "soros_pending": False,
+        "next_step_description": (
+            f"Meta em dias: mão base $ {base_stake:.2f} | "
+            f"meta do dia $ {float(snap['day_goal']):.2f} ({float(snap['day_pct']) * 100:.2f}%)"
+        ),
+    }
+    if reset_progress:
+        kv.update(
+            {
+                "meta_start_date": today,
+                "meta_day_date": today,
+                "meta_day_index": 1,
+                "meta_day_profit": 0.0,
+                "meta_day_ops": 0,
+                "meta_current_bank": float(bank_initial),
+                "meta_daily_done": False,
+                "meta_plan_done": False,
+                "meta_auto_resume_pending": False,
+                "session_profit": 0.0,
+                "consecutive_losses": 0,
+                "consecutive_wins": 0,
+            }
+        )
+    return kv
+
+
+def _strategy_meta_paused(state: object) -> bool:
+    if _resolve_strategy_mode(state) != "meta_dias":
+        return False
+    return bool(getattr(state, "meta_daily_done", False) or getattr(state, "meta_plan_done", False))
+
+
+def build_meta_dias_resume_kv(
+    state: object,
+    *,
+    payout_rate: float,
+    today: str | None = None,
+) -> tuple[dict[str, object], str]:
+    """Monta KV + mensagem WhatsApp para religar Meta em dias (novo dia ou manual)."""
+    today_s = str(today or datetime.datetime.now().strftime("%Y-%m-%d"))
+    day_date = str(getattr(state, "meta_day_date", "") or "")
+    day_index = max(1, int(getattr(state, "meta_day_index", 1) or 1))
+    days = max(1, int(getattr(state, "meta_days", 30) or 30))
+    was_daily_done = bool(getattr(state, "meta_daily_done", False))
+    new_day = bool(day_date and day_date != today_s)
+    if new_day:
+        day_index = min(days, day_index + 1)
+    bank0 = float(getattr(state, "meta_bank_initial", 1000.0) or 1000.0)
+    target = float(getattr(state, "meta_bank_target", bank0) or bank0)
+    bank = float(getattr(state, "meta_current_bank", bank0) or bank0)
+    ops = max(0, int(getattr(state, "meta_ops_per_day", 0) or 0))
+    snap = _meta_dias_plan_snapshot(
+        bank_initial=bank0,
+        bank_target=target,
+        days=days,
+        ops_per_day=ops,
+        payout_rate=float(payout_rate),
+        current_bank=bank,
+        day_index=day_index,
+    )
+    kv: dict[str, object] = {
+        "enabled": True,
+        "strategy_mode": "meta_dias",
+        "meta_day_date": today_s,
+        "meta_day_index": int(day_index),
+        "meta_day_profit": 0.0,
+        "meta_day_ops": 0,
+        "meta_daily_done": False,
+        "meta_plan_done": False,
+        "meta_auto_resume_pending": False,
+        "meta_soros_pending": False,
+        "meta_awaiting_gale": False,
+        "meta_day_goal": float(snap["day_goal"]),
+        "meta_day_pct": float(snap["day_pct"]),
+        "meta_base_stake": float(snap["base_stake"]),
+        "initial_stake": float(snap["base_stake"]),
+        "current_stake": float(snap["base_stake"]),
+        "session_profit": 0.0,
+        "consecutive_losses": 0,
+        "consecutive_wins": 0,
+        "soros_pending": False,
+        "next_step_description": (
+            f"Meta em dias: religado dia {day_index}/{days}. "
+            f"Mão base $ {float(snap['base_stake']):.2f}"
+        ),
+    }
+    wa = _build_meta_dias_resume_whatsapp_message(
+        day_index=int(day_index),
+        days=int(days),
+        day_goal=float(snap["day_goal"]),
+        day_pct=float(snap["day_pct"]),
+        current_bank=float(bank),
+        bank_initial=float(bank0),
+        bank_target=float(target),
+        base_stake=float(snap["base_stake"]),
+        ops_per_day=int(ops),
+        new_day=bool(new_day or was_daily_done),
+    )
+    return kv, wa
+
+
+def try_auto_resume_meta_dias(config_path: str | None = None) -> bool:
+    """
+    Religa Meta em dias na virada do dia civil se meta_auto_resume_pending.
+    Retorna True se religou agora.
+    """
+    path = str(config_path or _runtime_config_path() or "config.toml")
+    try:
+        from .config import load_config
+        from .ui import ConfigTomlEditor
+
+        cfg = load_config(path)
+        st = cfg.strategy_state
+        mode = str(getattr(st, "strategy_mode", "") or "").strip().lower()
+        if mode != "meta_dias":
+            return False
+        if bool(getattr(st, "meta_plan_done", False)):
+            if bool(getattr(st, "meta_auto_resume_pending", False)):
+                ConfigTomlEditor(path).save_strategy_state_kv({"meta_auto_resume_pending": False})
+            return False
+        pending = bool(getattr(st, "meta_auto_resume_pending", False))
+        daily_done = bool(getattr(st, "meta_daily_done", False))
+        enabled = bool(getattr(st, "enabled", False))
+        if not pending and not (daily_done and not enabled):
+            return False
+        today = datetime.datetime.now().strftime("%Y-%m-%d")
+        day_date = str(getattr(st, "meta_day_date", "") or "")
+        if day_date and day_date >= today:
+            return False
+
+        try:
+            clear_emergency_stop()
+        except Exception:
+            pass
+
+        payout = float(getattr(cfg, "payout", 0.85) or 0.85)
+        kv, wa = build_meta_dias_resume_kv(st, payout_rate=payout, today=today)
+        ConfigTomlEditor(path).save_strategy_state_kv(kv)
+        try:
+            _send_meta_dias_whatsapp_text(wa)
+        except Exception as exc:
+            logger.warning("WhatsApp Meta Dias (auto-religar): %s", exc)
+        logger.warning(
+            "META EM DIAS: religamento automático no novo dia — estratégia ligada de novo."
+        )
+        return True
+    except Exception as exc:
+        logger.error("Meta em dias: falha no religamento automático: %s", exc)
+        return False
+
+
+def wait_meta_dias_auto_resume(
+    config_path: str | None = None,
+    *,
+    poll_seconds: float = 60.0,
+) -> bool:
+    """
+    Bloqueia até o próximo dia e religa Meta em dias (se pending).
+    Retorna True se religou; False se pending foi cancelado / meta total.
+    """
+    path = str(config_path or _runtime_config_path() or "config.toml")
+    poll = max(15.0, float(poll_seconds or 60.0))
+    logged_wait = False
+    while True:
+        try:
+            from .config import load_config
+
+            cfg = load_config(path)
+            st = cfg.strategy_state
+            mode = str(getattr(st, "strategy_mode", "") or "").strip().lower()
+            if mode != "meta_dias":
+                return False
+            if bool(getattr(st, "meta_plan_done", False)):
+                return False
+            pending = bool(getattr(st, "meta_auto_resume_pending", False))
+            daily_done = bool(getattr(st, "meta_daily_done", False))
+            enabled = bool(getattr(st, "enabled", False))
+            if not pending and not (daily_done and not enabled):
+                return False
+            if try_auto_resume_meta_dias(path):
+                return True
+            if not logged_wait:
+                day_date = str(getattr(st, "meta_day_date", "") or "")
+                logger.warning(
+                    "META EM DIAS: pausado até o próximo dia (meta_day_date=%s). "
+                    "Religamento automático ativo.",
+                    day_date or "?",
+                )
+                logged_wait = True
+        except Exception as exc:
+            logger.warning("Meta em dias: espera de religamento: %s", exc)
+        time.sleep(poll)
+
+
+def _build_meta_dias_whatsapp_message(
+    *,
+    result: str,
+    trade_profit: float,
+    next_stake: float,
+    description: str,
+    day_profit: float,
+    day_goal: float,
+    day_ops: int,
+    ops_per_day: int,
+    day_index: int,
+    days: int,
+    current_bank: float,
+    bank_initial: float,
+    bank_target: float,
+    daily_done: bool,
+    plan_done: bool,
+) -> str:
+    result_label = str(result or "").strip().upper()
+    day_pct_done = 0.0 if day_goal <= 0 else max(0.0, min(999.0, (day_profit / day_goal) * 100.0))
+    total_need = max(0.01, float(bank_target) - float(bank_initial))
+    total_have = float(current_bank) - float(bank_initial)
+    total_pct = max(0.0, min(999.0, (total_have / total_need) * 100.0))
+    ops_txt = f"{int(day_ops)}"
+    if int(ops_per_day) > 0:
+        ops_txt = f"{int(day_ops)}/{int(ops_per_day)}"
+    status = "em andamento"
+    if plan_done:
+        status = "META TOTAL ATINGIDA — ROBO DESLIGADO"
+    elif daily_done:
+        status = "META DO DIA ATINGIDA — ROBO DESLIGADO"
+    lines = [
+        "ROBO META EM DIAS\n"
+        f"Resultado: {result_label} ({_format_profit_status(trade_profit)})\n"
+        f"Dia {int(day_index)}/{int(days)} | Ops: {ops_txt}\n"
+        f"Meta do dia: $ {float(day_profit):.2f} / $ {float(day_goal):.2f} ({day_pct_done:.1f}%)\n"
+        f"Meta total: $ {float(current_bank):.2f} / $ {float(bank_target):.2f} ({total_pct:.1f}%)\n"
+        f"Status: {status}\n"
+    ]
+    if daily_done or plan_done:
+        lines.append(
+            "Acao: estrategia desligada e websocket parado.\n"
+            "Ligue novamente na aba Estrategias no proximo dia.\n"
+        )
+    else:
+        lines.append(f"Proxima entrada: $ {float(next_stake):.2f}\n")
+    lines.append(f"{str(description or '').strip()}")
+    return "".join(lines)
+
+
+def _send_meta_dias_whatsapp_text(message: str) -> None:
+    """Envia texto livre via WhatsApp (mesmas credenciais do Soros Gale / Meta Dias)."""
+    try:
+        from .mt5_log_publisher import _parse_whatsapp_targets, _send_whatsapp_via_zapi
+    except Exception as exc:
+        logger.error("WhatsApp Meta Dias: falha ao importar Z-API: %s", exc)
+        _save_soros_gale_whatsapp_status(
+            status="erro_importacao",
+            message="",
+            detail=str(exc),
+            sent_count=0,
+            error_count=1,
+        )
+        return
+
+    settings = _load_soros_gale_whatsapp_settings()
+    targets = _parse_whatsapp_targets(str(settings.get("whatsapp_numbers_csv") or ""))
+    if not targets:
+        _save_soros_gale_whatsapp_status(
+            status="sem_destino",
+            message="",
+            detail="Nenhum numero WhatsApp configurado",
+            sent_count=0,
+            error_count=1,
+        )
+        return
+
+    msg = str(message or "").strip()
+    if not msg:
+        return
+    try:
+        sent_count, error_count = _send_whatsapp_via_zapi(
+            base_url=str(settings.get("zapi_base_url") or ""),
+            verify_ssl=bool(settings.get("zapi_verify_ssl", False)),
+            instance_id=str(settings.get("zapi_instance_id") or ""),
+            instance_token=str(settings.get("zapi_instance_token") or ""),
+            client_token=str(settings.get("zapi_client_token") or ""),
+            target_numbers=targets,
+            message=msg,
+            timeout_seconds=8.0,
+        )
+        _save_soros_gale_whatsapp_status(
+            status="enviado" if sent_count > 0 and error_count == 0 else "erro_envio",
+            message=msg,
+            detail=f"sent={sent_count} errors={error_count}",
+            sent_count=int(sent_count),
+            error_count=int(error_count),
+        )
+    except Exception as exc:
+        logger.error("WhatsApp Meta Dias: falha no envio: %s", exc)
+        _save_soros_gale_whatsapp_status(
+            status="erro_envio",
+            message=msg,
+            detail=str(exc),
+            sent_count=0,
+            error_count=max(1, len(targets)),
+        )
+
+
+def _build_meta_dias_resume_whatsapp_message(
+    *,
+    day_index: int,
+    days: int,
+    day_goal: float,
+    day_pct: float,
+    current_bank: float,
+    bank_initial: float,
+    bank_target: float,
+    base_stake: float,
+    ops_per_day: int,
+    new_day: bool,
+) -> str:
+    total_need = max(0.01, float(bank_target) - float(bank_initial))
+    total_have = float(current_bank) - float(bank_initial)
+    total_pct = max(0.0, min(999.0, (total_have / total_need) * 100.0))
+    ops_txt = "ate a meta" if int(ops_per_day) <= 0 else str(int(ops_per_day))
+    header = "ROBO META EM DIAS — RELIGADO"
+    if new_day:
+        header = "ROBO META EM DIAS — NOVO DIA (RELIGADO)"
+    return (
+        f"{header}\n"
+        f"Dia {int(day_index)}/{int(days)}\n"
+        f"Meta do dia: $ {float(day_goal):.2f} ({float(day_pct) * 100:.3f}%)\n"
+        f"Ops planejadas: {ops_txt}\n"
+        f"Banca atual: $ {float(current_bank):.2f}\n"
+        f"Meta total: $ {float(current_bank):.2f} / $ {float(bank_target):.2f} ({total_pct:.1f}%)\n"
+        f"Mao base: $ {float(base_stake):.2f}\n"
+        "Status: estrategia ligada e pronta para sinais."
+    )
+
+
+def _send_meta_dias_whatsapp_update(**kwargs) -> None:
+    message = _build_meta_dias_whatsapp_message(**kwargs)
+    _send_meta_dias_whatsapp_text(message)
 
 
 def _soros100_base_stake(initial_stake: float, negative_cycles: int) -> float:
@@ -9841,7 +10555,9 @@ def _send_soros_gale_whatsapp_update(
         )
 
 
-def _update_strategy_after_result(result: str, stake_used: float | None = None) -> None:
+def _update_strategy_after_result(
+    result: str, stake_used: float | None = None, *, is_gale: bool = False
+) -> None:
     """Atualiza o estado da estratégia após um resultado (win/loss)."""
     try:
         from .config import load_config
@@ -9883,6 +10599,19 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
         soros_gale_levels = max(1, int(getattr(state, "soros_gale_levels", 1)))
         soros_gale_level = max(1, int(getattr(state, "soros_gale_current_level", 1)))
         soros_gale_hand = 2 if int(getattr(state, "soros_gale_current_hand", 1)) >= 2 else 1
+        gale1_enabled = bool(getattr(state, "gale1_enabled", True))
+        gale1_bonus_percent = _gale1_stake_bonus_percent(state)
+        level_up_on_raw = str(getattr(state, "soros_gale_level_up_on", "every_loss") or "every_loss").strip().lower()
+        level_up_on = "gale_loss_only" if level_up_on_raw in {
+            "gale_loss_only",
+            "gale_only",
+            "only_gale",
+            "somente_gale",
+        } else "every_loss"
+        # Sobe nível só no LOSS da reentrada quando Gale 1 + opção estão ativos.
+        advance_only_on_gale_loss = bool(
+            soros_gale_enabled and gale1_enabled and level_up_on == "gale_loss_only"
+        )
         soros100_negative_cycles = max(0, int(getattr(state, "soros100_negative_cycles", 0)))
         soros100_pending = bool(getattr(state, "soros100_pending", False))
         recovery_enabled = bool(getattr(state, "recovery_enabled", False))
@@ -9895,8 +10624,186 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
         new_soros100_negative_cycles = soros100_negative_cycles
         new_soros100_pending = False
         management_stop_hit = False
+        meta_kv_extra: dict[str, object] = {}
+        send_meta_whatsapp = False
+        meta_wa_payload: dict[str, object] = {}
 
-        if strategy_mode == "soros_100":
+        if strategy_mode == "meta_dias":
+            trade_profit = _round_money(current * payout_rate) if res == "win" else (-current)
+            today = datetime.datetime.now().strftime("%Y-%m-%d")
+            bank_initial = max(0.01, float(getattr(state, "meta_bank_initial", initial) or initial))
+            bank_target = max(bank_initial, float(getattr(state, "meta_bank_target", bank_initial) or bank_initial))
+            days = max(1, int(getattr(state, "meta_days", 30) or 30))
+            ops_per_day = max(0, int(getattr(state, "meta_ops_per_day", 0) or 0))
+            day_date = str(getattr(state, "meta_day_date", "") or "")
+            day_index = max(1, int(getattr(state, "meta_day_index", 1) or 1))
+            day_profit = float(getattr(state, "meta_day_profit", 0.0) or 0.0)
+            day_ops = max(0, int(getattr(state, "meta_day_ops", 0) or 0))
+            current_bank = float(getattr(state, "meta_current_bank", bank_initial) or bank_initial)
+            base_stake = max(0.01, float(getattr(state, "meta_base_stake", initial) or initial))
+            soros_hand = bool(getattr(state, "meta_soros_pending", False))
+            awaiting_gale = bool(getattr(state, "meta_awaiting_gale", False))
+            daily_done = bool(getattr(state, "meta_daily_done", False))
+            plan_done = bool(getattr(state, "meta_plan_done", False))
+            was_daily_done = bool(daily_done)
+            was_plan_done = bool(plan_done)
+
+            # Virada de dia civil: reinicia meta diária e avança o índice do plano.
+            if day_date and day_date != today:
+                day_index = min(days, day_index + 1)
+                day_profit = 0.0
+                day_ops = 0
+                daily_done = False
+                soros_hand = False
+                awaiting_gale = False
+            elif not day_date:
+                day_date = today
+
+            day_date = today
+            current_bank = _round_money(current_bank + trade_profit)
+            day_profit = _round_money(day_profit + trade_profit)
+            new_session_profit = _round_money(float(new_session_profit) + trade_profit)
+
+            op_complete = False
+            if res == "win":
+                new_losses = 0
+                new_wins += 1
+                if is_gale or soros_hand:
+                    # WIN na mão de soros ou na reentrada (Gale 1): fecha a operação.
+                    soros_hand = False
+                    awaiting_gale = False
+                    op_complete = True
+                    desc = "Meta em dias: WIN — operação concluída. Próxima mão base."
+                else:
+                    # WIN na mão base → entra mão de soros.
+                    soros_hand = True
+                    awaiting_gale = False
+                    new_stake = _round_money(current + trade_profit)
+                    desc = (
+                        f"Meta em dias: WIN na mão base. "
+                        f"Próxima = mão de soros $ {new_stake:.2f}"
+                    )
+            else:
+                new_wins = 0
+                new_losses += 1
+                if is_gale or soros_hand or (not gale1_enabled):
+                    # LOSS no gale, na soros, ou sem gale1: fecha a operação.
+                    soros_hand = False
+                    awaiting_gale = False
+                    op_complete = True
+                    desc = "Meta em dias: LOSS — operação concluída. Próxima mão base."
+                else:
+                    # LOSS na base com Gale 1: mesma operação, aguarda reentrada.
+                    awaiting_gale = True
+                    soros_hand = False
+                    new_stake = float(current)
+                    desc = (
+                        "Meta em dias: LOSS na mão base. "
+                        "Reentrada (Gale 1) na mesma operação (conta como 1 op)."
+                    )
+
+            if op_complete:
+                day_ops += 1
+                snap = _meta_dias_plan_snapshot(
+                    bank_initial=bank_initial,
+                    bank_target=bank_target,
+                    days=days,
+                    ops_per_day=ops_per_day,
+                    payout_rate=payout_rate,
+                    current_bank=current_bank,
+                    day_index=day_index,
+                )
+                base_stake = float(snap["base_stake"])
+                day_goal = float(snap["day_goal"])
+                day_pct = float(snap["day_pct"])
+                new_stake = float(base_stake)
+                desc = (
+                    f"{desc} Meta dia $ {day_profit:.2f}/$ {day_goal:.2f} "
+                    f"({day_pct * 100:.2f}%). Ops {day_ops}"
+                    + (f"/{ops_per_day}" if ops_per_day > 0 else "")
+                    + f". Banca $ {current_bank:.2f}"
+                )
+            else:
+                day_goal = float(getattr(state, "meta_day_goal", 0.0) or 0.0)
+                day_pct = float(getattr(state, "meta_day_pct", 0.0) or 0.0)
+                if day_goal <= 0:
+                    snap = _meta_dias_plan_snapshot(
+                        bank_initial=bank_initial,
+                        bank_target=bank_target,
+                        days=days,
+                        ops_per_day=ops_per_day,
+                        payout_rate=payout_rate,
+                        current_bank=current_bank,
+                        day_index=day_index,
+                    )
+                    day_goal = float(snap["day_goal"])
+                    day_pct = float(snap["day_pct"])
+                    base_stake = float(snap["base_stake"])
+
+            if current_bank >= bank_target:
+                plan_done = True
+                daily_done = True
+                desc = (
+                    f"Meta em dias: META TOTAL atingida! Banca $ {current_bank:.2f} "
+                    f">= $ {bank_target:.2f}. Robô DESLIGADO."
+                )
+            elif day_profit >= day_goal and day_goal > 0:
+                daily_done = True
+                desc = (
+                    f"Meta em dias: meta do dia atingida "
+                    f"($ {day_profit:.2f}/$ {day_goal:.2f}). Robô DESLIGADO."
+                )
+            elif ops_per_day > 0 and day_ops >= ops_per_day and day_profit < day_goal:
+                # Fez as ops planejadas sem bater a meta: continua com stake recalculado.
+                daily_done = False
+
+            just_hit_meta_stop = (daily_done and not was_daily_done) or (plan_done and not was_plan_done)
+            if just_hit_meta_stop:
+                management_stop_hit = True
+
+            new_soros_pending = bool(soros_hand)
+            new_recovery = False
+            new_rec_step = 0
+            meta_kv_extra = {
+                "meta_day_date": day_date,
+                "meta_day_index": int(day_index),
+                "meta_day_profit": float(day_profit),
+                "meta_day_ops": int(day_ops),
+                "meta_day_goal": float(day_goal),
+                "meta_day_pct": float(day_pct),
+                "meta_current_bank": float(current_bank),
+                "meta_base_stake": float(base_stake),
+                "meta_soros_pending": bool(soros_hand),
+                "meta_awaiting_gale": bool(awaiting_gale),
+                "meta_daily_done": bool(daily_done),
+                "meta_plan_done": bool(plan_done),
+                "initial_stake": float(base_stake),
+            }
+            if just_hit_meta_stop:
+                # Meta total: não religa. Meta do dia: agenda religamento no dia seguinte.
+                meta_kv_extra["meta_auto_resume_pending"] = bool(daily_done and not plan_done)
+            send_meta_whatsapp = True
+            meta_wa_payload = {
+                "result": res,
+                "trade_profit": float(trade_profit),
+                "next_stake": float(new_stake),
+                "description": desc,
+                "day_profit": float(day_profit),
+                "day_goal": float(day_goal),
+                "day_ops": int(day_ops),
+                "ops_per_day": int(ops_per_day),
+                "day_index": int(day_index),
+                "days": int(days),
+                "current_bank": float(current_bank),
+                "bank_initial": float(bank_initial),
+                "bank_target": float(bank_target),
+                "daily_done": bool(daily_done),
+                "plan_done": bool(plan_done),
+            }
+            # Flag para o caller/CLI: desligar websocket após persistir.
+            meta_kv_extra["_just_hit_meta_stop"] = bool(just_hit_meta_stop)
+
+        elif strategy_mode == "soros_100":
             trade_profit = _round_money(current * payout_rate) if res == "win" else (-current)
             max_negative_cycles = _soros100_max_negative_cycles()
             if soros100_pending:
@@ -9967,7 +10874,29 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
             if res == "win":
                 new_losses = 0
                 new_wins += 1
-                if soros_gale_hand == 1:
+                if is_gale and advance_only_on_gale_loss:
+                    # Recuperou na reentrada: volta para a mão original (sem o bônus do Gale).
+                    next_level = soros_gale_level
+                    next_hand = soros_gale_hand
+                    new_stake = _gale1_loss_stake_from_gale(current, gale1_bonus_percent)
+                    desc = (
+                        f"Soros Gale: WIN na reentrada (Gale 1) do nível {soros_gale_level}. "
+                        f"Mantendo nível {soros_gale_level}/{soros_gale_levels} e a mesma mão "
+                        f"($ {new_stake:.2f})"
+                    )
+                elif is_gale and gale1_enabled:
+                    # Já havia subido de nível no LOSS da entrada; mantém 1a mão do nível atual.
+                    next_level = soros_gale_level
+                    next_hand = 1
+                    if float(new_loss_sum) > 0:
+                        new_stake = _soros_gale_next_level_base_stake(new_loss_sum)
+                    else:
+                        new_stake = _round_money(initial)
+                    desc = (
+                        f"Soros Gale: WIN na reentrada (Gale 1). "
+                        f"Mantendo nível {soros_gale_level}/{soros_gale_levels} na 1a mão"
+                    )
+                elif soros_gale_hand == 1:
                     next_hand = 2
                     new_stake = _round_money(current + trade_profit)
                     desc = (
@@ -9986,30 +10915,69 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
             else:
                 new_wins = 0
                 new_losses += 1
-                level_base_stake = _soros_gale_level_base_from_current_stake(
-                    current_stake=current,
-                    payout_rate=payout_rate,
-                    hand=soros_gale_hand,
-                )
-                total_failed_risk = float(new_loss_sum) + float(level_base_stake)
-                if soros_gale_level < soros_gale_levels:
-                    next_level = soros_gale_level + 1
-                    next_hand = 1
-                    new_loss_sum = float(total_failed_risk)
-                    new_stake = _soros_gale_next_level_base_stake(total_failed_risk)
+                if advance_only_on_gale_loss and not is_gale:
+                    # LOSS na entrada: não sobe nível; reentrada = mão + bônus %.
+                    next_level = soros_gale_level
+                    next_hand = soros_gale_hand
+                    new_stake = _gale1_stake_from_loss(current, gale1_bonus_percent)
                     desc = (
-                        f"Soros Gale: LOSS. Indo para o nível {next_level}/{soros_gale_levels}, "
-                        "reiniciando na 1a mão com metade do prejuízo acumulado"
+                        f"Soros Gale: LOSS na entrada do nível {soros_gale_level}/{soros_gale_levels}. "
+                        f"Mantendo nível; reentrada (Gale 1) = mão + {gale1_bonus_percent:.0f}% "
+                        f"($ {new_stake:.2f})"
                     )
                 else:
-                    next_level = 1
-                    next_hand = 1
-                    new_stake = _round_money(initial)
-                    new_loss_sum = 0.0
-                    desc = (
-                        f"Soros Gale: stop dos niveis atingido no nivel {soros_gale_levels}/{soros_gale_levels}. "
-                        "Reiniciando no nivel 1 e continuando a sessao"
+                    stake_for_level_base = current
+                    if is_gale and gale1_enabled:
+                        # A reentrada usou mão+bônus; o risco do nível é a mão original.
+                        stake_for_level_base = _gale1_loss_stake_from_gale(current, gale1_bonus_percent)
+                    level_base_stake = _soros_gale_level_base_from_current_stake(
+                        current_stake=stake_for_level_base,
+                        payout_rate=payout_rate,
+                        hand=soros_gale_hand,
                     )
+                    total_failed_risk = float(new_loss_sum) + float(level_base_stake)
+                    if soros_gale_level < soros_gale_levels:
+                        next_level = soros_gale_level + 1
+                        next_hand = 1
+                        new_loss_sum = float(total_failed_risk)
+                        new_stake = _soros_gale_next_level_base_stake(total_failed_risk)
+                        if is_gale and advance_only_on_gale_loss:
+                            desc = (
+                                f"Soros Gale: LOSS na reentrada (Gale 1). "
+                                f"Indo para o nível {next_level}/{soros_gale_levels}, "
+                                "reiniciando na 1a mão com metade do prejuízo acumulado"
+                            )
+                        elif (not is_gale) and gale1_enabled:
+                            gale_preview = _gale1_stake_from_loss(current, gale1_bonus_percent)
+                            desc = (
+                                f"Soros Gale: LOSS. Indo para o nível {next_level}/{soros_gale_levels}. "
+                                f"Reentrada (Gale 1) = mão + {gale1_bonus_percent:.0f}% "
+                                f"($ {gale_preview:.2f}); depois segue o novo nível"
+                            )
+                            # Mantém o próximo nível no estado, mas a reentrada imediata
+                            # usa mão+bônus via CLI. current_stake fica no novo nível
+                            # para o sinal seguinte após a reentrada.
+                        else:
+                            desc = (
+                                f"Soros Gale: LOSS. Indo para o nível {next_level}/{soros_gale_levels}, "
+                                "reiniciando na 1a mão com metade do prejuízo acumulado"
+                            )
+                    else:
+                        next_level = 1
+                        next_hand = 1
+                        new_stake = _round_money(initial)
+                        new_loss_sum = 0.0
+                        if is_gale and advance_only_on_gale_loss:
+                            desc = (
+                                f"Soros Gale: LOSS na reentrada (Gale 1) no último nível "
+                                f"{soros_gale_levels}/{soros_gale_levels}. "
+                                "Reiniciando no nivel 1 e continuando a sessao"
+                            )
+                        else:
+                            desc = (
+                                f"Soros Gale: stop dos niveis atingido no nivel {soros_gale_levels}/{soros_gale_levels}. "
+                                "Reiniciando no nivel 1 e continuando a sessao"
+                            )
 
             new_soros_pending = False
             new_recovery = False
@@ -10081,14 +11049,20 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
             new_recovery = False
             new_rec_step = 0
         
-        # Verifica metas de stop win/loss
+        # Metas financeiras param novas entradas, mas não desligam a estratégia.
         should_disable = bool(management_stop_hit)
-        if state.stop_win_target is not None and new_session_profit >= float(state.stop_win_target):
-            should_disable = True
-            desc = f"Meta de WIN atingida ($ {new_session_profit:.2f})! Robo desligado."
+        stop_target_hit = False
+        if strategy_mode == "meta_dias":
+            if bool(meta_kv_extra.get("meta_plan_done")):
+                stop_target_hit = True
+            elif bool(meta_kv_extra.get("meta_daily_done")):
+                stop_target_hit = True
+        elif state.stop_win_target is not None and new_session_profit >= float(state.stop_win_target):
+            stop_target_hit = True
+            desc = f"Meta de WIN atingida ($ {new_session_profit:.2f})! Robo pausado para novas entradas."
         elif state.stop_loss_target is not None and new_session_profit <= -float(state.stop_loss_target):
-            should_disable = True
-            desc = f"Meta de LOSS atingida ($ {new_session_profit:.2f})! Robo desligado."
+            stop_target_hit = True
+            desc = f"Meta de LOSS atingida ($ {new_session_profit:.2f})! Robo pausado para novas entradas."
 
         # Salva o novo estado
         kv = {
@@ -10110,6 +11084,11 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
             "soros100_negative_cycles": int(new_soros100_negative_cycles if strategy_mode == "soros_100" else 0),
             "soros100_pending": bool(new_soros100_pending if strategy_mode == "soros_100" else False),
         }
+        if meta_kv_extra:
+            just_hit_meta_stop = bool(meta_kv_extra.pop("_just_hit_meta_stop", False))
+            kv.update(meta_kv_extra)
+        else:
+            just_hit_meta_stop = False
         
         # Usa o editor para salvar no TOML
         editor = ConfigTomlEditor(_runtime_config_path())
@@ -10130,11 +11109,27 @@ def _update_strategy_after_result(result: str, stake_used: float | None = None) 
                 session_profit=float(new_session_profit),
                 next_stake=float(new_stake),
                 description=desc,
-                disabled_after=bool(should_disable),
+                disabled_after=bool(should_disable or stop_target_hit),
             )
+        elif send_meta_whatsapp and meta_wa_payload:
+            try:
+                _send_meta_dias_whatsapp_update(**meta_wa_payload)
+            except Exception as exc:
+                logger.error("WhatsApp Meta Dias: falha ao enviar: %s", exc)
+
+        if just_hit_meta_stop:
+            logger.warning(
+                "META EM DIAS: meta atingida — desligando estratégia e solicitando parada do websocket/robô."
+            )
+            try:
+                request_emergency_stop()
+            except Exception:
+                pass
         
         if should_disable:
             logger.info("STOP ATINGIDO: %s", desc)
+        elif stop_target_hit:
+            logger.info("META FINANCEIRA ATINGIDA: %s", desc)
         else:
             logger.info("ESTRATÉGIA ATUALIZADA: Resultado=%s, Próxima entrada: $ %.2f (%s)", res.upper(), new_stake, desc)
         

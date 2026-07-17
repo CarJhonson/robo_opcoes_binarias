@@ -246,7 +246,18 @@ def _resolve_panel_timeout(config: BotConfig, timeout_seconds: float | None = No
 
 
 def _normalize_whatsapp_number(number: str) -> str:
-    return re.sub(r"\D+", "", str(number or ""))
+    raw = str(number or "").strip()
+    if not raw:
+        return ""
+    compact = re.sub(r"\s+", "", raw)
+    lower = compact.lower()
+    if lower.endswith("-group"):
+        digits = re.sub(r"\D+", "", compact[:-6])
+        return f"{digits}-group" if digits else ""
+    if lower.endswith("@g.us"):
+        digits = re.sub(r"\D+", "", compact.split("@", 1)[0])
+        return f"{digits}@g.us" if digits else ""
+    return re.sub(r"\D+", "", compact)
 
 
 def _parse_whatsapp_targets(numbers_csv: str | None) -> list[str]:

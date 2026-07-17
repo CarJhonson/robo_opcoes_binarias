@@ -719,6 +719,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._build_tab_levels()
         self._build_tab_mt5()
         self._build_tab_strategies()
+        self._build_tab_meta_dias()
         self._build_tab_strategy_credentials()
         self._build_tab_config()
         self._build_tab_puma_config()
@@ -738,6 +739,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._refresh_timer_roi()
         self._refresh_history_roi()
         self._refresh_expiry_menu_roi()
+        self._wire_history_result_read_mode_combos()
 
         self._cursor_timer = QtCore.QTimer(self)
         self._cursor_timer.timeout.connect(self._tick_cursor)
@@ -748,8 +750,25 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strategy_timer.timeout.connect(self._refresh_strategy_state)
         self._strategy_timer.start(5000)
 
+        # Meta em dias: religamento automático na virada do dia (se o processo já parou)
+        self._meta_resume_timer = QtCore.QTimer(self)
+        self._meta_resume_timer.timeout.connect(self._tick_meta_dias_auto_resume)
+        self._meta_resume_timer.start(30000)
+        self._meta_auto_resume_inflight = False
+
         self._init_ctrl_hook()
         self._register_hotkey_f8()
+        try:
+            from .config import load_config
+
+            cfg0 = load_config(self._config_path)
+            gui0 = getattr(cfg0, "gui", None)
+            mode0 = str(getattr(gui0, "last_robot_mode", "") or "").strip()
+            if mode0:
+                self._last_mode = mode0
+                self._last_dry_run = bool(getattr(gui0, "last_robot_dry_run", False))
+        except Exception:
+            pass
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self._stop_robot()
@@ -981,6 +1000,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_management_mode.addItem("Clássica", "classic")
         self._strat_management_mode.addItem("Soros Gale", "soros_gale")
         self._strat_management_mode.addItem("Soros 100%", "soros_100")
+        self._strat_management_mode.addItem("Meta em dias", "meta_dias")
         self._strat_management_mode.setToolTip(
             "Seleciona qual gestão automática o robô vai usar sem apagar as regras já existentes."
         )
@@ -994,7 +1014,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_soros_gale_enabled.setVisible(False)
 
         self._strat_soros_gale_levels = QtWidgets.QSpinBox()
-        self._strat_soros_gale_levels.setRange(1, 10)
+        self._strat_soros_gale_levels.setRange(1, 100)
         self._strat_soros_gale_levels.setValue(1)
         self._strat_soros_gale_levels.setToolTip(
             "Quantidade máxima de níveis do Soros Gale. Ao perder no último nível, o ciclo reinicia."
@@ -1031,8 +1051,66 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         form.addRow("", self._strat_allow_overlap_trades)
 
         self._strat_gale1_enabled = QtWidgets.QCheckBox("Ativar Reentrada (Gale 1) no Copy Trader")
-        self._strat_gale1_enabled.setToolTip("Se desativado, após LOSS o robô não faz Re-entrada (Gale 1) automaticamente.")
+        self._strat_gale1_enabled.setToolTip(
+            "Após LOSS, o robô clica CALL/PUT de novo no mesmo ativo (reentrada).\n"
+            "PUMA: não altera valor/tempo — decide FAVOR/CONTRA perto do fim e dá 2 cliques.\n"
+            "  • Cripto/híbrida (Próxima vela): antecipa N segundos (configurável).\n"
+            "  • Demais ativos: antecipa 1s (configurável).\n"
+            "Outros brokers: valor da reentrada = mão + bônus % (campo abaixo).\n"
+            "Com Soros Gale: use a opção de subida de nível para escolher se sobe a cada LOSS "
+            "ou somente no LOSS da reentrada."
+        )
         form.addRow("", self._strat_gale1_enabled)
+
+        self._strat_soros_gale_level_up_on = QtWidgets.QComboBox()
+        self._strat_soros_gale_level_up_on.addItem(
+            "Aumentar nível a cada LOSS (entrada ou reentrada)",
+            "every_loss",
+        )
+        self._strat_soros_gale_level_up_on.addItem(
+            "Aumentar nível somente no LOSS da reentrada (Gale 1)",
+            "gale_loss_only",
+        )
+        self._strat_soros_gale_level_up_on.setToolTip(
+            "Disponível com Soros Gale + Reentrada (Gale 1).\n"
+            "• A cada LOSS: sobe de nível já na entrada perdida (reentrada usa mão + bônus %).\n"
+            "• Somente na reentrada: LOSS na entrada mantém o nível; "
+            "só sobe se a reentrada também der LOSS."
+        )
+        form.addRow("Subida de nível (Soros Gale):", self._strat_soros_gale_level_up_on)
+
+        self._strat_gale1_bonus_percent = QtWidgets.QDoubleSpinBox()
+        self._strat_gale1_bonus_percent.setRange(0.0, 500.0)
+        self._strat_gale1_bonus_percent.setDecimals(2)
+        self._strat_gale1_bonus_percent.setSingleStep(1.0)
+        self._strat_gale1_bonus_percent.setValue(20.0)
+        self._strat_gale1_bonus_percent.setSuffix(" %")
+        self._strat_gale1_bonus_percent.setToolTip(
+            "Valor da reentrada (Gale 1) = mão que deu LOSS + este percentual.\n"
+            "Ex.: mão $ 5,00 e 20% => reentrada $ 6,00.\n"
+            "No PUMA a reentrada antecipada não altera o valor na tela."
+        )
+        form.addRow("Bônus da reentrada (Gale 1):", self._strat_gale1_bonus_percent)
+
+        self._strat_gale1_puma_crypto_early = QtWidgets.QSpinBox()
+        self._strat_gale1_puma_crypto_early.setRange(1, 30)
+        self._strat_gale1_puma_crypto_early.setValue(4)
+        self._strat_gale1_puma_crypto_early.setSuffix(" s")
+        self._strat_gale1_puma_crypto_early.setToolTip(
+            "PUMA + Gale 1: em cripto/híbrida (apareceu Próxima vela), quantos segundos "
+            "antes do fim usa FAVOR/CONTRA e reclica CALL/PUT (sem mudar valor/tempo)."
+        )
+        form.addRow("PUMA Gale — antecipação cripto/híbrida:", self._strat_gale1_puma_crypto_early)
+
+        self._strat_gale1_puma_normal_early = QtWidgets.QSpinBox()
+        self._strat_gale1_puma_normal_early.setRange(1, 15)
+        self._strat_gale1_puma_normal_early.setValue(1)
+        self._strat_gale1_puma_normal_early.setSuffix(" s")
+        self._strat_gale1_puma_normal_early.setToolTip(
+            "PUMA + Gale 1: em ativos sem Próxima vela, quantos segundos antes do fim "
+            "usa FAVOR/CONTRA e reclica CALL/PUT (sem mudar valor/tempo)."
+        )
+        form.addRow("PUMA Gale — antecipação normal:", self._strat_gale1_puma_normal_early)
 
         self._strat_recovery_enabled = QtWidgets.QCheckBox("Ativar mão de Recuperação (+50%)")
         self._strat_recovery_enabled.setToolTip("Se desativado, após 4 LOSS seguidos o robô mantém o valor base e não entra em recuperação.")
@@ -1058,6 +1136,36 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             "Otimiza a PUMA: no mesmo ativo, reaproveita ativo/tempo ja preparados e evita selecionar tudo de novo."
         )
         form.addRow("", self._strat_single_active_mode)
+
+        self._strat_single_active_skip_asset = QtWidgets.QCheckBox("Modo ativo unico: nao selecionar ativo")
+        self._strat_single_active_skip_asset.setToolTip(
+            "Se ativado, no modo ativo unico o robô nao abre/reseleciona o ativo na corretora."
+        )
+        form.addRow("", self._strat_single_active_skip_asset)
+
+        self._strat_single_active_skip_expiry = QtWidgets.QCheckBox("Modo ativo unico: nao selecionar tempo")
+        self._strat_single_active_skip_expiry.setToolTip(
+            "Se ativado, no modo ativo unico o robô nao altera a expiração/tempo na corretora."
+        )
+        form.addRow("", self._strat_single_active_skip_expiry)
+
+        self._strat_single_active_value_only = QtWidgets.QCheckBox("Modo ativo unico: preparar somente valor")
+        self._strat_single_active_value_only.setToolTip(
+            "Se ativado, no modo ativo unico o preparo da entrada mexe apenas no valor, sem reaplicar tempo."
+        )
+        form.addRow("", self._strat_single_active_value_only)
+
+        self._strat_single_active_ignore_timer_ocr = QtWidgets.QCheckBox("Modo ativo unico: ignorar OCR do cronometro")
+        self._strat_single_active_ignore_timer_ocr.setToolTip(
+            "Se ativado, no modo ativo unico o robô para de ler o cronômetro por OCR para iniciar a apuração do resultado."
+        )
+        form.addRow("", self._strat_single_active_ignore_timer_ocr)
+
+        self._strat_single_active_internal_timer = QtWidgets.QCheckBox("Modo ativo unico: usar cronometro interno (+30s)")
+        self._strat_single_active_internal_timer.setToolTip(
+            "Se ativado, no modo ativo unico o robô usa o tempo configurado + 30s para liberar a checagem do resultado."
+        )
+        form.addRow("", self._strat_single_active_internal_timer)
 
         self._strat_tf_pref = QtWidgets.QComboBox()
         self._strat_tf_pref.addItems(["Automático", "M1", "M5", "M15"])
@@ -1137,11 +1245,20 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_restart_after.toggled.connect(self._save_strategy_restart_after)
         self._strat_allow_overlap_trades.toggled.connect(self._save_strategy_allow_overlap_trades)
         self._strat_gale1_enabled.toggled.connect(self._save_strategy_gale1_enabled)
+        self._strat_soros_gale_level_up_on.currentIndexChanged.connect(self._save_strategy_soros_gale_level_up_on)
+        self._strat_gale1_bonus_percent.valueChanged.connect(self._save_strategy_gale1_bonus_percent)
+        self._strat_gale1_puma_crypto_early.valueChanged.connect(self._save_strategy_gale1_puma_crypto_early)
+        self._strat_gale1_puma_normal_early.valueChanged.connect(self._save_strategy_gale1_puma_normal_early)
         self._strat_recovery_enabled.toggled.connect(self._save_strategy_recovery_enabled)
         self._strat_accept_otc.toggled.connect(self._save_strategy_accept_otc)
         self._strat_asset_name_ocr_confirm.toggled.connect(self._save_strategy_asset_name_ocr_confirm)
         self._strat_first_half_hour_only.toggled.connect(self._save_strategy_first_half_hour_only)
         self._strat_single_active_mode.toggled.connect(self._save_strategy_single_active_mode)
+        self._strat_single_active_skip_asset.toggled.connect(self._save_strategy_single_active_actions)
+        self._strat_single_active_skip_expiry.toggled.connect(self._save_strategy_single_active_actions)
+        self._strat_single_active_value_only.toggled.connect(self._save_strategy_single_active_actions)
+        self._strat_single_active_ignore_timer_ocr.toggled.connect(self._save_strategy_single_active_actions)
+        self._strat_single_active_internal_timer.toggled.connect(self._save_strategy_single_active_actions)
         self._strat_tf_pref.currentIndexChanged.connect(self._save_strategy_tf_pref)
         self._strat_signal_source_filter.currentIndexChanged.connect(self._save_strategy_signal_source_filter)
         if self._strat_signal_source_filter.lineEdit() is not None:
@@ -1210,13 +1327,284 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_import_strategy_credentials.clicked.connect(self._import_strategy_whatsapp_credentials)
         self._btn_export_strategy_credentials.clicked.connect(self._export_strategy_whatsapp_credentials)
 
+    def _build_tab_meta_dias(self) -> None:
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        header = QtWidgets.QLabel("Gestão Meta em dias — de X até Y em N dias")
+        header.setStyleSheet("font-size: 14px; font-weight: bold;")
+        lay.addWidget(header)
+        tip = QtWidgets.QLabel(
+            "Informe banca inicial, meta final e dias. O robô calcula %/dia e valor da mão "
+            "(mão + soros; Gale 1 conta como 1 operação). Ops/dia = 0 → opera até bater a meta do dia. "
+            "Ao bater a meta do dia, desliga e no dia seguinte religa sozinho (WhatsApp incluso)."
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: #666;")
+        lay.addWidget(tip)
+
+        form = QtWidgets.QFormLayout()
+        self._meta_bank_initial = QtWidgets.QDoubleSpinBox()
+        self._meta_bank_initial.setRange(1.0, 10_000_000.0)
+        self._meta_bank_initial.setDecimals(2)
+        self._meta_bank_initial.setValue(1000.0)
+        form.addRow("Banca inicial ($):", self._meta_bank_initial)
+
+        self._meta_bank_target = QtWidgets.QDoubleSpinBox()
+        self._meta_bank_target.setRange(1.0, 10_000_000.0)
+        self._meta_bank_target.setDecimals(2)
+        self._meta_bank_target.setValue(2000.0)
+        form.addRow("Meta final ($):", self._meta_bank_target)
+
+        self._meta_days = QtWidgets.QSpinBox()
+        self._meta_days.setRange(1, 3650)
+        self._meta_days.setValue(30)
+        form.addRow("Quantidade de dias:", self._meta_days)
+
+        self._meta_ops_per_day = QtWidgets.QSpinBox()
+        self._meta_ops_per_day.setRange(0, 500)
+        self._meta_ops_per_day.setValue(0)
+        self._meta_ops_per_day.setSpecialValueText("Até bater a meta")
+        self._meta_ops_per_day.setToolTip(
+            "0 = sem limite de ops; opera até atingir a meta do dia.\n"
+            "Se > 0, o valor da mão é calculado para essa quantidade de operações/dia."
+        )
+        form.addRow("Operações por dia:", self._meta_ops_per_day)
+        lay.addLayout(form)
+
+        btns = QtWidgets.QHBoxLayout()
+        self._btn_meta_calc = QtWidgets.QPushButton("Recalcular plano")
+        self._btn_meta_start = QtWidgets.QPushButton("Usar esta gestão e iniciar plano")
+        self._btn_meta_start.setStyleSheet("background-color: #1976D2; color: white; font-weight: bold;")
+        btns.addWidget(self._btn_meta_calc)
+        btns.addWidget(self._btn_meta_start)
+        btns.addStretch(1)
+        lay.addLayout(btns)
+
+        self._meta_report = QtWidgets.QPlainTextEdit()
+        self._meta_report.setReadOnly(True)
+        self._meta_report.setMinimumHeight(220)
+        lay.addWidget(self._meta_report)
+        lay.addStretch(1)
+        self._tabs.addTab(w, "Gestão Meta Dias")
+
+        self._btn_meta_calc.clicked.connect(self._recalc_meta_dias_plan)
+        self._btn_meta_start.clicked.connect(self._start_meta_dias_plan)
+
+    def _meta_dias_inputs(self) -> tuple[float, float, int, int]:
+        bank0 = max(1.0, float(self._meta_bank_initial.value()))
+        target = max(bank0, float(self._meta_bank_target.value()))
+        days = max(1, int(self._meta_days.value()))
+        ops = max(0, int(self._meta_ops_per_day.value()))
+        return bank0, target, days, ops
+
+    def _recalc_meta_dias_plan(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import _meta_dias_build_plan_kv, _meta_dias_daily_pct
+
+            bank0, target, days, ops = self._meta_dias_inputs()
+            cfg = load_config(self._config_path)
+            payout = float(getattr(cfg, "payout", 0.85) or 0.85)
+            kv = _meta_dias_build_plan_kv(
+                bank_initial=bank0,
+                bank_target=target,
+                days=days,
+                ops_per_day=ops,
+                payout_rate=payout,
+                reset_progress=False,
+            )
+            daily_pct = _meta_dias_daily_pct(bank0, target, days)
+            self._meta_report.setPlainText(
+                "Prévia do plano (ainda não iniciado)\n"
+                f"- Banca inicial: $ {bank0:.2f}\n"
+                f"- Meta final: $ {target:.2f}\n"
+                f"- Dias: {days}\n"
+                f"- Ops/dia: {'até a meta' if ops <= 0 else ops}\n"
+                f"- % necessário por dia (composto): {daily_pct * 100:.3f}%\n"
+                f"- Meta do 1º dia: $ {float(kv['meta_day_goal']):.2f}\n"
+                f"- Mão base calculada: $ {float(kv['meta_base_stake']):.2f}\n"
+                "- Clique em 'Usar esta gestão e iniciar plano' para gravar e zerar o andamento."
+            )
+            self._append_ui_log(
+                f"[ui] Meta Dias prévia: {daily_pct * 100:.3f}%/dia | mão $ {float(kv['meta_base_stake']):.2f}"
+            )
+        except Exception as e:
+            logger.error("Erro ao recalcular Meta Dias: %s", e)
+            self._append_ui_log(f"[ui] erro ao recalcular Meta Dias: {e}")
+
+    def _start_meta_dias_plan(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import _meta_dias_build_plan_kv
+
+            bank0, target, days, ops = self._meta_dias_inputs()
+            cfg = load_config(self._config_path)
+            payout = float(getattr(cfg, "payout", 0.85) or 0.85)
+            kv = _meta_dias_build_plan_kv(
+                bank_initial=bank0,
+                bank_target=target,
+                days=days,
+                ops_per_day=ops,
+                payout_rate=payout,
+                reset_progress=True,
+            )
+            # Mantém a estratégia ligada se já estava; só troca o modo/plano.
+            kv["enabled"] = bool(getattr(cfg.strategy_state, "enabled", False))
+            self._editor.save_strategy_state_kv(kv)
+            self._strat_management_mode.blockSignals(True)
+            self._strat_management_mode.setCurrentIndex(3)
+            self._strat_management_mode.blockSignals(False)
+            self._update_strategy_rules_text()
+            self._refresh_strategy_state()
+            self._append_ui_log(
+                f"[ui] Meta Dias iniciada: $ {bank0:.2f} → $ {target:.2f} em {days} dias | "
+                f"mão $ {float(kv['meta_base_stake']):.2f}"
+            )
+        except Exception as e:
+            logger.error("Erro ao iniciar Meta Dias: %s", e)
+            self._append_ui_log(f"[ui] erro ao iniciar Meta Dias: {e}")
+
+    def _refresh_meta_dias_tab(self) -> None:
+        if not hasattr(self, "_meta_report"):
+            return
+        try:
+            from .config import load_config
+
+            cfg = load_config(self._config_path)
+            st = cfg.strategy_state
+            self._meta_bank_initial.blockSignals(True)
+            self._meta_bank_initial.setValue(float(getattr(st, "meta_bank_initial", 1000.0) or 1000.0))
+            self._meta_bank_initial.blockSignals(False)
+            self._meta_bank_target.blockSignals(True)
+            self._meta_bank_target.setValue(float(getattr(st, "meta_bank_target", 2000.0) or 2000.0))
+            self._meta_bank_target.blockSignals(False)
+            self._meta_days.blockSignals(True)
+            self._meta_days.setValue(int(getattr(st, "meta_days", 30) or 30))
+            self._meta_days.blockSignals(False)
+            self._meta_ops_per_day.blockSignals(True)
+            self._meta_ops_per_day.setValue(int(getattr(st, "meta_ops_per_day", 0) or 0))
+            self._meta_ops_per_day.blockSignals(False)
+
+            if str(getattr(st, "strategy_mode", "") or "") != "meta_dias":
+                self._meta_report.setPlainText(
+                    "Modo atual não é 'Meta em dias'.\n"
+                    "Ajuste os valores e clique em 'Usar esta gestão e iniciar plano',\n"
+                    "ou selecione 'Meta em dias' na aba Estratégias."
+                )
+                return
+
+            bank0 = float(getattr(st, "meta_bank_initial", 0) or 0)
+            target = float(getattr(st, "meta_bank_target", 0) or 0)
+            bank = float(getattr(st, "meta_current_bank", bank0) or bank0)
+            day_profit = float(getattr(st, "meta_day_profit", 0) or 0)
+            day_goal = float(getattr(st, "meta_day_goal", 0) or 0)
+            day_pct = float(getattr(st, "meta_day_pct", 0) or 0)
+            day_ops = int(getattr(st, "meta_day_ops", 0) or 0)
+            ops_day = int(getattr(st, "meta_ops_per_day", 0) or 0)
+            day_idx = int(getattr(st, "meta_day_index", 1) or 1)
+            days = int(getattr(st, "meta_days", 30) or 30)
+            base = float(getattr(st, "meta_base_stake", st.current_stake) or 0)
+            day_done = bool(getattr(st, "meta_daily_done", False))
+            plan_done = bool(getattr(st, "meta_plan_done", False))
+            phase = "mão soros" if bool(getattr(st, "meta_soros_pending", False)) else (
+                "aguardando gale" if bool(getattr(st, "meta_awaiting_gale", False)) else "mão base"
+            )
+            day_fill = 0.0 if day_goal <= 0 else (day_profit / day_goal) * 100.0
+            total_need = max(0.01, target - bank0)
+            total_fill = ((bank - bank0) / total_need) * 100.0
+            status = "em andamento"
+            if plan_done:
+                status = "META TOTAL ATINGIDA — pausado"
+            elif day_done:
+                status = "meta do dia atingida — religa sozinho no próximo dia"
+            ops_txt = f"{day_ops}" + (f"/{ops_day}" if ops_day > 0 else " (sem limite)")
+            self._meta_report.setPlainText(
+                "RELATÓRIO — Meta em dias\n"
+                f"Status: {status}\n"
+                f"Plano: $ {bank0:.2f} → $ {target:.2f} em {days} dias\n"
+                f"Dia atual: {day_idx}/{days} | fase: {phase}\n"
+                f"Meta do dia: $ {day_profit:.2f} / $ {day_goal:.2f} ({day_fill:.1f}%)\n"
+                f"% do dia (composto): {day_pct * 100:.3f}%\n"
+                f"Operações do dia: {ops_txt}\n"
+                f"Banca atual: $ {bank:.2f}\n"
+                f"Progresso total: {total_fill:.1f}% ($ {bank - bank0:.2f} de $ {total_need:.2f})\n"
+                f"Próxima mão base: $ {base:.2f}\n"
+                f"Próxima entrada: $ {float(st.current_stake):.2f}\n"
+                f"Descrição: {st.next_step_description}"
+            )
+        except Exception as e:
+            logger.error("Erro ao atualizar aba Meta Dias: %s", e)
+
     def _save_strategy_gale1_enabled(self) -> None:
         try:
             val = bool(self._strat_gale1_enabled.isChecked())
             self._editor.save_strategy_state_kv({"gale1_enabled": val})
+            self._sync_gale1_options_enabled()
+            self._update_strategy_rules_text()
             self._append_ui_log(f"[ui] gale 1 {'ativado' if val else 'desativado'}")
         except Exception as e:
             logger.error("Erro ao salvar gale1_enabled via UI: %s", e)
+
+    def _get_soros_gale_level_up_on(self) -> str:
+        try:
+            value = str(self._strat_soros_gale_level_up_on.currentData() or "").strip().lower()
+        except Exception:
+            value = ""
+        return "gale_loss_only" if value == "gale_loss_only" else "every_loss"
+
+    def _sync_gale1_options_enabled(self) -> None:
+        try:
+            gale1_on = bool(self._strat_gale1_enabled.isChecked())
+            self._strat_gale1_bonus_percent.setEnabled(gale1_on)
+            self._strat_gale1_puma_crypto_early.setEnabled(gale1_on)
+            self._strat_gale1_puma_normal_early.setEnabled(gale1_on)
+            self._strat_soros_gale_level_up_on.setEnabled(
+                gale1_on and self._get_strategy_management_mode() == "soros_gale"
+            )
+        except Exception:
+            pass
+
+    def _sync_soros_gale_level_up_on_enabled(self) -> None:
+        self._sync_gale1_options_enabled()
+
+    def _save_strategy_soros_gale_level_up_on(self) -> None:
+        try:
+            val = self._get_soros_gale_level_up_on()
+            self._editor.save_strategy_state_kv({"soros_gale_level_up_on": val})
+            self._update_strategy_rules_text()
+            label = (
+                "somente LOSS na reentrada (Gale 1)"
+                if val == "gale_loss_only"
+                else "a cada LOSS"
+            )
+            self._append_ui_log(f"[ui] subida de nível Soros Gale: {label}")
+        except Exception as e:
+            logger.error("Erro ao salvar soros_gale_level_up_on via UI: %s", e)
+
+    def _save_strategy_gale1_bonus_percent(self) -> None:
+        try:
+            val = max(0.0, float(self._strat_gale1_bonus_percent.value()))
+            self._editor.save_strategy_state_kv({"gale1_stake_bonus_percent": val})
+            self._update_strategy_rules_text()
+            self._append_ui_log(f"[ui] bônus da reentrada (Gale 1): {val:.2f}%")
+        except Exception as e:
+            logger.error("Erro ao salvar gale1_stake_bonus_percent via UI: %s", e)
+
+    def _save_strategy_gale1_puma_crypto_early(self) -> None:
+        try:
+            val = max(1, min(30, int(self._strat_gale1_puma_crypto_early.value())))
+            self._editor.save_strategy_state_kv({"gale1_puma_early_crypto_seconds": val})
+            self._append_ui_log(f"[ui] PUMA Gale antecipação cripto/híbrida: {val}s")
+        except Exception as e:
+            logger.error("Erro ao salvar gale1_puma_early_crypto_seconds via UI: %s", e)
+
+    def _save_strategy_gale1_puma_normal_early(self) -> None:
+        try:
+            val = max(1, min(15, int(self._strat_gale1_puma_normal_early.value())))
+            self._editor.save_strategy_state_kv({"gale1_puma_early_normal_seconds": val})
+            self._append_ui_log(f"[ui] PUMA Gale antecipação normal: {val}s")
+        except Exception as e:
+            logger.error("Erro ao salvar gale1_puma_early_normal_seconds via UI: %s", e)
 
     def _save_strategy_recovery_enabled(self) -> None:
         try:
@@ -1276,6 +1664,16 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         except Exception as e:
             logger.error("Erro ao salvar asset_name_ocr_confirm_enabled via UI da estratégia: %s", e)
 
+    def _save_asset_require_symbol_match(self) -> None:
+        try:
+            val = bool(self._asset_require_symbol_match.isChecked())
+            self._editor.save_gui_kv({"asset_require_symbol_match": val})
+            self._append_ui_log(
+                f"[ui] match OCR do nome no resultado da busca IQ {'ativado' if val else 'desativado'}"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar asset_require_symbol_match via UI: %s", e)
+
     def _save_strategy_first_half_hour_only(self) -> None:
         try:
             val = bool(self._strat_first_half_hour_only.isChecked())
@@ -1295,6 +1693,27 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             )
         except Exception as e:
             logger.error("Erro ao salvar single_active_mode via UI: %s", e)
+
+    def _save_strategy_single_active_actions(self) -> None:
+        try:
+            kv = {
+                "single_active_skip_asset_selection": bool(self._strat_single_active_skip_asset.isChecked()),
+                "single_active_skip_expiry_selection": bool(self._strat_single_active_skip_expiry.isChecked()),
+                "single_active_prepare_value_only": bool(self._strat_single_active_value_only.isChecked()),
+                "single_active_ignore_timer_ocr": bool(self._strat_single_active_ignore_timer_ocr.isChecked()),
+                "single_active_use_internal_result_timer": bool(self._strat_single_active_internal_timer.isChecked()),
+            }
+            self._editor.save_strategy_state_kv(kv)
+            self._append_ui_log(
+                "[ui] acoes do modo ativo unico salvas: "
+                f"ativo={'on' if kv['single_active_skip_asset_selection'] else 'off'} | "
+                f"tempo={'on' if kv['single_active_skip_expiry_selection'] else 'off'} | "
+                f"valor={'on' if kv['single_active_prepare_value_only'] else 'off'} | "
+                f"ocr_timer={'off' if kv['single_active_ignore_timer_ocr'] else 'on'} | "
+                f"timer_interno={'on' if kv['single_active_use_internal_result_timer'] else 'off'}"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar acoes single_active via UI: %s", e)
 
     def _save_strategy_tf_pref(self) -> None:
         try:
@@ -1354,7 +1773,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             if strategy_mode is None
             else str(strategy_mode or "").strip().lower()
         )
-        if mode not in {"classic", "soros_gale", "soros_100"}:
+        if mode not in {"classic", "soros_gale", "soros_100", "meta_dias"}:
             mode = "soros_gale" if bool(soros_gale_enabled) else "classic"
         sg_enabled = mode == "soros_gale"
         sg_levels = max(
@@ -1380,11 +1799,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             "last_result": "",
             "soros_gale_current_level": 1,
             "soros_gale_current_hand": 1,
+            "meta_soros_pending": False,
+            "meta_awaiting_gale": False,
+            "meta_daily_done": False,
+            "meta_plan_done": False,
         }
         if sg_enabled:
             kv["next_step_description"] = f"Soros Gale: Nível 1/{sg_levels} - aguardando 1a mão"
         elif mode == "soros_100":
             kv["next_step_description"] = "Soros 100%: aguardando mão base"
+        elif mode == "meta_dias":
+            kv["next_step_description"] = "Meta em dias: configure e inicie o plano na aba Gestão Meta Dias"
         else:
             kv["next_step_description"] = "Ciclo resetado - Primeira entrada"
         return kv
@@ -1394,7 +1819,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             value = str(self._strat_management_mode.currentData() or "").strip().lower()
         except Exception:
             value = ""
-        if value not in {"classic", "soros_gale", "soros_100"}:
+        if value not in {"classic", "soros_gale", "soros_100", "meta_dias"}:
             value = "classic"
         return value
 
@@ -1418,11 +1843,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._editor.save_strategy_state_kv(kv)
             self._update_strategy_rules_text()
             self._refresh_strategy_state()
+            try:
+                self._refresh_meta_dias_tab()
+            except Exception:
+                pass
             mode_label = "Clássica"
             if mode == "soros_gale":
                 mode_label = "Soros Gale"
             elif mode == "soros_100":
                 mode_label = "Soros 100%"
+            elif mode == "meta_dias":
+                mode_label = "Meta em dias"
             self._append_ui_log(f"[ui] gestão selecionada: {mode_label}")
         except Exception as e:
             logger.error("Erro ao salvar strategy_mode via UI: %s", e)
@@ -1506,16 +1937,62 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             payout_percent = 85.0
 
         if strategy_mode == "soros_gale":
+            level_up_on = "every_loss"
+            try:
+                level_up_on = self._get_soros_gale_level_up_on()
+            except Exception:
+                level_up_on = "every_loss"
+            gale1_on = False
+            try:
+                gale1_on = bool(self._strat_gale1_enabled.isChecked())
+            except Exception:
+                gale1_on = False
+            gale1_bonus = 20.0
+            try:
+                gale1_bonus = max(0.0, float(self._strat_gale1_bonus_percent.value()))
+            except Exception:
+                gale1_bonus = 20.0
+            if gale1_on and level_up_on == "gale_loss_only":
+                level_rule = (
+                    "3. Com reentrada ligada e 'somente LOSS na reentrada': LOSS na entrada "
+                    f"NÃO sobe o nível (reentrada = mão + {gale1_bonus:.0f}%); "
+                    "só sobe se a reentrada também der LOSS.\n"
+                )
+                reentry_rule = (
+                    f"8. Com 'Ativar Reentrada (Gale 1)' ligado: após LOSS na entrada o robô "
+                    f"clica CALL/PUT de novo com a mão perdida + {gale1_bonus:.0f}%. "
+                    "Se a reentrada ganhar, mantém o nível; se perder, sobe de nível.\n"
+                )
+            elif gale1_on:
+                level_rule = (
+                    f"3. Se houver LOSS em qualquer mão/entrada, o robô sobe para o próximo nível "
+                    f"até o máximo de {soros_gale_levels} nível(is). "
+                    f"A reentrada imediata usa a mão perdida + {gale1_bonus:.0f}%.\n"
+                )
+                reentry_rule = (
+                    f"8. Com 'Ativar Reentrada (Gale 1)' ligado, após LOSS o robô clica CALL/PUT de novo "
+                    f"(mesmo ativo) com mão + {gale1_bonus:.0f}%. "
+                    "Se a reentrada estiver desligada, espera o próximo sinal.\n"
+                )
+            else:
+                level_rule = (
+                    f"3. Se houver LOSS em qualquer mão, o robô sobe para o próximo nível "
+                    f"até o máximo de {soros_gale_levels} nível(is).\n"
+                )
+                reentry_rule = (
+                    "8. Com 'Ativar Reentrada (Gale 1)' ligado, após LOSS o robô clica CALL/PUT de novo na hora (mesmo ativo) "
+                    f"com a mão perdida + bônus configurado.\n"
+                )
             self._strat_rules_info.setText(
                 "Regras da Estratégia Soros Gale:\n"
                 "1. A 1a mão do nível 1 usa o valor inicial configurado.\n"
                 f"2. Se WIN na 1a mão, a 2a mão do mesmo nível usa valor + lucro do payout configurado ({payout_percent:.2f}%).\n"
-                f"3. Se houver LOSS em qualquer mão, o robô sobe para o próximo nível até o máximo de {soros_gale_levels} nível(is).\n"
+                f"{level_rule}"
                 "4. Se houver LOSS na 2a mão, a perda líquida do nível continua sendo a 1a mão daquele nível.\n"
                 "5. A 1a mão do próximo nível é calculada como metade do prejuízo acumulado das 1as mãos perdidas.\n"
                 "6. Se vencer a 2a mão, fecha um nível completo no gain, volta para o nível 1 e continua operando.\n"
                 "7. Se perder no último nível configurado, aceita o stop dos níveis, reinicia do nível 1 e continua operando.\n"
-                "8. O Gale é sempre no próximo sinal, nunca duas entradas no mesmo sinal.\n"
+                f"{reentry_rule}"
                 "9. O robô só para se atingir a Meta de Win/Loss da sessão, quando essas metas estiverem configuradas.\n"
                 "10. Quando este modo está ativo, a mão de Soros/Recuperação antiga não é usada."
             )
@@ -1533,6 +2010,29 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 "7. Do 7o ao 8o ciclo negativo a mão base sobe para 200% do valor inicial.\n"
                 "8. Ao atingir 8 ciclos negativos, a gestão para e o robô desliga a estratégia.\n"
                 "9. Quando este modo está ativo, Recuperação, Soros antigo e Soros Gale não são usados."
+            )
+            return
+
+        if strategy_mode == "meta_dias":
+            gale1_on = False
+            try:
+                gale1_on = bool(self._strat_gale1_enabled.isChecked())
+            except Exception:
+                gale1_on = False
+            self._strat_rules_info.setText(
+                "Regras da Gestão Meta em dias:\n"
+                "1. Informe banca inicial, meta final e quantidade de dias na aba 'Gestão Meta Dias'.\n"
+                "2. O robô calcula o % necessário por dia (juros compostos) e a mão base.\n"
+                "3. Cada operação = mão normal + mão de soros (se WIN na base).\n"
+                "4. Com Gale 1 ligado, a reentrada (2 cliques no PUMA) ainda conta como 1 operação.\n"
+                "5. Se ops/dia estiver definido, o valor da mão considera essa quantidade; "
+                "se for 0, opera até bater a meta do dia.\n"
+                "6. Ao bater a meta do dia (ou a total), o robô DESLIGA a estratégia, "
+                "para o websocket e envia WhatsApp avisando.\n"
+                f"7. Gale 1 está {'ligado' if gale1_on else 'desligado'} na aba Estratégias.\n"
+                "8. O andamento diário/total entra em cada mensagem de resultado no WhatsApp.\n"
+                "9. No próximo dia o robô RELIGA SOZINHO (estratégia + Copy Trader) "
+                "e avisa no WhatsApp — deixe o Manager aberto ou o processo do Copy Trader rodando."
             )
             return
 
@@ -1555,7 +2055,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             f"{item4}\n"
             f"{item5}\n"
             f"{item6}\n"
-            f"{item7}"
+            f"{item7}\n"
+            "8. Com 'Ativar Reentrada (Gale 1)' ligado, após LOSS o robô clica CALL/PUT de novo na hora no mesmo ativo "
+            f"com a mão perdida + bônus configurado (padrão 20%)."
         )
 
     def _round_money(self, value: float) -> float:
@@ -1787,7 +2289,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             cfg = load_config(self._config_path)
             state = cfg.strategy_state
             strategy_mode = str(getattr(state, "strategy_mode", "") or "").strip().lower()
-            if strategy_mode not in {"classic", "soros_gale", "soros_100"}:
+            if strategy_mode not in {"classic", "soros_gale", "soros_100", "meta_dias"}:
                 strategy_mode = "soros_gale" if bool(getattr(state, "soros_gale_enabled", False)) else "classic"
             
             # Bloqueia sinais para evitar loop ao carregar do arquivo
@@ -1796,7 +2298,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._strat_initial_stake.blockSignals(False)
 
             self._strat_management_mode.blockSignals(True)
-            idx = {"classic": 0, "soros_gale": 1, "soros_100": 2}.get(strategy_mode, 0)
+            idx = {"classic": 0, "soros_gale": 1, "soros_100": 2, "meta_dias": 3}.get(strategy_mode, 0)
             self._strat_management_mode.setCurrentIndex(int(idx))
             self._strat_management_mode.blockSignals(False)
 
@@ -1881,10 +2383,42 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     f"- Faixa 3: 6-7 negativos -> base $ {float(state.initial_stake) * 2.0:.2f}\n"
                     "- No 8o negativo a gestão para"
                 )
+            elif strategy_mode == "meta_dias":
+                day_profit = float(getattr(state, "meta_day_profit", 0.0) or 0.0)
+                day_goal = float(getattr(state, "meta_day_goal", 0.0) or 0.0)
+                day_ops = int(getattr(state, "meta_day_ops", 0) or 0)
+                ops_day = int(getattr(state, "meta_ops_per_day", 0) or 0)
+                day_idx = int(getattr(state, "meta_day_index", 1) or 1)
+                days = int(getattr(state, "meta_days", 30) or 30)
+                bank = float(getattr(state, "meta_current_bank", 0.0) or 0.0)
+                target = float(getattr(state, "meta_bank_target", 0.0) or 0.0)
+                pct = 0.0 if day_goal <= 0 else (day_profit / day_goal) * 100.0
+                ops_txt = f"{day_ops}" + (f"/{ops_day}" if ops_day > 0 else "")
+                color = "#4CAF50" if day_profit >= day_goal > 0 else ("#f44336" if day_profit < 0 else "#666")
+                self._strat_cycle_status_label.setText(
+                    f"Meta dias: dia {day_idx}/{days} | dia $ {day_profit:.2f}/$ {day_goal:.2f} ({pct:.0f}%) | ops {ops_txt}"
+                )
+                self._strat_cycle_status_label.setStyleSheet(f"font-weight: bold; color: {color};")
+                phase = "mão soros" if bool(getattr(state, "meta_soros_pending", False)) else (
+                    "aguardando gale" if bool(getattr(state, "meta_awaiting_gale", False)) else "mão base"
+                )
+                self._strat_cycle_table.setPlainText(
+                    "Gestão Meta em dias\n"
+                    f"- Fase: {phase}\n"
+                    f"- Mão base: $ {float(getattr(state, 'meta_base_stake', state.current_stake) or 0):.2f}\n"
+                    f"- Banca atual: $ {bank:.2f} → meta $ {target:.2f}\n"
+                    f"- Meta do dia: $ {day_goal:.2f} ({float(getattr(state, 'meta_day_pct', 0) or 0) * 100:.2f}%/dia)\n"
+                    "- Detalhes e relatório: aba Gestão Meta Dias"
+                )
             else:
                 self._strat_cycle_status_label.setText("Ciclo Clássico: sem progressão especial")
                 self._strat_cycle_status_label.setStyleSheet("font-weight: bold; color: #666;")
                 self._strat_cycle_table.setPlainText(">> = nível atual\nGestão clássica ativa")
+
+            try:
+                self._refresh_meta_dias_tab()
+            except Exception:
+                pass
 
             try:
                 whatsapp_status_path = Path.cwd() / "soros_gale_whatsapp_status.json"
@@ -1953,6 +2487,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     mode_label = "Soros Gale"
                 elif strategy_mode == "soros_100":
                     mode_label = "Soros 100%"
+                elif strategy_mode == "meta_dias":
+                    mode_label = "Meta em dias"
                 self._strat_status_label.setText(f"Status: EM EXECUÇÃO ({mode_label})")
                 self._strat_status_label.setStyleSheet("font-weight: bold; color: #4CAF50;")
             else:
@@ -1963,6 +2499,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     self._strat_status_label.setStyleSheet("font-weight: bold; color: #FF9800;")
                 elif strategy_mode == "soros_100":
                     self._strat_status_label.setText("Status: Soros 100% configurado, mas a estratégia está desligada")
+                    self._strat_status_label.setStyleSheet("font-weight: bold; color: #FF9800;")
+                elif strategy_mode == "meta_dias":
+                    self._strat_status_label.setText("Status: Meta em dias configurada, mas a estratégia está desligada")
                     self._strat_status_label.setStyleSheet("font-weight: bold; color: #FF9800;")
                 else:
                     self._strat_status_label.setText("Status: Estratégia Desativada")
@@ -1979,8 +2518,43 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             try:
                 self._strat_gale1_enabled.blockSignals(True)
                 self._strat_gale1_enabled.setChecked(bool(getattr(state, "gale1_enabled", True)))
-                self._strat_gale1_enabled.setEnabled(strategy_mode == "classic")
+                self._strat_gale1_enabled.setEnabled(True)
                 self._strat_gale1_enabled.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                level_up_on = str(getattr(state, "soros_gale_level_up_on", "every_loss") or "every_loss").strip().lower()
+                if level_up_on not in {"every_loss", "gale_loss_only"}:
+                    level_up_on = "every_loss"
+                self._strat_soros_gale_level_up_on.blockSignals(True)
+                idx = self._strat_soros_gale_level_up_on.findData(level_up_on)
+                self._strat_soros_gale_level_up_on.setCurrentIndex(idx if idx >= 0 else 0)
+                self._strat_soros_gale_level_up_on.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                bonus = max(0.0, float(getattr(state, "gale1_stake_bonus_percent", 20.0) or 20.0))
+                self._strat_gale1_bonus_percent.blockSignals(True)
+                self._strat_gale1_bonus_percent.setValue(bonus)
+                self._strat_gale1_bonus_percent.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                crypto_s = max(1, min(30, int(getattr(state, "gale1_puma_early_crypto_seconds", 4) or 4)))
+                self._strat_gale1_puma_crypto_early.blockSignals(True)
+                self._strat_gale1_puma_crypto_early.setValue(crypto_s)
+                self._strat_gale1_puma_crypto_early.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                normal_s = max(1, min(15, int(getattr(state, "gale1_puma_early_normal_seconds", 1) or 1)))
+                self._strat_gale1_puma_normal_early.blockSignals(True)
+                self._strat_gale1_puma_normal_early.setValue(normal_s)
+                self._strat_gale1_puma_normal_early.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                self._sync_gale1_options_enabled()
             except Exception:
                 pass
             try:
@@ -2004,6 +2578,46 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 self._strat_single_active_mode.blockSignals(True)
                 self._strat_single_active_mode.setChecked(bool(getattr(state, "single_active_mode", False)))
                 self._strat_single_active_mode.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                self._strat_single_active_skip_asset.blockSignals(True)
+                self._strat_single_active_skip_asset.setChecked(
+                    bool(getattr(state, "single_active_skip_asset_selection", False))
+                )
+                self._strat_single_active_skip_asset.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                self._strat_single_active_skip_expiry.blockSignals(True)
+                self._strat_single_active_skip_expiry.setChecked(
+                    bool(getattr(state, "single_active_skip_expiry_selection", False))
+                )
+                self._strat_single_active_skip_expiry.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                self._strat_single_active_value_only.blockSignals(True)
+                self._strat_single_active_value_only.setChecked(
+                    bool(getattr(state, "single_active_prepare_value_only", False))
+                )
+                self._strat_single_active_value_only.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                self._strat_single_active_ignore_timer_ocr.blockSignals(True)
+                self._strat_single_active_ignore_timer_ocr.setChecked(
+                    bool(getattr(state, "single_active_ignore_timer_ocr", False))
+                )
+                self._strat_single_active_ignore_timer_ocr.blockSignals(False)
+            except Exception:
+                pass
+            try:
+                self._strat_single_active_internal_timer.blockSignals(True)
+                self._strat_single_active_internal_timer.setChecked(
+                    bool(getattr(state, "single_active_use_internal_result_timer", False))
+                )
+                self._strat_single_active_internal_timer.blockSignals(False)
             except Exception:
                 pass
             try:
@@ -2060,17 +2674,26 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 "initial_stake": initial_val,
                 "soros_gale_enabled": soros_gale_enabled,
                 "soros_gale_levels": soros_gale_levels,
+                "soros_gale_level_up_on": self._get_soros_gale_level_up_on(),
+                "gale1_stake_bonus_percent": max(0.0, float(self._strat_gale1_bonus_percent.value())),
+                "gale1_puma_early_crypto_seconds": max(1, min(30, int(self._strat_gale1_puma_crypto_early.value()))),
+                "gale1_puma_early_normal_seconds": max(1, min(15, int(self._strat_gale1_puma_normal_early.value()))),
             }
             
+            meta_resume_wa = None
             # Se estiver ligando agora, inicia nova sessão e define o inicial se necessário
             if new_enabled:
                 # --- VERIFICA LICENÇA ANTES DE LIGAR ---
-                from .gui_bot import IqOptionGuiBot
+                from .gui_bot import IqOptionGuiBot, clear_emergency_stop
                 checker = IqOptionGuiBot(cfg)
                 if not checker._check_license():
                     self._append_ui_log("[ui] erro: Licença inválida ou expirada. Robô não pode ser ligado.")
                     return
                 
+                try:
+                    clear_emergency_stop()
+                except Exception:
+                    pass
                 kv["session_profit"] = 0.0
                 kv.update(
                     self._build_strategy_cycle_defaults(
@@ -2080,6 +2703,16 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                         soros_gale_levels=soros_gale_levels,
                     )
                 )
+                if strategy_mode == "meta_dias":
+                    from .gui_bot import build_meta_dias_resume_kv
+
+                    st0 = cfg.strategy_state
+                    payout = float(getattr(cfg, "payout", 0.85) or 0.85)
+                    meta_kv, meta_resume_wa = build_meta_dias_resume_kv(
+                        st0, payout_rate=payout
+                    )
+                    kv.update(meta_kv)
+                    # build_meta_dias_resume_kv já define enabled/stakes; mantém o resto do kv.
                 self._append_ui_log("[ui] monitoramento ligado: Iniciando nova sessão de lucro")
             else:
                 self._append_ui_log("[ui] monitoramento desligado")
@@ -2088,11 +2721,86 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             
             # Também salva a config de restart (que fica no gui)
             self._editor.save_gui_kv({"restart_after_trade": self._strat_restart_after.isChecked()})
+
+            if new_enabled and strategy_mode == "meta_dias" and meta_resume_wa:
+                try:
+                    from .gui_bot import _send_meta_dias_whatsapp_text
+
+                    _send_meta_dias_whatsapp_text(meta_resume_wa)
+                    self._append_ui_log("[ui] WhatsApp Meta Dias: aviso de religamento enviado")
+                except Exception as wa_exc:
+                    self._append_ui_log(f"[ui] WhatsApp Meta Dias (religar): {wa_exc}")
             
             self._refresh_strategy_state()
             self._append_ui_log(f"[ui] estratégia {'ligada' if new_enabled else 'desligada'}")
         except Exception as e:
             self._append_ui_log(f"[ui] erro ao alternar estratégia: {e}")
+
+    def _persist_last_robot_mode(self, mode: str, dry_run: bool = False) -> None:
+        mode_norm = str(mode or "").strip().lower()
+        if not mode_norm:
+            return
+        try:
+            self._editor.save_gui_kv(
+                {
+                    "last_robot_mode": mode_norm,
+                    "last_robot_dry_run": bool(dry_run),
+                }
+            )
+        except Exception:
+            pass
+
+    def _tick_meta_dias_auto_resume(self) -> None:
+        """Se o Copy Trader já parou, religa Meta em dias no próximo dia e reinicia o modo."""
+        if bool(getattr(self, "_meta_auto_resume_inflight", False)):
+            return
+        try:
+            proc = getattr(self, "_proc", None)
+            if proc is not None and proc.poll() is None:
+                # Processo ainda vivo (ex.: CLI aguardando virada do dia) — ele mesmo religa.
+                return
+        except Exception:
+            pass
+        self._meta_auto_resume_inflight = True
+        try:
+            from .gui_bot import try_auto_resume_meta_dias
+
+            resumed = bool(try_auto_resume_meta_dias(self._config_path))
+            if not resumed:
+                return
+            self._append_ui_log(
+                "[ui] Meta Dias: religamento automático no novo dia — estratégia ligada"
+            )
+            try:
+                self._refresh_strategy_state()
+            except Exception:
+                pass
+            mode = str(getattr(self, "_last_mode", None) or "").strip().lower()
+            if not mode:
+                try:
+                    from .config import load_config
+
+                    gui = getattr(load_config(self._config_path), "gui", None)
+                    mode = str(getattr(gui, "last_robot_mode", "") or "").strip().lower()
+                    self._last_dry_run = bool(getattr(gui, "last_robot_dry_run", False))
+                except Exception:
+                    mode = ""
+            if mode == "mt5-monitor":
+                dry = bool(getattr(self, "_last_dry_run", False))
+                self._append_ui_log("[ui] Meta Dias: reiniciando Copy Trader (mt5-monitor) após religamento")
+                self._start_mt5_monitor(dry_run=dry)
+            elif mode in {"api", "gui", "grid", "multi"}:
+                dry = bool(getattr(self, "_last_dry_run", False))
+                self._append_ui_log(f"[ui] Meta Dias: reiniciando modo '{mode}' após religamento")
+                self._start_mode(mode, dry_run=dry)
+            else:
+                self._append_ui_log(
+                    "[ui] Meta Dias: estratégia religada; inicie o Copy Trader manualmente se necessário"
+                )
+        except Exception as exc:
+            self._append_ui_log(f"[ui] Meta Dias auto-religar: {exc}")
+        finally:
+            self._meta_auto_resume_inflight = False
 
     def _reset_strategy_cycle(self) -> None:
         try:
@@ -2253,6 +2961,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         history_capture_row.addWidget(self._btn_save_history_roi)
         history_capture_row.addWidget(self._btn_test_history_roi)
         form.addRow("Captura ROI Histórico:", history_capture_row)
+
+        self._history_result_read_mode = self._create_history_result_read_mode_combo()
+        form.addRow("Leitura do resultado:", self._history_result_read_mode)
 
         form.addRow("", QtWidgets.QLabel("Mosaico (grid 2x2)"))
 
@@ -2440,6 +3151,15 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._asset_name_ocr_confirm_enabled = QtWidgets.QCheckBox("Confirmar ativo selecionado via OCR do ROI Nome Ativo")
         self._asset_name_ocr_confirm_enabled.setChecked(False)
         form.addRow("", self._asset_name_ocr_confirm_enabled)
+        self._asset_require_symbol_match = QtWidgets.QCheckBox(
+            "Exigir nome do ativo no OCR do primeiro resultado da busca (IQ)"
+        )
+        self._asset_require_symbol_match.setChecked(False)
+        self._asset_require_symbol_match.setToolTip(
+            "Desligado (padrao): seleciona o primeiro resultado aberto da busca sem comparar o texto OCR com o par do sinal.\n"
+            "Ligado: cancela com result_not_matching_signal quando o OCR nao bater com o ativo (ex.: EURNZD vs YEURNZT)."
+        )
+        form.addRow("", self._asset_require_symbol_match)
 
         roi_capture_row = QtWidgets.QHBoxLayout()
         self._roi_asset_x1 = QtWidgets.QLineEdit()
@@ -2819,6 +3539,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         )
         self._btn_test_iq_expiry_selector.clicked.connect(self._test_expiry_menu_roi)
         self._iq_asset_mode.currentIndexChanged.connect(self._save_iq_asset_mode)
+        self._asset_require_symbol_match.toggled.connect(self._save_asset_require_symbol_match)
         self._btn_test_result_balloon_cv.clicked.connect(self._test_result_balloon_cv)
         self._btn_test_result_balloon_ocr.clicked.connect(self._test_result_balloon_ocr)
 
@@ -2907,9 +3628,20 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._signal_max_age.setToolTip("Idade maxima do sinal recebida pelo mt5-monitor antes de ignorar o trade. Vale para IQ/Bullex e PUMA.")
         form.addRow("Atraso máx do sinal IQ/PUMA (s):", self._signal_max_age)
 
+        self._mt5_history_result_read_mode = self._create_history_result_read_mode_combo()
+        form.addRow("Leitura resultado histórico:", self._mt5_history_result_read_mode)
+
         self._asset_avoid_otc = QtWidgets.QCheckBox("Evitar OTC (Detectar via OCR)")
         self._asset_avoid_otc.setToolTip("Se o sinal não for OTC e o robô abrir um OTC por engano, ele tentará corrigir.")
         form.addRow("", self._asset_avoid_otc)
+
+        self._btn_panel_result_first = QtWidgets.QPushButton()
+        self._btn_panel_result_first.setCheckable(True)
+        self._btn_panel_result_first.setToolTip(
+            "Quando ligado, ao apurar o resultado o robô consulta primeiro o painel pelo signal_key/signal_id antes da leitura local."
+        )
+        self._update_panel_result_first_button(False)
+        form.addRow("Resultado painel 1º:", self._btn_panel_result_first)
         
         lay.addLayout(form)
 
@@ -2952,6 +3684,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._signal_source.currentIndexChanged.connect(self._on_signal_source_changed)
         self._copy_trader_broker.currentIndexChanged.connect(lambda _i: self._update_how_it_works_text())
         self._copy_trader_broker.currentIndexChanged.connect(lambda _i: self._save_copy_trader_broker())
+        self._btn_panel_result_first.toggled.connect(self._save_panel_result_first_toggle)
 
     def _update_how_it_works_text(self) -> None:
         """Atualiza o texto explicativo baseado no modo selecionado (Local vs WebSocket)."""
@@ -2998,6 +3731,30 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._mt5_bridge_path.setEnabled(not is_pusher)
         self._mt5_port.setEnabled(not is_pusher)
         self._update_how_it_works_text()
+
+    def _update_panel_result_first_button(self, enabled: bool) -> None:
+        self._btn_panel_result_first.setText(
+            "PAINEL PRIMEIRO: ON" if enabled else "PAINEL PRIMEIRO: OFF"
+        )
+        self._btn_panel_result_first.setStyleSheet(
+            (
+                "background-color: #2E7D32; color: white; font-weight: bold; padding: 6px;"
+                if enabled
+                else "background-color: #616161; color: white; font-weight: bold; padding: 6px;"
+            )
+        )
+
+    def _save_panel_result_first_toggle(self) -> None:
+        try:
+            enabled = bool(self._btn_panel_result_first.isChecked())
+            self._editor.save_gui_kv({"prefer_panel_result_first": enabled})
+            self._update_panel_result_first_button(enabled)
+            self._append_ui_log(
+                "[ui] prioridade de resultado via painel "
+                + ("ativada" if enabled else "desativada")
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar prefer_panel_result_first via UI: %s", e)
 
     def _broker_window_hint(self, broker: str) -> str:
         broker_norm = str(broker or "").strip().lower()
@@ -3460,12 +4217,14 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     return
 
                 tag = str(int(time.time()))
-                self._append_ui_log("[ui] Teste clique PUMA histórico: abrindo histórico e lendo último item por OCR")
+                self._append_ui_log("[ui] Teste clique PUMA histórico: abrindo histórico e lendo último item")
                 res = bot._detect_last_trade_from_history_roi(bot._gui, debug_tag=tag)
                 if not res:
-                    self._append_ui_log("[ui] OCR histórico PUMA: não foi possível ler o último item")
+                    self._append_ui_log("[ui] Histórico PUMA: não foi possível ler o último item")
                 else:
                     result = str(res.get("result") or "").strip().lower() or "desconhecido"
+                    method = str(res.get("method") or "ocr").strip().lower()
+                    detection_reason = str(res.get("detection_reason") or "").strip()
                     profit = res.get("profit")
                     profit_text = str(res.get("profit_text") or "").strip()
                     profit_top_text = str(res.get("profit_top_text") or "").strip()
@@ -3473,7 +4232,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     text = str(res.get("text") or "").strip()
                     crop_source = str(res.get("crop_source") or "").strip()
                     self._append_ui_log(
-                        f"[ui] OCR histórico PUMA: result={result} profit={profit} profit_top_text={profit_top_text} profit_text={profit_text} stake_text={stake_text} source={crop_source} text={text}"
+                        f"[ui] Histórico PUMA ({method}): result={result} reason={detection_reason or '-'} profit={profit} profit_top_text={profit_top_text} profit_text={profit_text} stake_text={stake_text} source={crop_source} text={text}"
                     )
                     if result == "win":
                         self._append_ui_log("[ui] OCR histórico PUMA: último item identificado como WIN")
@@ -3724,6 +4483,33 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         form.addRow("ROI Histórico:", puma_history_top_row)
         form.addRow("Captura ROI Histórico:", puma_history_row)
 
+        self._puma_operations_roi_edit, self._btn_puma_operations_test, self._puma_operations_x1, self._puma_operations_y1, self._puma_operations_x2, self._puma_operations_y2, self._btn_puma_operations_p1, self._btn_puma_operations_p2, self._btn_puma_operations_calc, puma_operations_top_row, puma_operations_row = _roi_row()
+        form.addRow("ROI Operações (ROI ao vivo):", puma_operations_top_row)
+        form.addRow("Captura ROI Operações:", puma_operations_row)
+
+        self._puma_live_bias_enabled = QtWidgets.QCheckBox(
+            "Monitorar a favor/contra na aba Operações (CV + card na tela)"
+        )
+        self._puma_live_bias_enabled.setChecked(True)
+        self._puma_live_bias_enabled.setToolTip(
+            "Assim que a operação abre, o robô clica em Operações e lê continuamente a cor do preço/ROI "
+            "(verde=a favor, vermelho=contra), mostrando um card no topo da tela."
+        )
+        form.addRow("", self._puma_live_bias_enabled)
+
+        self._puma_history_result_read_mode = self._create_history_result_read_mode_combo()
+        form.addRow("Leitura do resultado:", self._puma_history_result_read_mode)
+
+        self._puma_require_listed_ocr = QtWidgets.QCheckBox(
+            "Exigir OCR 'listado' no primeiro resultado da busca (PUMA)"
+        )
+        self._puma_require_listed_ocr.setChecked(False)
+        self._puma_require_listed_ocr.setToolTip(
+            "Desligado (padrao): se fechado=NAO e vazio=NAO, seleciona o ativo mesmo sem OCR ler o nome.\n"
+            "Ligado: cancela quando o OCR nao confirmar 'listado' (texto ilegivel conta como falha)."
+        )
+        form.addRow("", self._puma_require_listed_ocr)
+
         self._puma_asset_search_click_edit = QtWidgets.QLineEdit()
         self._btn_puma_asset_search_click = QtWidgets.QPushButton("Capturar '+'")
         self._btn_puma_asset_search_test = QtWidgets.QPushButton("Testar Clique")
@@ -3805,6 +4591,15 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         row.addWidget(self._btn_puma_history_click_test)
         form.addRow("Clique Histórico:", row)
 
+        self._puma_operations_click_edit = QtWidgets.QLineEdit()
+        self._btn_puma_operations_click = QtWidgets.QPushButton("Capturar Operações")
+        self._btn_puma_operations_click_test = QtWidgets.QPushButton("Testar Clique")
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self._puma_operations_click_edit)
+        row.addWidget(self._btn_puma_operations_click)
+        row.addWidget(self._btn_puma_operations_click_test)
+        form.addRow("Clique Operações:", row)
+
         self._btn_puma_save = QtWidgets.QPushButton("Salvar Config PUMA")
         form.addRow("", self._btn_puma_save)
 
@@ -3835,7 +4630,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_puma_history_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_history_x1, self._puma_history_y1, "PUMA ROI histórico P1"))
         self._btn_puma_history_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_history_x2, self._puma_history_y2, "PUMA ROI histórico P2"))
         self._btn_puma_history_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._puma_history_x1, self._puma_history_y1, self._puma_history_x2, self._puma_history_y2, self._puma_history_roi_edit, "ROI histórico PUMA"))
-        self._btn_puma_history_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_history_click_edit, "PUMA botão histórico", broker="puma"))
+        self._btn_puma_history_test.clicked.connect(lambda: self._test_roi_preview_from_edit(self._puma_history_roi_edit, "PUMA histórico", broker="puma"))
+        self._btn_puma_operations_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_operations_x1, self._puma_operations_y1, "PUMA ROI operações P1"))
+        self._btn_puma_operations_p2.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_operations_x2, self._puma_operations_y2, "PUMA ROI operações P2"))
+        self._btn_puma_operations_calc.clicked.connect(lambda: self._calc_roi_edit_from_corners(self._puma_operations_x1, self._puma_operations_y1, self._puma_operations_x2, self._puma_operations_y2, self._puma_operations_roi_edit, "ROI operações PUMA"))
+        self._btn_puma_operations_test.clicked.connect(self._test_puma_operations_live_bias)
         self._btn_puma_asset_search_click.clicked.connect(lambda: self._capture_point_into(self._puma_asset_search_click_edit, "PUMA botão '+'"))
         self._btn_puma_asset_search_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_asset_search_click_edit, "PUMA botão '+'", broker="puma"))
         self._btn_puma_asset_result_click.clicked.connect(lambda: self._capture_point_into(self._puma_asset_result_click_edit, "PUMA opção do ativo"))
@@ -3862,6 +4661,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_puma_put_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_put_click_edit, "PUMA botão PUT", broker="puma"))
         self._btn_puma_history_click.clicked.connect(lambda: self._capture_point_into(self._puma_history_click_edit, "PUMA botão histórico"))
         self._btn_puma_history_click_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_history_click_edit, "PUMA botão histórico", broker="puma"))
+        self._btn_puma_operations_click.clicked.connect(lambda: self._capture_point_into(self._puma_operations_click_edit, "PUMA botão operações"))
+        self._btn_puma_operations_click_test.clicked.connect(lambda: self._test_click_from_edit(self._puma_operations_click_edit, "PUMA botão operações", broker="puma"))
         self._btn_puma_save.clicked.connect(self._save_puma_config)
         self._puma_pt_fields = {
             "puma_asset_search_click": self._puma_asset_search_click_edit,
@@ -3877,6 +4678,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             "puma_call_click": self._puma_call_click_edit,
             "puma_put_click": self._puma_put_click_edit,
             "puma_history_click": self._puma_history_click_edit,
+            "puma_operations_click": self._puma_operations_click_edit,
         }
         for ed in self._puma_pt_fields.values():
             ed.installEventFilter(self)
@@ -3911,6 +4713,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._puma_history_y1,
             self._puma_history_x2,
             self._puma_history_y2,
+            self._puma_operations_roi_edit,
+            self._puma_operations_x1,
+            self._puma_operations_y1,
+            self._puma_operations_x2,
+            self._puma_operations_y2,
         ):
             ed.installEventFilter(self)
 
@@ -3972,6 +4779,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._quotex_history_roi_edit.setPlaceholderText("x,y,w,h")
         form.addRow("ROI Histórico:", quotex_history_top_row)
         form.addRow("Captura ROI Histórico:", quotex_history_row)
+
+        self._quotex_history_result_read_mode = self._create_history_result_read_mode_combo()
+        form.addRow("Leitura do resultado:", self._quotex_history_result_read_mode)
 
         self._quotex_timer_roi_edit, self._btn_quotex_timer_roi_test, self._quotex_timer_x1, self._quotex_timer_y1, self._quotex_timer_x2, self._quotex_timer_y2, self._btn_quotex_timer_p1, self._btn_quotex_timer_p2, self._btn_quotex_timer_calc, quotex_timer_top_row, quotex_timer_row = _roi_row()
         self._quotex_timer_roi_edit.setPlaceholderText("x,y,w,h")
@@ -4088,6 +4898,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             gui_kv: dict[str, Any] = {
                 "quotex_window_title": str(self._quotex_window_title_edit.text() or "").strip() or "Quotex",
                 "quotex_min_payout_percent": float(self._quotex_min_payout_spin.value()),
+                "history_result_read_mode": self._history_result_read_mode_from_ui(),
             }
             point_fields = {
                 "quotex_assets_button_click": self._quotex_assets_button_click_edit,
@@ -4142,6 +4953,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._refresh_point_edit(self._quotex_put_click_edit, getattr(gui, "quotex_put_click", None))
             self._refresh_point_edit(self._quotex_history_click_edit, getattr(gui, "quotex_history_click", None))
             self._quotex_min_payout_spin.setValue(float(getattr(gui, "quotex_min_payout_percent", 85.0) or 85.0))
+            self._set_history_result_read_mode_ui(
+                str(getattr(gui, "history_result_read_mode", "cv_first") or "cv_first")
+            )
         except Exception as e:
             logger.error("Erro ao atualizar Config Quotex na UI: %s", e)
 
@@ -4149,6 +4963,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         try:
             gui_kv: dict[str, Any] = {
                 "puma_window_title": str(self._puma_window_title_edit.text() or "").strip() or "Puma Broker",
+                "history_result_read_mode": self._history_result_read_mode_from_ui(),
+                "puma_require_listed_ocr": bool(self._puma_require_listed_ocr.isChecked()),
             }
             point_fields = {
                 "puma_asset_search_click": self._puma_asset_search_click_edit,
@@ -4164,6 +4980,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 "puma_call_click": self._puma_call_click_edit,
                 "puma_put_click": self._puma_put_click_edit,
                 "puma_history_click": self._puma_history_click_edit,
+                "puma_operations_click": self._puma_operations_click_edit,
             }
             rect_fields = {
                 "puma_chart_roi": self._puma_chart_roi_edit,
@@ -4172,7 +4989,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 "puma_expiry_menu_roi": self._puma_expiry_menu_roi_edit,
                 "puma_timer_roi": self._puma_timer_roi_edit,
                 "puma_history_roi": self._puma_history_roi_edit,
+                "puma_operations_roi": self._puma_operations_roi_edit,
             }
+            gui_kv["puma_live_bias_enabled"] = bool(self._puma_live_bias_enabled.isChecked())
             for key, edit in point_fields.items():
                 txt = str(edit.text() or "").strip()
                 if txt:
@@ -4203,6 +5022,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._refresh_rect_edit(self._puma_expiry_menu_roi_edit, getattr(gui, "puma_expiry_menu_roi", None))
             self._refresh_rect_edit(self._puma_timer_roi_edit, getattr(gui, "puma_timer_roi", None))
             self._refresh_rect_edit(self._puma_history_roi_edit, getattr(gui, "puma_history_roi", None))
+            self._refresh_rect_edit(self._puma_operations_roi_edit, getattr(gui, "puma_operations_roi", None))
             self._refresh_point_edit(self._puma_asset_search_click_edit, getattr(gui, "puma_asset_search_click", None))
             self._refresh_point_edit(self._puma_asset_result_click_edit, getattr(gui, "puma_asset_result_click", None))
             self._refresh_point_edit(self._puma_invest_click_edit, getattr(gui, "puma_invest_click", None))
@@ -4216,8 +5036,212 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._refresh_point_edit(self._puma_call_click_edit, getattr(gui, "puma_call_click", None))
             self._refresh_point_edit(self._puma_put_click_edit, getattr(gui, "puma_put_click", None))
             self._refresh_point_edit(self._puma_history_click_edit, getattr(gui, "puma_history_click", None))
+            self._refresh_point_edit(self._puma_operations_click_edit, getattr(gui, "puma_operations_click", None))
+            self._set_history_result_read_mode_ui(
+                str(getattr(gui, "history_result_read_mode", "cv_first") or "cv_first")
+            )
+            self._puma_require_listed_ocr.setChecked(bool(getattr(gui, "puma_require_listed_ocr", False)))
+            self._puma_live_bias_enabled.setChecked(bool(getattr(gui, "puma_live_bias_enabled", True)))
         except Exception as e:
             logger.error("Erro ao atualizar Config PUMA na UI: %s", e)
+
+    def _stop_puma_operations_live_bias_test(self, *, log: bool = True) -> None:
+        timer = getattr(self, "_puma_ops_live_bias_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        self._puma_ops_live_bias_timer = None
+        self._puma_ops_live_bias_bot = None
+        overlay = getattr(self, "_puma_ops_live_bias_overlay", None)
+        self._puma_ops_live_bias_overlay = None
+        self._puma_ops_live_bias_last = ""
+        self._puma_ops_live_bias_last_timer = ""
+        self._puma_ops_live_bias_state = None
+        try:
+            if overlay is not None:
+                overlay.close()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_btn_puma_operations_test") and self._btn_puma_operations_test is not None:
+                self._btn_puma_operations_test.setText("Testar ROI")
+        except Exception:
+            pass
+        if log:
+            self._append_ui_log("[ui] Teste ROI Operações: leitura contínua encerrada.")
+
+    def _test_puma_operations_live_bias(self) -> None:
+        """Testar ROI Operações: leitura contínua por CV + card A FAVOR/CONTRA."""
+        if getattr(self, "_puma_ops_live_bias_timer", None) is not None:
+            self._stop_puma_operations_live_bias_test(log=True)
+            return
+
+        try:
+            from .config import Point, Rect, load_config
+            from .puma_bot import PumaGuiBot, PumaLiveBiasOverlay
+        except Exception as e:
+            self._append_ui_log(f"[ui] Erro ao carregar teste ROI Operações: {e}")
+            return
+
+        try:
+            roi_txt = str(self._puma_operations_roi_edit.text() or "").strip()
+            if not roi_txt:
+                self._append_ui_log("[ui] Erro: ROI Operações PUMA vazio")
+                return
+            roi = [int(x.strip()) for x in roi_txt.split(",")]
+            if len(roi) != 4:
+                self._append_ui_log("[ui] Erro: ROI Operações PUMA inválido (use x,y,w,h)")
+                return
+
+            cfg = load_config(self._config_path)
+            bot = PumaGuiBot(cfg, dry_run=True)
+            win_title = str(self._puma_window_title_edit.text() or "").strip() or "Puma Broker"
+            ops_roi = Rect(int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))
+            ops_click = None
+            click_txt = str(self._puma_operations_click_edit.text() or "").strip()
+            if click_txt:
+                parts = [int(x.strip()) for x in click_txt.split(",")]
+                if len(parts) == 2:
+                    ops_click = Point(int(parts[0]), int(parts[1]))
+
+            try:
+                bot._cfg = dataclasses.replace(
+                    bot._cfg,
+                    gui=dataclasses.replace(
+                        bot._cfg.gui,
+                        puma_window_title=win_title,
+                        puma_operations_roi=ops_roi,
+                        puma_operations_click=ops_click,
+                    ),
+                )
+                bot._gui = dataclasses.replace(
+                    bot._gui,
+                    puma_window_title=win_title,
+                    puma_operations_roi=ops_roi,
+                    puma_operations_click=ops_click,
+                )
+            except Exception as e:
+                self._append_ui_log(f"[ui] Erro ao preparar teste ROI Operações: {e}")
+                return
+
+            if ops_click is not None:
+                try:
+                    bot.open_operations_tab()
+                except Exception as e:
+                    self._append_ui_log(f"[ui] Aviso: não foi possível clicar em Operações: {e}")
+            else:
+                self._append_ui_log(
+                    "[ui] Clique Operações vazio: mantendo a aba atual. Configure o clique para abrir automaticamente."
+                )
+
+            overlay = PumaLiveBiasOverlay()
+            overlay.ensure(symbol="TESTE", direction="ROI")
+            overlay.update("", symbol="TESTE", direction="ROI")
+
+            self._puma_ops_live_bias_bot = bot
+            self._puma_ops_live_bias_overlay = overlay
+            self._puma_ops_live_bias_last = ""
+            self._puma_ops_live_bias_last_timer = ""
+            self._puma_ops_live_bias_state = {
+                "enabled": True,
+                "overlay": overlay,
+                "last_bias": "",
+                "last_poll_at": 0.0,
+                "last_bias_at": 0.0,
+                "last_timer_ocr_at": 0.0,
+                "last_display_at": 0.0,
+                "timer_seconds": None,
+                "timer_synced_at": 0.0,
+                "last_timer": "",
+                "timer_locked": False,
+                "timer_lock_source": "",
+                "timer_candidate_secs": None,
+                "timer_candidate_hits": 0,
+                "pending_locked": False,
+                "pending_finished": False,
+                "pending_seconds": None,
+                "pending_synced_at": 0.0,
+                "pending_last_timer": "",
+                "pending_lock_source": "",
+                "pending_candidate_secs": None,
+                "pending_candidate_hits": 0,
+                "pending_last_ocr_at": 0.0,
+                "boot_started_at": float(time.monotonic()),
+                "result_phase": False,
+                "result_history_opened": False,
+                "result_zero_at": 0.0,
+                "result_last_poll_at": 0.0,
+                "result_candidate": "",
+                "result_candidate_hits": 0,
+                "final_result": "",
+                "result_sound_played": False,
+                "opened": True,
+                "symbol": "TESTE",
+                "direction": "ROI",
+            }
+
+            poll_ms = 100
+            timer = QtCore.QTimer(self)
+            timer.setInterval(int(poll_ms))
+            timer.timeout.connect(self._tick_puma_operations_live_bias_test)
+            self._puma_ops_live_bias_timer = timer
+            try:
+                self._btn_puma_operations_test.setText("Parar teste")
+            except Exception:
+                pass
+            self._append_ui_log(
+                "[ui] Teste ROI Operações: ao vivo → ao zerar lê histórico (WIN/LOSS + som). "
+                "Clique de novo em 'Parar teste' para encerrar."
+            )
+            timer.start()
+            self._tick_puma_operations_live_bias_test()
+        except Exception as e:
+            self._stop_puma_operations_live_bias_test(log=False)
+            self._append_ui_log(f"[ui] Erro no teste ROI Operações: {e}")
+
+    def _tick_puma_operations_live_bias_test(self) -> None:
+        bot = getattr(self, "_puma_ops_live_bias_bot", None)
+        state = getattr(self, "_puma_ops_live_bias_state", None)
+        if bot is None or not isinstance(state, dict):
+            self._stop_puma_operations_live_bias_test(log=False)
+            return
+        try:
+            from .cli import _tick_puma_live_bias_monitor
+
+            prev_result = str(state.get("final_result") or "")
+            prev_locked = bool(state.get("timer_locked"))
+            prev_pending = bool(state.get("pending_locked"))
+            _tick_puma_live_bias_monitor(bot, state)
+            if (not prev_pending) and bool(state.get("pending_locked")):
+                self._append_ui_log(
+                    f"[ui] Ordem na próxima vela: Trade iniciará em {state.get('pending_last_timer')} "
+                    f"(fonte={state.get('pending_lock_source') or '-'})."
+                )
+            if prev_pending and bool(state.get("pending_finished")) and not state.get("_ui_logged_pending_done"):
+                state["_ui_logged_pending_done"] = True
+                self._append_ui_log("[ui] Próxima vela abriu — capturando cronômetro do trade.")
+            if (not prev_locked) and bool(state.get("timer_locked")):
+                self._append_ui_log(
+                    f"[ui] Cronômetro do trade travado em {state.get('last_timer')} "
+                    f"(fonte={state.get('timer_lock_source') or '-'})."
+                )
+            if bool(state.get("result_phase")) and not prev_result and not state.get("_ui_logged_zero"):
+                state["_ui_logged_zero"] = True
+                self._append_ui_log("[ui] Tempo zerou: abrindo histórico e lendo WIN/LOSS por CV...")
+            final_result = str(state.get("final_result") or "")
+            if final_result in {"win", "loss"} and final_result != prev_result:
+                self._append_ui_log(f"[ui] Resultado histórico CV: {final_result.upper()}")
+            bias = str(state.get("last_bias") or "")
+            if bias and bias != str(getattr(self, "_puma_ops_live_bias_last", "") or ""):
+                self._puma_ops_live_bias_last = bias
+                self._append_ui_log(
+                    f"[ui] ROI Operações CV: {'A FAVOR' if bias == 'favor' else 'CONTRA'}"
+                )
+        except Exception as e:
+            self._append_ui_log(f"[ui] Falha na leitura contínua ROI Operações: {e}")
+            self._stop_puma_operations_live_bias_test(log=True)
 
     def _test_puma_asset_first_result_roi(self) -> None:
         try:
@@ -4477,17 +5501,88 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         except Exception:
             self._append_ui_log("[ui] Erro ao calcular ROI Histórico")
 
+    def _create_history_result_read_mode_combo(self) -> QtWidgets.QComboBox:
+        combo = QtWidgets.QComboBox()
+        combo.addItem("CV primeiro (rápido)", "cv_first")
+        combo.addItem("Somente visão computacional", "cv_only")
+        combo.addItem("Somente OCR (lento)", "ocr")
+        combo.setToolTip(
+            "Define como o robô lê WIN/LOSS no ROI do histórico.\n"
+            "CV primeiro: detecta cor verde/vermelha e só usa OCR se não tiver certeza.\n"
+            "Vale para IQ, PUMA e QUOTEX."
+        )
+        return combo
+
+    def _history_result_read_mode_combos(self) -> list[QtWidgets.QComboBox]:
+        combos: list[QtWidgets.QComboBox] = []
+        for attr in (
+            "_history_result_read_mode",
+            "_mt5_history_result_read_mode",
+            "_puma_history_result_read_mode",
+            "_quotex_history_result_read_mode",
+        ):
+            combo = getattr(self, attr, None)
+            if combo is not None:
+                combos.append(combo)
+        return combos
+
+    def _set_history_result_read_mode_ui(self, mode: str) -> None:
+        mode_norm = str(mode or "cv_first").strip().lower()
+        if mode_norm not in {"cv_first", "cv_only", "ocr"}:
+            mode_norm = "cv_first"
+        for combo in self._history_result_read_mode_combos():
+            idx = combo.findData(mode_norm)
+            if idx < 0:
+                idx = 0
+            combo.blockSignals(True)
+            combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+
+    def _history_result_read_mode_from_ui(self) -> str:
+        for combo in self._history_result_read_mode_combos():
+            mode = str(combo.currentData() or "cv_first").strip().lower()
+            if mode in {"cv_first", "cv_only", "ocr"}:
+                return mode
+        return "cv_first"
+
+    def _wire_history_result_read_mode_combos(self) -> None:
+        for combo in self._history_result_read_mode_combos():
+            combo.currentIndexChanged.connect(
+                lambda _idx, src=combo: self._sync_history_result_read_mode_combos(src)
+            )
+
+    def _sync_history_result_read_mode_combos(self, source: QtWidgets.QComboBox) -> None:
+        mode = str(source.currentData() or "cv_first").strip().lower()
+        if mode not in {"cv_first", "cv_only", "ocr"}:
+            mode = "cv_first"
+        for combo in self._history_result_read_mode_combos():
+            if combo is source:
+                continue
+            idx = combo.findData(mode)
+            if idx < 0:
+                idx = 0
+            combo.blockSignals(True)
+            combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+
     def _save_history_roi(self) -> None:
         try:
+            kv: dict[str, object] = {
+                "history_result_read_mode": self._history_result_read_mode_from_ui(),
+            }
             roi_str = self._history_roi_edit.text().strip()
-            if not roi_str:
-                return
-            roi = [int(x.strip()) for x in roi_str.split(",")]
-            if len(roi) == 4:
-                self._editor.save_gui_kv({"trading_history_roi": roi})
+            if roi_str:
+                roi = [int(x.strip()) for x in roi_str.split(",")]
+                if len(roi) == 4:
+                    kv["trading_history_roi"] = roi
+                else:
+                    self._append_ui_log("[ui] Formato de ROI inválido (x,y,w,h)")
+                    return
+            self._editor.save_gui_kv(kv)
+            if roi_str:
                 self._append_ui_log(f"[ui] ROI Histórico salvo: {roi_str}")
             else:
-                self._append_ui_log("[ui] Formato de ROI inválido (x,y,w,h)")
+                self._append_ui_log("[ui] Modo de leitura do histórico salvo.")
         except Exception as e:
             self._append_ui_log(f"[ui] Erro ao salvar ROI Histórico: {e}")
 
@@ -4502,6 +5597,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     self._history_roi_edit.setText(f"{roi.left},{roi.top},{roi.width},{roi.height}")
                 elif isinstance(roi, list) and len(roi) == 4:
                     self._history_roi_edit.setText(",".join(map(str, roi)))
+            self._set_history_result_read_mode_ui(
+                str(getattr(cfg.gui, "history_result_read_mode", "cv_first") or "cv_first")
+            )
         except Exception as e:
             logger.error("Erro ao atualizar History ROI na UI: %s", e)
 
@@ -4536,21 +5634,23 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 profit = res.get("profit")
                 profit_text = str(res.get("profit_text") or "").strip()
                 text = str(res.get("text") or "").strip()
+                method = str(res.get("method") or "ocr").strip().lower()
+                detection_reason = str(res.get("detection_reason") or "").strip()
                 picked_row = res.get("picked_row")
                 picked_score = res.get("picked_score")
                 g_ratio = res.get("g_ratio")
                 r_ratio = res.get("r_ratio")
                 if result == "win":
                     self._append_ui_log(
-                        f"[ui] Histórico (ROI): DETECTADO WIN profit={profit} profit_text={profit_text} row={picked_row} score={picked_score} g_ratio={g_ratio} r_ratio={r_ratio}"
+                        f"[ui] Histórico (ROI/{method}): DETECTADO WIN reason={detection_reason or '-'} profit={profit} profit_text={profit_text} row={picked_row} score={picked_score} g_ratio={g_ratio} r_ratio={r_ratio}"
                     )
                 elif result == "loss":
                     self._append_ui_log(
-                        f"[ui] Histórico (ROI): DETECTADO LOSS profit={profit} profit_text={profit_text} row={picked_row} score={picked_score} g_ratio={g_ratio} r_ratio={r_ratio}"
+                        f"[ui] Histórico (ROI/{method}): DETECTADO LOSS reason={detection_reason or '-'} profit={profit} profit_text={profit_text} row={picked_row} score={picked_score} g_ratio={g_ratio} r_ratio={r_ratio}"
                     )
                 else:
                     self._append_ui_log(
-                        f"[ui] Histórico (ROI): NAO DETECTADO profit={profit} profit_text={profit_text} row={picked_row} score={picked_score} g_ratio={g_ratio} r_ratio={r_ratio}"
+                        f"[ui] Histórico (ROI/{method}): NAO DETECTADO reason={detection_reason or '-'} profit={profit} profit_text={profit_text} row={picked_row} score={picked_score} g_ratio={g_ratio} r_ratio={r_ratio}"
                     )
                 if text:
                     self._append_ui_log(f"[ui] Histórico (ROI) texto OCR: {text}")
@@ -5549,8 +6649,10 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             ignore_pings = self._mt5_ignore_pings.isChecked()
             max_age = int(self._signal_max_age.value())
             avoid_otc = self._asset_avoid_otc.isChecked()
+            prefer_panel_result_first = bool(self._btn_panel_result_first.isChecked())
             asset_use_options_flow = self._asset_use_options_flow.isChecked()
             asset_name_ocr_confirm_enabled = self._asset_name_ocr_confirm_enabled.isChecked()
+            asset_require_symbol_match = self._asset_require_symbol_match.isChecked()
             broker = str(self._copy_trader_broker.currentData() or "iq_option").strip().lower()
             iq_asset_mode = str(self._iq_asset_mode.currentData() or "digital").strip().lower()
             roi_str = self._asset_name_roi_edit.text().strip()
@@ -5571,10 +6673,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 "ignore_pings": ignore_pings,
                 "signal_max_age_seconds": int(max_age),
                 "asset_avoid_otc": avoid_otc,
+                "prefer_panel_result_first": prefer_panel_result_first,
                 "asset_use_options_flow": asset_use_options_flow,
                 "asset_name_ocr_confirm_enabled": asset_name_ocr_confirm_enabled,
+                "asset_require_symbol_match": asset_require_symbol_match,
                 "copy_trader_broker": broker,
                 "iq_asset_mode": iq_asset_mode,
+                "history_result_read_mode": self._history_result_read_mode_from_ui(),
             }
             
             pusher_kv = {
@@ -5693,11 +6798,19 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 self._signal_max_age.setValue(int(getattr(cfg.gui, "signal_max_age_seconds", 50.0) or 50.0))
             except Exception:
                 self._signal_max_age.setValue(50)
+            self._set_history_result_read_mode_ui(
+                str(getattr(cfg.gui, "history_result_read_mode", "cv_first") or "cv_first")
+            )
             self._asset_avoid_otc.setChecked(cfg.gui.asset_avoid_otc)
+            self._btn_panel_result_first.blockSignals(True)
+            self._btn_panel_result_first.setChecked(bool(getattr(cfg.gui, "prefer_panel_result_first", False)))
+            self._btn_panel_result_first.blockSignals(False)
+            self._update_panel_result_first_button(bool(getattr(cfg.gui, "prefer_panel_result_first", False)))
             self._asset_use_options_flow.blockSignals(True)
             self._asset_use_options_flow.setChecked(bool(getattr(cfg.gui, "asset_use_options_flow", False)))
             self._asset_use_options_flow.blockSignals(False)
             self._asset_name_ocr_confirm_enabled.setChecked(bool(getattr(cfg.gui, "asset_name_ocr_confirm_enabled", False)))
+            self._asset_require_symbol_match.setChecked(bool(getattr(cfg.gui, "asset_require_symbol_match", False)))
             try:
                 self._strat_asset_name_ocr_confirm.setChecked(bool(getattr(cfg.gui, "asset_name_ocr_confirm_enabled", False)))
             except Exception:
@@ -6293,6 +7406,18 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                             self._arm_capture_target("puma_history_p1", None)
                         elif obj in (getattr(self, "_puma_history_x2", None), getattr(self, "_puma_history_y2", None)):
                             self._arm_capture_target("puma_history_p2", None)
+                        elif obj in (getattr(self, "_puma_operations_x1", None), getattr(self, "_puma_operations_y1", None)):
+                            self._arm_capture_target("puma_operations_p1", None)
+                        elif obj in (getattr(self, "_puma_operations_x2", None), getattr(self, "_puma_operations_y2", None)):
+                            self._arm_capture_target("puma_operations_p2", None)
+                        elif obj in (getattr(self, "_mend_signal_x1", None), getattr(self, "_mend_signal_y1", None)):
+                            self._arm_capture_target("mend_signal_p1", None)
+                        elif obj in (getattr(self, "_mend_signal_x2", None), getattr(self, "_mend_signal_y2", None)):
+                            self._arm_capture_target("mend_signal_p2", None)
+                        elif obj in (getattr(self, "_mend_price_x1", None), getattr(self, "_mend_price_y1", None)):
+                            self._arm_capture_target("mend_price_p1", None)
+                        elif obj in (getattr(self, "_mend_price_x2", None), getattr(self, "_mend_price_y2", None)):
+                            self._arm_capture_target("mend_price_p2", None)
                         elif obj in (getattr(self, "_quotex_name_x1", None), getattr(self, "_quotex_name_y1", None)):
                             self._arm_capture_target("quotex_name_p1", None)
                         elif obj in (getattr(self, "_quotex_name_x2", None), getattr(self, "_quotex_name_y2", None)):
@@ -6341,6 +7466,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                             self._arm_capture_target("puma_timer_roi", None)
                         elif hasattr(self, "_puma_history_roi_edit") and obj is self._puma_history_roi_edit:
                             self._arm_capture_target("puma_history_roi", None)
+                        elif hasattr(self, "_puma_operations_roi_edit") and obj is self._puma_operations_roi_edit:
+                            self._arm_capture_target("puma_operations_roi", None)
                         elif hasattr(self, "_quotex_name_roi_edit") and obj is self._quotex_name_roi_edit:
                             self._arm_capture_target("quotex_name_roi", None)
                         elif hasattr(self, "_quotex_payout_roi_edit") and obj is self._quotex_payout_roi_edit:
@@ -6427,6 +7554,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 elif hasattr(self, "_puma_history_roi_edit") and obj is self._puma_history_roi_edit:
                     self._arm_capture_target("puma_history_roi", None)
                     self._puma_history_roi_stage = 0
+                elif hasattr(self, "_puma_operations_roi_edit") and obj is self._puma_operations_roi_edit:
+                    self._arm_capture_target("puma_operations_roi", None)
+                    self._puma_operations_roi_stage = 0
                 elif hasattr(self, "_quotex_name_roi_edit") and obj is self._quotex_name_roi_edit:
                     self._arm_capture_target("quotex_name_roi", None)
                     self._quotex_name_roi_stage = 0
@@ -6595,7 +7725,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
     def _capture_broker_hint_for_kind(self, kind: str) -> str:
         kind_norm = str(kind or "").strip().lower()
-        if kind_norm.startswith("puma_"):
+        if kind_norm.startswith("puma_") or kind_norm.startswith("mend_"):
             return self._broker_window_hint("puma")
         if kind_norm.startswith("quotex_"):
             return self._broker_window_hint("quotex")
@@ -6873,6 +8003,30 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._puma_history_x2.setText(str(int(x)))
             self._puma_history_y2.setText(str(int(y)))
             return
+        if kind == "puma_operations_p1":
+            self._puma_operations_x1.setText(str(int(x)))
+            self._puma_operations_y1.setText(str(int(y)))
+            return
+        if kind == "puma_operations_p2":
+            self._puma_operations_x2.setText(str(int(x)))
+            self._puma_operations_y2.setText(str(int(y)))
+            return
+        if kind == "mend_signal_p1":
+            self._mend_signal_x1.setText(str(int(x)))
+            self._mend_signal_y1.setText(str(int(y)))
+            return
+        if kind == "mend_signal_p2":
+            self._mend_signal_x2.setText(str(int(x)))
+            self._mend_signal_y2.setText(str(int(y)))
+            return
+        if kind == "mend_price_p1":
+            self._mend_price_x1.setText(str(int(x)))
+            self._mend_price_y1.setText(str(int(y)))
+            return
+        if kind == "mend_price_p2":
+            self._mend_price_x2.setText(str(int(x)))
+            self._mend_price_y2.setText(str(int(y)))
+            return
         if kind == "quotex_name_p1":
             self._quotex_name_x1.setText(str(int(x)))
             self._quotex_name_y1.setText(str(int(y)))
@@ -7145,6 +8299,24 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._puma_history_y2.setText(str(int(y)))
             self._puma_history_roi_stage = 0
             self._calc_roi_edit_from_corners(self._puma_history_x1, self._puma_history_y1, self._puma_history_x2, self._puma_history_y2, self._puma_history_roi_edit, "ROI histórico PUMA")
+            return
+        if kind == "puma_operations_roi":
+            if int(getattr(self, "_puma_operations_roi_stage", 0) or 0) == 0:
+                self._puma_operations_x1.setText(str(int(x)))
+                self._puma_operations_y1.setText(str(int(y)))
+                self._puma_operations_roi_stage = 1
+                return
+            self._puma_operations_x2.setText(str(int(x)))
+            self._puma_operations_y2.setText(str(int(y)))
+            self._puma_operations_roi_stage = 0
+            self._calc_roi_edit_from_corners(
+                self._puma_operations_x1,
+                self._puma_operations_y1,
+                self._puma_operations_x2,
+                self._puma_operations_y2,
+                self._puma_operations_roi_edit,
+                "ROI operações PUMA",
+            )
             return
         if kind == "quotex_name_roi":
             if int(getattr(self, "_quotex_name_roi_stage", 0) or 0) == 0:
@@ -7456,6 +8628,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
         self._last_mode = str(cmd_args[0] if cmd_args else "unknown")
         self._last_dry_run = bool(dry_run)
+        self._persist_last_robot_mode(str(self._last_mode), dry_run=bool(dry_run))
 
         if getattr(sys, "frozen", False):
             args = [sys.executable, "__cli__", "--config", self._config_path] + cmd_args
@@ -7544,6 +8717,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         mode_norm = str(mode or "").strip().lower()
         self._last_mode = mode_norm
         self._last_dry_run = bool(dry_run)
+        self._persist_last_robot_mode(mode_norm, dry_run=bool(dry_run))
 
         if getattr(sys, "frozen", False):
             args = [sys.executable, "__cli__", "--config", self._config_path, mode_norm]
@@ -7936,6 +9110,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             if isinstance(roi, list) and len(roi) == 4:
                 self._asset_name_roi_edit.setText(",".join(map(str, roi)))
             self._asset_name_ocr_confirm_enabled.setChecked(bool(getattr(gui_cfg, "asset_name_ocr_confirm_enabled", False)))
+            self._asset_require_symbol_match.setChecked(bool(getattr(gui_cfg, "asset_require_symbol_match", False)))
             first_result_roi = getattr(gui_cfg, "asset_first_result_roi", None)
             if isinstance(first_result_roi, list) and len(first_result_roi) == 4:
                 self._asset_first_result_roi_edit.setText(",".join(map(str, first_result_roi)))

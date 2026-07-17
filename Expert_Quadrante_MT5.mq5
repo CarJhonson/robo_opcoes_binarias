@@ -8,6 +8,9 @@
 #define QD_OUTCOME_LOSS    -1
 #define QD_OUTCOME_DRAW     0
 #define QD_OUTCOME_WIN      1
+#define QD_REGIME_LATERAL   0
+#define QD_REGIME_UPTREND   1
+#define QD_REGIME_DOWNTREND -1
 
 input string InpApiUrl = "https://gcsoftwares.com/api/signals";
 input string InpBearerToken = "wcClv0vHJmGSXTuDBJOAJXMj7EKg0lDP9kVwKzu9KUAGp4o3IyjBGhXjWgGG66oC";
@@ -23,8 +26,11 @@ input bool   InpEnableChartUi = true;
 input int    InpUiCorner = 0;
 input int    InpUiX = 10;
 input int    InpUiY = 20;
-input bool   InpEnableTrendFilter = false;
+input bool   InpEnableTrendFilter = false;      // modo regime: lateral = todos os sinais | tendencia = apenas a favor
 input int    InpTrendMAPeriod = 20;
+input int    InpTrendLookbackBars = 20;
+input int    InpTrendMinAlignedBars = 14;
+input double InpTrendSlopeMinPoints = 10.0;
 input int    InpGuideEntryMinute = 3;          // 1..5 contando a partir da proxima vela M1 apos a guia
 input bool   InpEnableRetryOnLoss = true;      // reentrada na vela seguinte se der loss
 input int    InpStatsWindowLong = 20;
@@ -56,6 +62,8 @@ struct QuadranteCycle
    bool     complete;
    bool     trendAllowed;
    int      trendAlignedBars;
+   int      marketRegime;
+   double   trendSlopePoints;
 };
 
 datetime g_lastSeenM1BarTime = 0;
@@ -189,23 +197,36 @@ bool _GetTrendMaValue(int shift, double &value)
    return(true);
 }
 
-bool _TrendFilterPasses(datetime entryBarTime, int direction, int &alignedBars)
+string _MarketRegimeLabel(int regime)
 {
-   alignedBars = 0;
-   if(!g_trendFilterEnabled)
-      return(true);
+   if(regime == QD_REGIME_UPTREND)
+      return("TENDENCIA ALTA");
+   if(regime == QD_REGIME_DOWNTREND)
+      return("TENDENCIA BAIXA");
+   return("LATERAL");
+}
 
-   const int lookback = 20;
-   const int minAligned = 14;
+bool _DetectMarketRegime(datetime entryBarTime, int &regime, int &alignedBars, double &slopePoints)
+{
+   regime = QD_REGIME_LATERAL;
+   alignedBars = 0;
+   slopePoints = 0.0;
+
+   const int lookback = MathMax(5, InpTrendLookbackBars);
+   const int minAligned = MathMax(1, MathMin(lookback, InpTrendMinAlignedBars));
    int entryShift = iBarShift(_Symbol, PERIOD_M1, entryBarTime, false);
    if(entryShift < 0)
       return(false);
 
    double maRecent = 0.0;
    double maOld = 0.0;
-   bool recentSet = false;
-   bool oldSet = false;
+   if(!_GetTrendMaValue(entryShift + 1, maRecent))
+      return(false);
+   if(!_GetTrendMaValue(entryShift + lookback, maOld))
+      return(false);
 
+   int bullAligned = 0;
+   int bearAligned = 0;
    for(int i = 1; i <= lookback; i++)
    {
       int shift = entryShift + i;
@@ -214,30 +235,47 @@ bool _TrendFilterPasses(datetime entryBarTime, int direction, int &alignedBars)
       if(closeValue <= 0.0 || !_GetTrendMaValue(shift, maValue))
          return(false);
 
-      if(i == 1)
-      {
-         maRecent = maValue;
-         recentSet = true;
-      }
-      if(i == lookback)
-      {
-         maOld = maValue;
-         oldSet = true;
-      }
-
-      if(direction > 0 && closeValue > maValue)
-         alignedBars++;
-      if(direction < 0 && closeValue < maValue)
-         alignedBars++;
+      if(closeValue > maValue)
+         bullAligned++;
+      else if(closeValue < maValue)
+         bearAligned++;
    }
 
-   if(!recentSet || !oldSet)
+   slopePoints = (maRecent - maOld) / _Point;
+   if(maRecent > maOld && bullAligned >= minAligned && slopePoints >= InpTrendSlopeMinPoints)
+   {
+      regime = QD_REGIME_UPTREND;
+      alignedBars = bullAligned;
+      return(true);
+   }
+   if(maRecent < maOld && bearAligned >= minAligned && slopePoints <= -InpTrendSlopeMinPoints)
+   {
+      regime = QD_REGIME_DOWNTREND;
+      alignedBars = bearAligned;
+      return(true);
+   }
+
+   alignedBars = MathMax(bullAligned, bearAligned);
+   regime = QD_REGIME_LATERAL;
+   return(true);
+}
+
+bool _TrendFilterPasses(datetime entryBarTime, int direction, int &regime, int &alignedBars, double &slopePoints)
+{
+   regime = QD_REGIME_LATERAL;
+   alignedBars = 0;
+   slopePoints = 0.0;
+   if(!g_trendFilterEnabled)
+      return(true);
+   if(!_DetectMarketRegime(entryBarTime, regime, alignedBars, slopePoints))
       return(false);
-   if(direction > 0)
-      return(maRecent > maOld && alignedBars >= minAligned);
-   if(direction < 0)
-      return(maRecent < maOld && alignedBars >= minAligned);
-   return(false);
+   if(regime == QD_REGIME_LATERAL)
+      return(true);
+   if(regime == QD_REGIME_UPTREND)
+      return(direction > 0);
+   if(regime == QD_REGIME_DOWNTREND)
+      return(direction < 0);
+   return(true);
 }
 
 int _GuideEntryMinuteClamped()
@@ -518,6 +556,8 @@ bool _BuildCycleFromGuideShift(int guideShift, QuadranteCycle &cycle)
    cycle.complete = false;
    cycle.trendAllowed = true;
    cycle.trendAlignedBars = 0;
+   cycle.marketRegime = QD_REGIME_LATERAL;
+   cycle.trendSlopePoints = 0.0;
 
    if(cycle.guideDoji)
    {
@@ -525,12 +565,18 @@ bool _BuildCycleFromGuideShift(int guideShift, QuadranteCycle &cycle)
       return(true);
    }
 
-    cycle.trendAllowed = _TrendFilterPasses(cycle.entry1Time, cycle.entryDirection, cycle.trendAlignedBars);
-    if(g_trendFilterEnabled && !cycle.trendAllowed)
-    {
-       cycle.complete = true;
-       return(true);
-    }
+   cycle.trendAllowed = _TrendFilterPasses(
+      cycle.entry1Time,
+      cycle.entryDirection,
+      cycle.marketRegime,
+      cycle.trendAlignedBars,
+      cycle.trendSlopePoints
+   );
+   if(g_trendFilterEnabled && !cycle.trendAllowed)
+   {
+      cycle.complete = true;
+      return(true);
+   }
 
    double o1 = 0.0, c1 = 0.0, h1 = 0.0, l1 = 0.0;
    if(!_GetClosedBarByTime(PERIOD_M1, cycle.entry1Time, o1, c1, h1, l1))
@@ -722,7 +768,10 @@ string _CurrentCycleLine()
    string line = _GuideLabel(cycle.guideBull, cycle.guideDoji) +
                  " -> " + _EntryCandleLabel() + ": " + _DirectionLabel(cycle.entryDirection);
    if(g_trendFilterEnabled)
-      line += (cycle.trendAllowed ? " | tendencia OK" : " | tendencia BLOQUEADA");
+   {
+      line += " | " + _MarketRegimeLabel(cycle.marketRegime);
+      line += (cycle.trendAllowed ? " OK" : " BLOQUEADA");
+   }
    if(InpEnableRetryOnLoss && cycle.entry2Time > 0)
       line += " | gale na vela seguinte";
    return(line);
@@ -730,9 +779,11 @@ string _CurrentCycleLine()
 
 string _TrendFilterUiText()
 {
-   return("Filtro tendencia: " + string(g_trendFilterEnabled ? "ON" : "OFF") +
+   return("Filtro regime: " + string(g_trendFilterEnabled ? "ON" : "OFF") +
           " | EMA " + IntegerToString(MathMax(2, InpTrendMAPeriod)) +
-          " | ultimas 20 M1");
+          " | lookback " + IntegerToString(MathMax(5, InpTrendLookbackBars)) +
+          " | alinhados " + IntegerToString(MathMax(1, MathMin(MathMax(5, InpTrendLookbackBars), InpTrendMinAlignedBars))) +
+          " | slope " + DoubleToString(InpTrendSlopeMinPoints, 1) + " pts");
 }
 
 void _RefreshUi(const QuadranteCycle &cycles[], int available)
@@ -762,7 +813,7 @@ void _RefreshUi(const QuadranteCycle &cycles[], int available)
                  (g_panelSignalEnabled ? clrDarkGreen : C'55,55,55'),
                  clrWhite);
    _CreateButton(_UiName("TREND_TOGGLE"),
-                 (g_trendFilterEnabled ? "Filtro trend: ON" : "Filtro trend: OFF"),
+                 (g_trendFilterEnabled ? "Filtro regime: ON" : "Filtro regime: OFF"),
                  x + 166,
                  y + 78,
                  150,
@@ -782,7 +833,11 @@ void _RefreshUi(const QuadranteCycle &cycles[], int available)
       if(cycles[0].guideDoji)
          lastLine += " | DOJI";
       else
+      {
          lastLine += " | " + _OutcomeLabel(cycles[0].finalResult) + " em " + IntegerToString(cycles[0].attemptsUsed) + " tentativa(s)";
+         if(g_trendFilterEnabled)
+            lastLine += " | " + _MarketRegimeLabel(cycles[0].marketRegime);
+      }
       _CreateLabel(_UiName("LAST"), lastLine, x + 8, y + 120, clrWhite, 8);
    }
    else
@@ -857,8 +912,12 @@ void _EmitLiveSignalIfNeeded()
    g_lastAlertBarTime = currentBarTime;
 
    if(InpEnableLog)
-      Print(message, " | guia=", _GuideLabel(cycle.guideBull, cycle.guideDoji),
-            " | inicio ciclo=", TimeToString(cycle.cycleStartTime, TIME_MINUTES));
+      Print(
+         message,
+         " | guia=", _GuideLabel(cycle.guideBull, cycle.guideDoji),
+         " | regime=", _MarketRegimeLabel(cycle.marketRegime),
+         " | inicio ciclo=", TimeToString(cycle.cycleStartTime, TIME_MINUTES)
+      );
 
    if(InpEnableSignalAlert)
       Alert(message);
@@ -909,7 +968,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    {
       g_trendFilterEnabled = !g_trendFilterEnabled;
       if(InpEnableLog)
-         Print("Quadrante: filtro de tendencia = ", (g_trendFilterEnabled ? "ON" : "OFF"));
+         Print("Quadrante: filtro de regime = ", (g_trendFilterEnabled ? "ON" : "OFF"));
       _RebuildVisuals();
    }
 }

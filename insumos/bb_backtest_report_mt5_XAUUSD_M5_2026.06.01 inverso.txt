@@ -1,0 +1,81 @@
+RELATORIO DE BACKTEST - BOLLINGER CANDLES BRIDGE MT5
+Ativo: XAUUSD
+Timeframe: M5
+Fonte: bollinger
+Modo do sinal: toque+padrao
+Skip loss: PULAR 1 LOSS
+Inverter direcao TP/SL: ON
+Sinal contrario com ordem aberta: abrir_indep
+Periodo analisado: 2026.06.01 ate 2026.06.30
+
+RESUMO SINAL BASE
+Wins: 117
+Losses: 124
+Draws: 1
+Sinais: 242
+Assertividade: 48.5%
+
+POR ANO - SINAL BASE
+Ano | Ativo | Wins | Losses | Draws | Sinais | Hit
+2026 | XAUUSD | 117 | 124 | 1 | 242 | 48.5%
+
+POR DATA - SINAL BASE
+Data | Ativo | Wins | Losses | Draws | Sinais | Hit
+2026.06.01 | XAUUSD | 5 | 7 | 0 | 12 | 41.7%
+2026.06.02 | XAUUSD | 9 | 5 | 0 | 14 | 64.3%
+2026.06.03 | XAUUSD | 5 | 6 | 0 | 11 | 45.5%
+2026.06.04 | XAUUSD | 3 | 3 | 0 | 6 | 50.0%
+2026.06.05 | XAUUSD | 7 | 3 | 0 | 10 | 70.0%
+2026.06.08 | XAUUSD | 6 | 5 | 0 | 11 | 54.5%
+2026.06.09 | XAUUSD | 5 | 8 | 0 | 13 | 38.5%
+2026.06.10 | XAUUSD | 5 | 8 | 0 | 13 | 38.5%
+2026.06.11 | XAUUSD | 6 | 3 | 0 | 9 | 66.7%
+2026.06.12 | XAUUSD | 6 | 7 | 0 | 13 | 46.2%
+2026.06.15 | XAUUSD | 4 | 6 | 0 | 10 | 40.0%
+2026.06.16 | XAUUSD | 7 | 8 | 0 | 15 | 46.7%
+2026.06.17 | XAUUSD | 5 | 4 | 0 | 9 | 55.6%
+2026.06.18 | XAUUSD | 7 | 6 | 0 | 13 | 53.8%
+2026.06.19 | XAUUSD | 5 | 2 | 0 | 7 | 71.4%
+2026.06.22 | XAUUSD | 2 | 5 | 0 | 7 | 28.6%
+2026.06.23 | XAUUSD | 5 | 10 | 0 | 15 | 33.3%
+2026.06.24 | XAUUSD | 5 | 6 | 0 | 11 | 45.5%
+2026.06.25 | XAUUSD | 6 | 5 | 0 | 11 | 54.5%
+2026.06.26 | XAUUSD | 4 | 5 | 1 | 10 | 44.4%
+2026.06.29 | XAUUSD | 6 | 5 | 0 | 11 | 54.5%
+2026.06.30 | XAUUSD | 4 | 7 | 0 | 11 | 36.4%
+
+RESUMO OPERACIONAL TP/SL
+Wins: 79
+Losses: 163
+Draws: 0
+Sinais: 242
+Assertividade: 32.6%
+
+POR ANO - OPERACIONAL TP/SL
+Ano | Ativo | Wins | Losses | Draws | Sinais | Hit
+2026 | XAUUSD | 79 | 163 | 0 | 242 | 32.6%
+
+POR DATA - OPERACIONAL TP/SL
+Data | Ativo | Wins | Losses | Draws | Sinais | Hit
+2026.06.01 | XAUUSD | 4 | 7 | 0 | 11 | 36.4%
+2026.06.02 | XAUUSD | 5 | 9 | 0 | 14 | 35.7%
+2026.06.03 | XAUUSD | 6 | 6 | 0 | 12 | 50.0%
+2026.06.04 | XAUUSD | 2 | 3 | 0 | 5 | 40.0%
+2026.06.05 | XAUUSD | 2 | 9 | 0 | 11 | 18.2%
+2026.06.08 | XAUUSD | 3 | 8 | 0 | 11 | 27.3%
+2026.06.09 | XAUUSD | 4 | 9 | 0 | 13 | 30.8%
+2026.06.10 | XAUUSD | 4 | 9 | 0 | 13 | 30.8%
+2026.06.11 | XAUUSD | 1 | 7 | 0 | 8 | 12.5%
+2026.06.12 | XAUUSD | 4 | 10 | 0 | 14 | 28.6%
+2026.06.15 | XAUUSD | 2 | 7 | 0 | 9 | 22.2%
+2026.06.16 | XAUUSD | 6 | 9 | 0 | 15 | 40.0%
+2026.06.17 | XAUUSD | 1 | 9 | 0 | 10 | 10.0%
+2026.06.18 | XAUUSD | 5 | 8 | 0 | 13 | 38.5%
+2026.06.19 | XAUUSD | 2 | 5 | 0 | 7 | 28.6%
+2026.06.22 | XAUUSD | 1 | 5 | 0 | 6 | 16.7%
+2026.06.23 | XAUUSD | 7 | 8 | 0 | 15 | 46.7%
+2026.06.24 | XAUUSD | 5 | 6 | 0 | 11 | 45.5%
+2026.06.25 | XAUUSD | 6 | 6 | 0 | 12 | 50.0%
+2026.06.26 | XAUUSD | 2 | 8 | 0 | 10 | 20.0%
+2026.06.29 | XAUUSD | 4 | 7 | 0 | 11 | 36.4%
+2026.06.30 | XAUUSD | 3 | 8 | 0 | 11 | 27.3%

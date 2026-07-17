@@ -1047,9 +1047,20 @@ def _post_signal(
     headers["X-Client"] = "mend-signal-publisher"
 
     req = urllib.request.Request(url, method="POST", data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
-        body = _decode_log_bytes(resp.read()).strip()
-        return (int(getattr(resp, "status", 200) or 200), body)
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
+            body = _decode_log_bytes(resp.read()).strip()
+            return (int(getattr(resp, "status", 200) or 200), body)
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = _decode_log_bytes(e.read()).strip()
+        except Exception:
+            body = ""
+        code = int(getattr(e, "code", 0) or 0)
+        return (code or None, body or str(e))
+    except Exception as e:
+        return (None, str(e))
 
 
 def run_publisher(

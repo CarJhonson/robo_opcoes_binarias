@@ -19,6 +19,13 @@ enum ENUM_BB_FILTER_PRESET
    BB_FILTER_PRESET_M5 = 1
 };
 
+enum ENUM_BB_SCALPER_OPPOSITE_SIGNAL_MODE
+{
+   BB_SCALPER_OPPOSITE_IGNORE = 0,
+   BB_SCALPER_OPPOSITE_REVERSE = 1,
+   BB_SCALPER_OPPOSITE_KEEP_ALL = 2
+};
+
 #define BB_EVENT_FORCE_SCORE_REFRESH 1
 #define BB_EVENT_FORCE_CONFIG_REFRESH 2
 #define BB_PATTERN_SCORE_COUNT 12
@@ -89,18 +96,19 @@ input(name="Quantidade de candles do historico | Limite do backfill visual") int
 
 input group "Sinais e Filtros"
 input(name="Modo de entrada | Toque + RSI | Toque + Padrao | Toque + RSI + Padrao") ENUM_BB_SIGNAL_MODE InpSignalMode = BB_SIGNAL_TOUCH_RSI_PATTERN;
+input(name="Inverter sinal base | Onde seria compra gera venda e vice-versa") bool InpInvertSignalDirection = false;
 input(name="Preset de filtros | Carrega configuracao pronta para M15 ou M5") ENUM_BB_FILTER_PRESET InpFilterPreset = BB_FILTER_PRESET_M5;
-input(name="Tolerancia de proximidade da banda | Aceita quase toque sem encostar exato, em pontos") int InpBandNearTolerancePoints = 2;
+input(name="Tolerancia de proximidade da banda | Aceita quase toque sem encostar exato, em pontos") int InpBandNearTolerancePoints = 8;
 input(name="Penetracao minima na banda | Exige invasao real da banda antes do sinal, em pontos") int InpBandMinPenetrationPoints = 2;
 input(name="Exigir fechamento dentro da banda | So valida se o candle fechar do lado interno") bool InpRequireCloseInsideBand = true;
-input(name="Memoria do toque | Quantos candles ainda podem aproveitar o ultimo toque") int InpTouchMemoryBars = 3;
+input(name="Memoria do toque | Quantos candles ainda podem aproveitar o ultimo toque") int InpTouchMemoryBars = 2;
 input(name="Cooldown entre sinais | Evita sinais muito proximos no mesmo ativo") bool InpEnableSignalCooldown = true;
-input(name="Tempo minimo entre sinais do mesmo ativo | Espera em minutos") int InpMinMinutesBetweenSignals = 15;
+input(name="Tempo minimo entre sinais do mesmo ativo | Espera em minutos") int InpMinMinutesBetweenSignals = 20;
 input(name="Usar filtro RSI | So libera compra na sobrevenda e venda na sobrecompra") bool InpUseRsiFilter = true;
-input(name="Periodo do RSI | Quantidade de candles usada no calculo do RSI") int InpRsiPeriod = 17;
-input(name="RSI de sobrevenda | Abaixo deste valor libera compras") double InpRsiOversold = 29.0;
+input(name="Periodo do RSI | Quantidade de candles usada no calculo do RSI") int InpRsiPeriod = 19;
+input(name="RSI de sobrevenda | Abaixo deste valor libera compras") double InpRsiOversold = 28.0;
 input(name="RSI de sobrecompra | Acima deste valor libera vendas") double InpRsiOverbought = 72.0;
-input(name="Usar filtro EMA de tendencia | Filtra entradas contra a direcao da tendencia") bool InpUseEmaTrendFilter = false;
+input(name="Usar filtro EMA de tendencia | Filtra entradas contra a direcao da tendencia") bool InpUseEmaTrendFilter = true;
 input(name="Periodo da EMA rapida | Base da comparacao de tendencia") int InpTrendFastEmaPeriod = 21;
 input(name="Periodo da EMA lenta | EMA principal da tendencia") int InpTrendSlowEmaPeriod = 50;
 input(name="Candles para medir a inclinacao da tendencia | Lookback do filtro EMA") int InpTrendSlopeLookback = 40;
@@ -109,11 +117,11 @@ input(name="Separacao minima entre EMAs | Distancia minima em pontos para valida
 input group "Padroes Candlestick"
 input(name="Usar Engolfo de Alta | Ativa este padrao de reversao compradora") bool InpEnableBullishEngulfing = true;
 input(name="Usar Engolfo de Baixa | Ativa este padrao de reversao vendedora") bool InpEnableBearishEngulfing = true;
-input(name="Usar Harami de Alta | Ativa este padrao de reversao compradora") bool InpEnableHaramiAlta = true;
-input(name="Usar Harami de Baixa | Ativa este padrao de reversao vendedora") bool InpEnableHaramiBaixa = true;
+input(name="Usar Harami de Alta | Ativa este padrao de reversao compradora") bool InpEnableHaramiAlta = false;
+input(name="Usar Harami de Baixa | Ativa este padrao de reversao vendedora") bool InpEnableHaramiBaixa = false;
 input(name="Usar Martelo | Ativa este padrao de reversao compradora") bool InpEnableHammer = true;
 input(name="Usar Estrela Cadente | Ativa este padrao de reversao vendedora") bool InpEnableShootingStar = true;
-input(name="Usar Doji | Ativa leitura de indecisao como padrao") bool InpEnableDoji = true;
+input(name="Usar Doji | Ativa leitura de indecisao como padrao") bool InpEnableDoji = false;
 input(name="Usar Linha Perfurante | Ativa este padrao comprador") bool InpEnablePiercingLine = true;
 input(name="Usar Nuvem Negra | Ativa este padrao vendedor") bool InpEnableDarkCloudCover = true;
 input(name="Usar Estrela da Manha | Ativa este padrao comprador") bool InpEnableMorningStar = true;
@@ -128,6 +136,7 @@ input(name="Tolerancia do resultado | Margem em pontos para considerar empate (d
 input(name="Pre-close | Segundos antes do fechamento da vela para antecipar o sinal") int InpPreCloseLeadSeconds = 5;
 input(name="Confirmar pela cor da proxima vela | So envia se a vela seguinte fechar a favor") bool InpConfirmNextCandleColor = true;
 input(name="Skip loss | Ignora sinais ate sair um resultado LOSS") bool InpEnableSkipUntilLossCycle = true;
+input(name="Salvar relatorio no backtest | Gera TXT com wins/losses por data e por ano") bool InpSaveBacktestReportTxt = true;
 input(name="Bloquear apos sequencia de losses | Pausa sinais depois de varias perdas") bool InpEnableLossStreakBlock = true;
 input(name="Quantidade de losses para bloquear | Limite da sequencia de perdas") int InpLossStreakThreshold = 2;
 input(name="Quantidade de sinais a bloquear | Proximos sinais ignorados apos o limite") int InpBlockNextSignalsCount = 3;
@@ -153,7 +162,21 @@ input(name="Multiplicador do ATR no stop loss | Fator aplicado ao ATR") double I
 input(name="Ativar ordem runner extra | Abre segunda ordem com break even e trailing") bool InpEnableScalperRunnerOrder = false;
 input(name="Break even do runner | Pontos para mover o stop para zero a zero") int InpScalperRunnerBreakEvenPoints = 100;
 input(name="Passo do trailing do runner | Distancia em pontos para acompanhar o preco") int InpScalperRunnerTrailStepPoints = 100;
-input(name="Reverter no sinal contrario | Fecha a ordem atual e abre na direcao oposta") bool InpScalperReverseOnOppositeSignal = true;
+input(name="Sinal com ordem aberta | Ignorar | Reverter | Empilhar ordens") ENUM_BB_SCALPER_OPPOSITE_SIGNAL_MODE InpScalperOppositeSignalMode = BB_SCALPER_OPPOSITE_REVERSE;
+input(name="Inverter direcao do TP/SL | Onde seria compra abre venda e vice-versa") bool InpScalperInvertDirection = false;
+input(name="Ativar gestao Soros/Gale no scalper | Progressao no lote das operacoes reais") bool InpEnableScalperSorosGale = false;
+input(name="Niveis da gestao Soros/Gale | Quantidade maxima de gales") int InpScalperSorosGaleLevels = 3;
+input(name="Recuperacao SG em uma mao | Recupera cada nivel em uma operacao ao inves de duas") bool InpScalperSorosGaleSingleHandRecovery = false;
+
+input group "WhatsApp Soros/Gale"
+input(name="Ativar avisos WhatsApp | Envia mensagens de abertura, fechamento e gestao SG") bool InpEnableWhatsappNotify = false;
+input(name="URL da API WhatsApp | Endpoint Z-API ou proxy de envio") string InpWhatsappApiUrl = "https://gcsoftwares.com/api/zapi/send";
+input(name="Metodo HTTP | POST ou GET para envio da mensagem") string InpWhatsappHttpMethod = "POST";
+input(name="Numeros WhatsApp | Lista separada por virgula, ex: 5599999999999,5511999999999") string InpWhatsappNumbers = "";
+input(name="Timeout HTTP ms | Tempo maximo de espera do envio") int InpWhatsappTimeoutMs = 5000;
+input(name="Avisar abertura de ordem | Envia motivo, alvo e nivel/mao SG") bool InpWhatsappNotifyOnOpen = true;
+input(name="Avisar fechamento TP/SL | Envia resultado, sessao do nivel e proximo lote") bool InpWhatsappNotifyOnClose = true;
+input(name="Avisar avanco de nivel/mao SG | Envia quando subir nivel ou mao apos fechamento") bool InpWhatsappNotifyOnMgmtChange = true;
 
 
 #define Time  g_Time
@@ -180,6 +203,7 @@ int      g_bandsAppliedPriceCache = -1;
 int      g_rsiHandle = INVALID_HANDLE;
 int      g_rsiPeriodCache = -1;
 int      g_rsiAppliedPriceCache = -1;
+int      g_rsiTimeframeCache = -1;
 
 int      g_atrHandle = INVALID_HANDLE;
 int      g_atrPeriodCache = -1;
@@ -215,6 +239,7 @@ void _ReleaseCompatHandles()
       IndicatorRelease(g_rsiHandle);
       g_rsiHandle = INVALID_HANDLE;
    }
+   g_rsiTimeframeCache = -1;
    if(g_atrHandle != INVALID_HANDLE)
    {
       IndicatorRelease(g_atrHandle);
@@ -340,15 +365,21 @@ double _iBandsValue(string symbol, ENUM_TIMEFRAMES timeframe, int period, double
    return(value);
 }
 
-bool _EnsureRsiHandle(int period, ENUM_APPLIED_PRICE appliedPrice)
+bool _EnsureRsiHandle(ENUM_TIMEFRAMES timeframe, int period, ENUM_APPLIED_PRICE appliedPrice)
 {
-   if(g_rsiHandle != INVALID_HANDLE && g_rsiPeriodCache == period && g_rsiAppliedPriceCache == (int)appliedPrice)
+   if(
+      g_rsiHandle != INVALID_HANDLE
+      && g_rsiTimeframeCache == (int)timeframe
+      && g_rsiPeriodCache == period
+      && g_rsiAppliedPriceCache == (int)appliedPrice
+   )
       return(true);
    if(g_rsiHandle != INVALID_HANDLE)
       IndicatorRelease(g_rsiHandle);
-   g_rsiHandle = iRSI(_Symbol, _Period, period, appliedPrice);
+   g_rsiHandle = iRSI(_Symbol, timeframe, period, appliedPrice);
    if(g_rsiHandle == INVALID_HANDLE)
       return(false);
+   g_rsiTimeframeCache = (int)timeframe;
    g_rsiPeriodCache = period;
    g_rsiAppliedPriceCache = (int)appliedPrice;
    return(true);
@@ -373,9 +404,9 @@ bool _EnsureAtrHandle(int period)
 double _iRSIValue(string symbol, ENUM_TIMEFRAMES timeframe, int period, ENUM_APPLIED_PRICE appliedPrice, int shift)
 {
    double value = EMPTY_VALUE;
-   if(symbol != _Symbol || timeframe != _Period)
+   if(symbol != _Symbol)
       return(value);
-   if(!_EnsureRsiHandle(period, appliedPrice))
+   if(!_EnsureRsiHandle(timeframe, period, appliedPrice))
       return(value);
    if(!_ReadSingleBuffer(g_rsiHandle, 0, shift, value))
       return(EMPTY_VALUE);
@@ -506,41 +537,61 @@ bool     g_pendingUseEntryBarOpen = false;
 int      g_consecutiveLosses = 0;
 int      g_blockRemainingSignals = 0;
 ENUM_BB_SIGNAL_MODE g_signalModeCurrent = BB_SIGNAL_TOUCH_RSI_PATTERN;
+bool     g_invertSignalDirection = false;
 bool     g_enableBullishEngulfing = true;
 bool     g_enableBearishEngulfing = true;
-bool     g_enableHaramiAlta = true;
-bool     g_enableHaramiBaixa = true;
+bool     g_enableHaramiAlta = false;
+bool     g_enableHaramiBaixa = false;
 bool     g_enableHammer = true;
 bool     g_enableShootingStar = true;
-bool     g_enableDoji = true;
+bool     g_enableDoji = false;
 bool     g_enablePiercingLine = true;
 bool     g_enableDarkCloudCover = true;
 bool     g_enableMorningStar = true;
 bool     g_enableEveningStar = true;
-bool     g_useEmaTrendFilter = false;
+bool     g_useEmaTrendFilter = true;
 int      g_scoreWins = 0;
 int      g_scoreLosses = 0;
 int      g_scoreDraws = 0;
 int      g_scoreSignals = 0;
+string   g_backtestDateKeys[];
+int      g_backtestDateWins[];
+int      g_backtestDateLosses[];
+int      g_backtestDateDraws[];
+string   g_backtestYearKeys[];
+int      g_backtestYearWins[];
+int      g_backtestYearLosses[];
+int      g_backtestYearDraws[];
+string   g_scalperBacktestDateKeys[];
+int      g_scalperBacktestDateWins[];
+int      g_scalperBacktestDateLosses[];
+int      g_scalperBacktestDateDraws[];
+string   g_scalperBacktestYearKeys[];
+int      g_scalperBacktestYearWins[];
+int      g_scalperBacktestYearLosses[];
+int      g_scalperBacktestYearDraws[];
+int      g_scalperMgmtLevelCounts[];
+datetime g_backtestFirstResultTs = 0;
+datetime g_backtestLastResultTs = 0;
 int      g_trendSlopeLookbackCurrent = 30;
-ENUM_BB_FILTER_PRESET g_filterPresetCurrent = BB_FILTER_PRESET_M15;
-int      g_rsiPeriodCurrent = 14;
-double   g_rsiOversoldCurrent = 20.0;
-double   g_rsiOverboughtCurrent = 80.0;
-int      g_rsiPeriodM15Current = 14;
-double   g_rsiOversoldM15Current = 20.0;
-double   g_rsiOverboughtM15Current = 80.0;
-int      g_rsiPeriodM5Current = 14;
+ENUM_BB_FILTER_PRESET g_filterPresetCurrent = BB_FILTER_PRESET_M5;
+int      g_rsiPeriodCurrent = 19;
+double   g_rsiOversoldCurrent = 28.0;
+double   g_rsiOverboughtCurrent = 72.0;
+int      g_rsiPeriodM15Current = 19;
+double   g_rsiOversoldM15Current = 28.0;
+double   g_rsiOverboughtM15Current = 72.0;
+int      g_rsiPeriodM5Current = 19;
 double   g_rsiOversoldM5Current = 28.0;
 double   g_rsiOverboughtM5Current = 72.0;
-int      g_bandNearToleranceCurrent = 2;
-int      g_bandMinPenetrationCurrent = 1;
-int      g_bandNearToleranceM15Current = 2;
-int      g_bandMinPenetrationM15Current = 1;
-int      g_bandNearToleranceM5Current = 4;
-int      g_bandMinPenetrationM5Current = 0;
+int      g_bandNearToleranceCurrent = 8;
+int      g_bandMinPenetrationCurrent = 2;
+int      g_bandNearToleranceM15Current = 8;
+int      g_bandMinPenetrationM15Current = 2;
+int      g_bandNearToleranceM5Current = 8;
+int      g_bandMinPenetrationM5Current = 2;
 double   g_oppositeShadowMaxBodyRatioCurrent = 0.20;
-bool     g_skipUntilLossEnabled = false;
+bool     g_skipUntilLossEnabled = true;
 bool     g_skipPendingActive = false;
 bool     g_skipPendingSent = false;
 bool     g_skipPendingIsCall = false;
@@ -573,7 +624,30 @@ int      g_scalperScoreWins = 0;
 int      g_scalperScoreLosses = 0;
 int      g_scalperScoreDraws = 0;
 int      g_scalperScoreSignals = 0;
+int      g_scalperCurrentLossStreak = 0;
+int      g_scalperMaxLossStreak = 0;
+int      g_scalperMgmtLevel = 1;
+int      g_scalperMgmtHand = 1;
+bool     g_scalperMgmtCycleHadLoss = false;
+double   g_scalperMgmtLossSumMoney = 0.0;
+double   g_scalperMgmtNextRiskMoney = 0.0;
+double   g_scalperMgmtNextLots = 0.0;
+int      g_scalperMgmtHighestLevelReached = 0;
+double   g_scalperMgmtHighestLotsReached = 0.0;
+bool     g_scalperMgmtPendingEntry = false;
+double   g_scalperMgmtPendingStakeMoney = 0.0;
+double   g_scalperMgmtPendingProfitMoney = 0.0;
+double   g_scalperMgmtPendingLots = 0.0;
+int      g_scalperMgmtPendingLevel = 1;
+int      g_scalperMgmtPendingHand = 1;
 ulong    g_scalperTpPositionIds[];
+ulong    g_scalperMgmtPositionIds[];
+double   g_scalperMgmtPositionStakeMoney[];
+double   g_scalperMgmtPositionProfitMoney[];
+double   g_scalperMgmtPositionLots[];
+int      g_scalperMgmtPositionLevels[];
+int      g_scalperMgmtPositionHands[];
+double   g_scalperMgmtLevelSessionPnL[];
 bool     g_newsFilterUnavailableWarned = false;
 ulong    g_lastSeriesRefreshMs = 0;
 datetime g_lastSeriesBarTime = 0;
@@ -619,6 +693,7 @@ bool _LoadAllSharedUiState()
       return(false);
 
    changed = _LoadSharedSignalMode();
+   if(_LoadSharedInvertSignalDirection()) changed = true;
    if(_LoadSharedTrendFilterEnabled()) changed = true;
    if(_LoadSharedTrendLookback()) changed = true;
    if(_LoadSharedRsiPresetSettings()) changed = true;
@@ -939,7 +1014,7 @@ string _NewsBlockReasonText(string currency, MqlCalendarValue &valueInfo, MqlCal
 
 double _SignalAnchorPrice(string direction, datetime signalBarTime)
 {
-   string dir = _NormalizeDirection(direction);
+   string dir = _ResolveOperationalDirection(direction);
    if(signalBarTime <= 0 || dir == "unknown")
       return(0.0);
 
@@ -967,7 +1042,7 @@ void _DrawNewsBlockedLabel(string direction, datetime barTime, double anchorPric
    if(barTime <= 0 || anchorPrice <= 0.0)
       return;
 
-   string dir = _NormalizeDirection(direction);
+   string dir = _ResolveOperationalDirection(direction);
    string labelName = "BB_NEWS_" + IntegerToString((int)barTime) + "_" + dir;
    if(ObjectFind(0, labelName) < 0)
       ObjectCreate(0, labelName, OBJ_TEXT, 0, barTime, anchorPrice);
@@ -1046,29 +1121,34 @@ int OnInit()
    _EnsureMasterUiChartRegistration();
    _CurrentGlobalScoreRevision();
    g_signalModeCurrent = InpSignalMode;
+   g_invertSignalDirection = InpInvertSignalDirection;
    _LoadPatternTogglesFromInputs();
    g_useEmaTrendFilter = InpUseEmaTrendFilter;
    g_trendSlopeLookbackCurrent = MathMax(1, InpTrendSlopeLookback);
    g_skipUntilLossEnabled = InpEnableSkipUntilLossCycle;
-   g_preCloseEnabled = true;
+   // Com confirmacao da proxima vela, entrada antecipada fica OFF por padrao.
+   g_preCloseEnabled = !InpConfirmNextCandleColor;
    g_enableNewsFilter = InpEnableNewsFilter;
    g_enableSignalCooldown = InpEnableSignalCooldown;
    g_nextCandleColorConfirmEnabled = InpConfirmNextCandleColor;
+   _ResetScalperMgmtCycle();
+   _ClearScalperMgmtPendingEntry();
    g_rsiPeriodM15Current = MathMax(2, InpRsiPeriod);
    g_rsiOversoldM15Current = InpRsiOversold;
    g_rsiOverboughtM15Current = InpRsiOverbought;
    g_rsiPeriodM5Current = MathMax(2, InpRsiPeriod);
-   g_rsiOversoldM5Current = 29.0;
-   g_rsiOverboughtM5Current = 72.0;
+   g_rsiOversoldM5Current = InpRsiOversold;
+   g_rsiOverboughtM5Current = InpRsiOverbought;
    g_bandNearToleranceM15Current = MathMax(0, InpBandNearTolerancePoints);
    g_bandMinPenetrationM15Current = MathMax(0, InpBandMinPenetrationPoints);
-   g_bandNearToleranceM5Current = 2;
-   g_bandMinPenetrationM5Current = 2;
+   g_bandNearToleranceM5Current = MathMax(0, InpBandNearTolerancePoints);
+   g_bandMinPenetrationM5Current = MathMax(0, InpBandMinPenetrationPoints);
    g_oppositeShadowMaxBodyRatioCurrent = _ClampHammerOppositeShadowRatio(InpOppositeShadowMaxBodyRatio);
    _ApplyFilterPreset(InpFilterPreset);
    if(_UseSharedUiState())
    {
       _LoadSharedSignalMode();
+      _LoadSharedInvertSignalDirection();
       _LoadSharedTrendFilterEnabled();
       _LoadSharedTrendLookback();
       _LoadSharedRsiPresetSettings();
@@ -1105,6 +1185,8 @@ int OnInit()
 void OnDeinit(const int reason)
 {
    EventKillTimer();
+   _RebuildScalperScoresFromHistory();
+   _WriteBacktestReportTxt();
    if(_UseMasterUiMode() && _UseSharedUiState() && _CurrentMasterUiChartId() == ChartID())
       GlobalVariableDel(_SharedMasterUiChartKey());
    _ReleaseCompatHandles();
@@ -1222,6 +1304,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    if(sparam == "BB_UI_MODE_TOUCH_PATTERN")
    {
       _SetSignalMode(BB_SIGNAL_TOUCH_PATTERN, true);
+      return;
+   }
+
+   if(sparam == "BB_UI_INVERT_SIGNAL_TOGGLE")
+   {
+      _ToggleInvertSignalDirection();
       return;
    }
 
@@ -1565,6 +1653,7 @@ void _DeleteExtendedScoreUi()
    ObjectDelete(0, "BB_UI_SCALPER_SCORE_TITLE");
    ObjectDelete(0, "BB_UI_SCALPER_SCORE_L1");
    ObjectDelete(0, "BB_UI_SCALPER_SCORE_L2");
+   ObjectDelete(0, "BB_UI_SCALPER_SCORE_L3");
    ObjectDelete(0, "BB_UI_SCALPER_SCORE_INFO");
    for(int i = 0; i < BB_PATTERN_SCORE_COUNT; i++)
       ObjectDelete(0, "BB_UI_SCORE_PATTERN_L" + IntegerToString(i));
@@ -1579,6 +1668,7 @@ void _DeleteMainControlUi()
    ObjectDelete(0, "BB_UI_INFO");
    ObjectDelete(0, "BB_UI_TREND_BOX");
    ObjectDelete(0, "BB_UI_TREND_TOGGLE");
+   ObjectDelete(0, "BB_UI_INVERT_SIGNAL_TOGGLE");
    ObjectDelete(0, "BB_UI_TREND");
    ObjectDelete(0, "BB_UI_TREND_LOOKBACK_LABEL");
    ObjectDelete(0, "BB_UI_TREND_LOOKBACK_DEC");
@@ -1686,6 +1776,14 @@ void _RefreshChartUi()
       InpUiButtonW,
       InpUiButtonH,
       (touchRsiPattern ? clrDarkBlue : _GrayColor(45)),
+      clrWhite);
+   _CreateUiButton("BB_UI_INVERT_SIGNAL_TOGGLE",
+      (g_invertSignalDirection ? "Inverter sinal: ON" : "Inverter sinal: OFF"),
+      x + InpUiButtonW + 18,
+      y + 16 + (InpUiButtonH + 4) * 2,
+      138,
+      InpUiButtonH,
+      (g_invertSignalDirection ? clrDarkOrange : _GrayColor(55)),
       clrWhite);
    _CreateUiLabel("BB_UI_INFO",
       (touchRsi ? "Modo atual: toque + RSI" : (touchPattern ? "Modo atual: toque + padrao" : "Modo atual: toque + RSI + padrao")),
@@ -1855,7 +1953,7 @@ void _RefreshChartUi()
       int panelW = MathMax(InpUiButtonW + 55, 210);
       int panelH = 50;
       _CreateUiBox("BB_UI_SCORE_LOCAL_BOX", x - 4, scoreY - 2, panelW, panelH, _GrayColor(20), clrDimGray);
-      _CreateUiLabel("BB_UI_SCORE_LOCAL_TITLE", "Placar do ativo", x + 4, scoreY + 2, clrWhite, 9);
+      _CreateUiLabel("BB_UI_SCORE_LOCAL_TITLE", "Placar do ativo sinal base", x + 4, scoreY + 2, clrWhite, 9);
       _CreateUiLabel("BB_UI_SCORE_LOCAL_L1", _ScoreLine1(g_scoreWins, g_scoreLosses), x + 8, scoreY + 18, clrWhite, 9);
       _CreateUiLabel("BB_UI_SCORE_LOCAL_L2", _ScoreLine2(g_scoreDraws, g_scoreSignals), x + 8, scoreY + 32, clrGainsboro, 9);
 
@@ -1863,7 +1961,7 @@ void _RefreshChartUi()
       int gw = 0, gl = 0, gd = 0, gs = 0;
       _GetGlobalScores(gw, gl, gd, gs);
       _CreateUiBox("BB_UI_SCORE_GLOBAL_BOX", x - 4, globalY - 2, panelW, panelH, _GrayColor(20), clrDimGray);
-      _CreateUiLabel("BB_UI_SCORE_GLOBAL_TITLE", "Placar geral abertos", x + 4, globalY + 2, clrWhite, 9);
+      _CreateUiLabel("BB_UI_SCORE_GLOBAL_TITLE", "Placar geral sinal base", x + 4, globalY + 2, clrWhite, 9);
       _CreateUiLabel("BB_UI_SCORE_GLOBAL_L1", _ScoreLine1(gw, gl), x + 8, globalY + 18, clrWhite, 9);
       _CreateUiLabel("BB_UI_SCORE_GLOBAL_L2", _GlobalScoreLine2(gw, gl, gd, gs), x + 8, globalY + 32, clrGainsboro, 9);
 
@@ -1908,19 +2006,36 @@ void _RefreshChartUi()
 
       int scalperX = 150;
       int scalperY = 12;
-      int scalperW = 250;
-      int scalperH = 64;
+      int scalperW = 340;
+      int sgRows = _ScalperMgmtSummaryRowCount(4);
+      int scalperH = 106 + (sgRows * 12);
       _CreateUiBoxCorner("BB_UI_SCALPER_SCORE_BOX", scalperX, scalperY, scalperW, scalperH, CORNER_RIGHT_UPPER, _GrayColor(20), clrDimGray);
-      _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_TITLE", "Placar scalper TP/SL", scalperX + 6, scalperY + 2, CORNER_RIGHT_UPPER, clrWhite, 9);
+      _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_TITLE", "Placar operacional TP/SL", scalperX + 6, scalperY + 2, CORNER_RIGHT_UPPER, clrWhite, 9);
       _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_L1", _ScoreLine1(g_scalperScoreWins, g_scalperScoreLosses), scalperX + 10, scalperY + 18, CORNER_RIGHT_UPPER, clrWhite, 9);
       _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_L2", _ScoreLine2(g_scalperScoreDraws, g_scalperScoreSignals), scalperX + 10, scalperY + 32, CORNER_RIGHT_UPPER, clrGainsboro, 9);
+      _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_L3", "Max loss seq.: " + IntegerToString(g_scalperMaxLossStreak), scalperX + 10, scalperY + 46, CORNER_RIGHT_UPPER, clrOrange, 9);
+      _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_L4", _ScalperMgmtStatusText(), scalperX + 10, scalperY + 60, CORNER_RIGHT_UPPER, clrKhaki, 8);
+      _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_L5", _ScalperMgmtExtremesText(), scalperX + 10, scalperY + 74, CORNER_RIGHT_UPPER, clrLightSkyBlue, 8);
+      int sgStartY = scalperY + 88;
+      int row = 0;
+      for(row = 0; row < sgRows && row < 32; row++)
+      {
+         string sgText = _ScalperMgmtLevelSummaryText(row * 4, 4);
+         _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_SG" + IntegerToString(row), sgText, scalperX + 10, sgStartY + (row * 12), CORNER_RIGHT_UPPER, clrPaleGreen, 8);
+      }
+      for(int clearRow = row; clearRow < 32; clearRow++)
+         ObjectDelete(0, "BB_UI_SCALPER_SCORE_SG" + IntegerToString(clearRow));
+      _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_L6", "", scalperX + 10, scalperY + 86, CORNER_RIGHT_UPPER, clrPaleGreen, 8);
+      _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_L7", "", scalperX + 10, scalperY + 98, CORNER_RIGHT_UPPER, clrPaleGreen, 8);
       _CreateUiLabelCorner("BB_UI_SCALPER_SCORE_INFO",
          "Modo: " + string(InpEnableScalperMode ? "ON" : "OFF") +
          " | TP " + _ScalperRiskModeText(InpScalperUseAtrTakeProfit, InpScalperAtrTakeProfitMultiplier, InpScalperTakeProfitPoints) +
          " | SL " + _ScalperRiskModeText(InpScalperUseAtrStopLoss, InpScalperAtrStopLossMultiplier, InpScalperStopLossPoints) +
-         " | Lot " + _ScalperLotModeText(),
+         " | Lot " + _ScalperLotModeText() +
+         " | INV " + string(InpScalperInvertDirection ? "ON" : "OFF") +
+         " | Sinal " + _ScalperOppositeSignalModeText(),
          scalperX + 10,
-         scalperY + 46,
+         sgStartY + (sgRows * 12),
          CORNER_RIGHT_UPPER,
          clrSilver,
          8);
@@ -2303,7 +2418,7 @@ string _SkipCycleStatusLine1()
 string _SkipCycleStatusLine2()
 {
    if(!g_skipUntilLossEnabled) return("Estado: NORMAL");
-   return("Estado: " + _SkipCycleStateLabel(_GetSkipCycleState()));
+   return("Estado geral: " + _SkipCycleStateLabel(_GetSkipCycleState()));
 }
 
 color _SkipCycleStateColor()
@@ -2347,8 +2462,8 @@ string _SkipCycleStatusLine4()
       return("Em analise: " + _Symbol + " " + _GetTimeframeString() + " " +
              (g_pendingIsCall ? "CALL" : "PUT") + patt2 + " [sent]");
    }
-   if(_SharedSkipCyclePendingActive())
-      return("Em analise: outro grafico");
+   if(_SharedSkipCyclePendingActive() && !g_skipPendingActive)
+      return("Em analise: pendencia anterior deste ativo");
    return("Em analise: nenhum");
 }
 
@@ -2779,14 +2894,26 @@ string _SharedSkipUntilLossEnabledKey()
    return("BB_CFG_SKIP_UNTIL_LOSS_ENABLED");
 }
 
+string _SkipCycleSymbolTfSuffix()
+{
+   string sym = _Symbol;
+   StringToUpper(sym);
+   StringReplace(sym, ".", "_");
+   StringReplace(sym, "#", "_");
+   StringReplace(sym, " ", "_");
+   return(sym + "_" + _GetTimeframeString());
+}
+
+// Contador de losses compartilhado no placar geral (todos os ativos).
 string _SharedSkipCycleStateKey()
 {
    return("BB_SKIP_CYCLE_STATE");
 }
 
+// Avaliacao virtual apenas do ativo que gerou o sinal (nao trava outros graficos).
 string _SharedSkipCyclePendingKey()
 {
-   return("BB_SKIP_CYCLE_PENDING_UNTIL");
+   return("BB_SKIP_CYCLE_PENDING_UNTIL_" + _SkipCycleSymbolTfSuffix());
 }
 
 string _SharedPreCloseEnabledKey()
@@ -2802,6 +2929,11 @@ string _SharedNewsFilterEnabledKey()
 string _SharedSignalCooldownEnabledKey()
 {
    return("BB_CFG_SIGNAL_COOLDOWN_ENABLED");
+}
+
+string _SharedInvertSignalDirectionKey()
+{
+   return("BB_CFG_INVERT_SIGNAL_DIRECTION");
 }
 
 string _SharedNextCandleColorConfirmEnabledKey()
@@ -2821,6 +2953,22 @@ bool _LoadSharedTrendLookback()
    int shared = MathMax(1, (int)GlobalVariableGet(key));
    if(shared == current) return(false);
    g_trendSlopeLookbackCurrent = shared;
+   return(true);
+}
+
+bool _LoadSharedInvertSignalDirection()
+{
+   string key = _SharedInvertSignalDirectionKey();
+   bool current = g_invertSignalDirection;
+   if(!GlobalVariableCheck(key))
+   {
+      GlobalVariableSet(key, (current ? 1.0 : 0.0));
+      return(false);
+   }
+
+   bool shared = (MathRound(GlobalVariableGet(key)) != 0);
+   if(shared == current) return(false);
+   g_invertSignalDirection = shared;
    return(true);
 }
 
@@ -3036,6 +3184,17 @@ void _ToggleFilterPreset()
    _BroadcastConfigRefresh();
 }
 
+void _ToggleInvertSignalDirection()
+{
+   g_invertSignalDirection = !g_invertSignalDirection;
+   GlobalVariableSet(_SharedInvertSignalDirectionKey(), (g_invertSignalDirection ? 1.0 : 0.0));
+   if(InpEnableLog)
+      Print("UI: inversao do sinal base = ", (g_invertSignalDirection ? "ON" : "OFF"));
+   _BumpGlobalScoreRevision();
+   _RebuildSignalVisuals();
+   _BroadcastConfigRefresh();
+}
+
 void _ToggleSkipUntilLossCycle()
 {
    g_skipUntilLossEnabled = !g_skipUntilLossEnabled;
@@ -3151,7 +3310,14 @@ void _DeleteScoreUi()
    ObjectDelete(0, "BB_UI_SCALPER_SCORE_TITLE");
    ObjectDelete(0, "BB_UI_SCALPER_SCORE_L1");
    ObjectDelete(0, "BB_UI_SCALPER_SCORE_L2");
+   ObjectDelete(0, "BB_UI_SCALPER_SCORE_L3");
+   ObjectDelete(0, "BB_UI_SCALPER_SCORE_L4");
+   ObjectDelete(0, "BB_UI_SCALPER_SCORE_L5");
+   ObjectDelete(0, "BB_UI_SCALPER_SCORE_L6");
+   ObjectDelete(0, "BB_UI_SCALPER_SCORE_L7");
    ObjectDelete(0, "BB_UI_SCALPER_SCORE_INFO");
+   for(int i = 0; i < 32; i++)
+      ObjectDelete(0, "BB_UI_SCALPER_SCORE_SG" + IntegerToString(i));
    for(int i = 0; i < BB_PATTERN_SCORE_COUNT; i++)
       ObjectDelete(0, "BB_UI_SCORE_PATTERN_L" + IntegerToString(i));
 }
@@ -3162,10 +3328,53 @@ void _ResetLocalScores()
    g_scoreLosses = 0;
    g_scoreDraws = 0;
    g_scoreSignals = 0;
+   ArrayResize(g_backtestDateKeys, 0);
+   ArrayResize(g_backtestDateWins, 0);
+   ArrayResize(g_backtestDateLosses, 0);
+   ArrayResize(g_backtestDateDraws, 0);
+   ArrayResize(g_backtestYearKeys, 0);
+   ArrayResize(g_backtestYearWins, 0);
+   ArrayResize(g_backtestYearLosses, 0);
+   ArrayResize(g_backtestYearDraws, 0);
+   ArrayResize(g_scalperBacktestDateKeys, 0);
+   ArrayResize(g_scalperBacktestDateWins, 0);
+   ArrayResize(g_scalperBacktestDateLosses, 0);
+   ArrayResize(g_scalperBacktestDateDraws, 0);
+   ArrayResize(g_scalperBacktestYearKeys, 0);
+   ArrayResize(g_scalperBacktestYearWins, 0);
+   ArrayResize(g_scalperBacktestYearLosses, 0);
+   ArrayResize(g_scalperBacktestYearDraws, 0);
+   ArrayResize(g_scalperMgmtLevelCounts, 0);
+   g_backtestFirstResultTs = 0;
+   g_backtestLastResultTs = 0;
    g_scalperScoreWins = 0;
    g_scalperScoreLosses = 0;
    g_scalperScoreDraws = 0;
    g_scalperScoreSignals = 0;
+   g_scalperCurrentLossStreak = 0;
+   g_scalperMaxLossStreak = 0;
+   g_scalperMgmtLevel = 1;
+   g_scalperMgmtHand = 1;
+   g_scalperMgmtCycleHadLoss = false;
+   g_scalperMgmtLossSumMoney = 0.0;
+   g_scalperMgmtNextRiskMoney = 0.0;
+   g_scalperMgmtNextLots = 0.0;
+   g_scalperMgmtHighestLevelReached = 0;
+   g_scalperMgmtHighestLotsReached = 0.0;
+   g_scalperMgmtPendingEntry = false;
+   g_scalperMgmtPendingStakeMoney = 0.0;
+   g_scalperMgmtPendingProfitMoney = 0.0;
+   g_scalperMgmtPendingLots = 0.0;
+   g_scalperMgmtPendingLevel = 1;
+   g_scalperMgmtPendingHand = 1;
+   ArrayResize(g_scalperTpPositionIds, 0);
+   ArrayResize(g_scalperMgmtPositionIds, 0);
+   ArrayResize(g_scalperMgmtPositionStakeMoney, 0);
+   ArrayResize(g_scalperMgmtPositionProfitMoney, 0);
+   ArrayResize(g_scalperMgmtPositionLots, 0);
+   ArrayResize(g_scalperMgmtPositionLevels, 0);
+   ArrayResize(g_scalperMgmtPositionHands, 0);
+   ArrayResize(g_scalperMgmtLevelSessionPnL, 0);
    for(int i = 0; i < BB_PATTERN_SCORE_COUNT; i++)
    {
       g_patternWins[i] = 0;
@@ -3173,6 +3382,333 @@ void _ResetLocalScores()
       g_patternDraws[i] = 0;
       g_patternSignals[i] = 0;
    }
+}
+
+void _EnsureScalperMgmtLevelCountsSize()
+{
+   int desired = MathMax(1, _ScalperMgmtMaxLevels());
+   int current = ArraySize(g_scalperMgmtLevelCounts);
+   if(current >= desired)
+      return;
+   ArrayResize(g_scalperMgmtLevelCounts, desired);
+   for(int i = current; i < desired; i++)
+      g_scalperMgmtLevelCounts[i] = 0;
+}
+
+void _RegisterScalperMgmtLevelCount(int displayLevel)
+{
+   if(!_ScalperMgmtEnabled())
+      return;
+   int levelIndex = MathMax(0, displayLevel);
+   _EnsureScalperMgmtLevelCountsSize();
+   if(levelIndex >= ArraySize(g_scalperMgmtLevelCounts))
+      return;
+   g_scalperMgmtLevelCounts[levelIndex]++;
+}
+
+string _ScalperMgmtLevelSummaryText(int startLevel, int maxItems)
+{
+   if(!_ScalperMgmtEnabled() || MQLInfoInteger(MQL_TESTER) == 0)
+      return("");
+
+   _EnsureScalperMgmtLevelCountsSize();
+   int totalLevels = ArraySize(g_scalperMgmtLevelCounts);
+   if(startLevel < 0 || startLevel >= totalLevels || maxItems <= 0)
+      return("");
+
+   string text = "Niveis: ";
+   bool hasAny = false;
+   int limit = MathMin(totalLevels, startLevel + maxItems);
+   for(int level = startLevel; level < limit; level++)
+   {
+      if(hasAny)
+         text += " | ";
+      text += "L" + IntegerToString(level) + " " + IntegerToString(g_scalperMgmtLevelCounts[level]);
+      hasAny = true;
+   }
+   return(hasAny ? text : "");
+}
+
+int _ScalperMgmtSummaryRowCount(int itemsPerRow = 4)
+{
+   if(!_ScalperMgmtEnabled() || MQLInfoInteger(MQL_TESTER) == 0)
+      return(0);
+   _EnsureScalperMgmtLevelCountsSize();
+   int perRow = MathMax(1, itemsPerRow);
+   int totalLevels = ArraySize(g_scalperMgmtLevelCounts);
+   return((totalLevels + perRow - 1) / perRow);
+}
+
+void _UpdateScalperMgmtExtremes(int displayLevel, double lots)
+{
+   if(displayLevel > g_scalperMgmtHighestLevelReached)
+      g_scalperMgmtHighestLevelReached = displayLevel;
+   if(lots > g_scalperMgmtHighestLotsReached)
+      g_scalperMgmtHighestLotsReached = lots;
+}
+
+string _ScalperMgmtExtremesText()
+{
+   if(!_ScalperMgmtEnabled())
+      return("SG topo: nivel 0 | lote 0.00");
+   return("SG topo: nivel " + IntegerToString(g_scalperMgmtHighestLevelReached) +
+          " | lote " + DoubleToString(g_scalperMgmtHighestLotsReached, 2));
+}
+
+void _AdvanceScalperMgmtLevelState(string resultValue)
+{
+   if(!_ScalperMgmtEnabled())
+      return;
+
+   string resultNorm = _ToLower(_Trim(resultValue));
+   if(resultNorm == "win")
+   {
+      if(_ScalperMgmtUsesSingleHandRecovery() || g_scalperMgmtHand >= 2)
+         _ResetScalperMgmtCycle();
+      else
+         g_scalperMgmtHand = 2;
+      return;
+   }
+
+   if(resultNorm == "loss")
+   {
+      g_scalperMgmtCycleHadLoss = true;
+      if(g_scalperMgmtLevel < _ScalperMgmtMaxLevels())
+      {
+         g_scalperMgmtLevel++;
+         g_scalperMgmtHand = 1;
+      }
+      else
+         _ResetScalperMgmtCycle();
+   }
+}
+
+bool _ShouldWriteBacktestReport()
+{
+   return(MQLInfoInteger(MQL_TESTER) != 0 && InpSaveBacktestReportTxt);
+}
+
+void _BacktestAccumulateBucket(string &keys[], int &wins[], int &losses[], int &draws[], string bucketKey, string resultNorm)
+{
+   if(StringLen(bucketKey) == 0) return;
+   int idx = ArraySize(keys);
+   for(int i = 0; i < idx; i++)
+   {
+      if(keys[i] == bucketKey)
+      {
+         idx = i;
+         break;
+      }
+   }
+   if(idx >= ArraySize(keys))
+   {
+      ArrayResize(keys, idx + 1);
+      ArrayResize(wins, idx + 1);
+      ArrayResize(losses, idx + 1);
+      ArrayResize(draws, idx + 1);
+      keys[idx] = bucketKey;
+      wins[idx] = 0;
+      losses[idx] = 0;
+      draws[idx] = 0;
+   }
+   if(resultNorm == "win") wins[idx]++;
+   else if(resultNorm == "loss") losses[idx]++;
+   else if(resultNorm == "draw") draws[idx]++;
+}
+
+void _BacktestRegisterResult(string resultValue, datetime resultTs)
+{
+   if(!_ShouldWriteBacktestReport()) return;
+   string resultNorm = _ToLower(_Trim(resultValue));
+   if(resultNorm != "win" && resultNorm != "loss" && resultNorm != "draw") return;
+   if(resultTs <= 0) return;
+   MqlDateTime resultParts;
+   TimeToStruct(resultTs, resultParts);
+
+   if(g_backtestFirstResultTs <= 0 || resultTs < g_backtestFirstResultTs)
+      g_backtestFirstResultTs = resultTs;
+   if(resultTs > g_backtestLastResultTs)
+      g_backtestLastResultTs = resultTs;
+
+   string dateKey = TimeToString(resultTs, TIME_DATE);
+   string yearKey = IntegerToString(resultParts.year);
+   _BacktestAccumulateBucket(g_backtestDateKeys, g_backtestDateWins, g_backtestDateLosses, g_backtestDateDraws, dateKey, resultNorm);
+   _BacktestAccumulateBucket(g_backtestYearKeys, g_backtestYearWins, g_backtestYearLosses, g_backtestYearDraws, yearKey, resultNorm);
+   _WriteBacktestReportTxt();
+}
+
+void _BacktestRegisterScalperResult(string resultValue, datetime resultTs)
+{
+   if(!_ShouldWriteBacktestReport()) return;
+   string resultNorm = _ToLower(_Trim(resultValue));
+   if(resultNorm != "win" && resultNorm != "loss" && resultNorm != "draw") return;
+   if(resultTs <= 0) return;
+
+   string dateKey = TimeToString(resultTs, TIME_DATE);
+   MqlDateTime resultParts;
+   TimeToStruct(resultTs, resultParts);
+   string yearKey = IntegerToString(resultParts.year);
+
+   _BacktestAccumulateBucket(g_scalperBacktestDateKeys, g_scalperBacktestDateWins, g_scalperBacktestDateLosses, g_scalperBacktestDateDraws, dateKey, resultNorm);
+   _BacktestAccumulateBucket(g_scalperBacktestYearKeys, g_scalperBacktestYearWins, g_scalperBacktestYearLosses, g_scalperBacktestYearDraws, yearKey, resultNorm);
+}
+
+string _BacktestReportSafeName(string value)
+{
+   string out = value;
+   StringReplace(out, "/", "_");
+   StringReplace(out, "\\", "_");
+   StringReplace(out, ":", "_");
+   StringReplace(out, "*", "_");
+   StringReplace(out, "?", "_");
+   StringReplace(out, "\"", "_");
+   StringReplace(out, "<", "_");
+   StringReplace(out, ">", "_");
+   StringReplace(out, "|", "_");
+   StringReplace(out, " ", "_");
+   return(out);
+}
+
+string _BacktestReportFileName()
+{
+   string sym = _BacktestReportSafeName(_Symbol);
+   string tf = _BacktestReportSafeName(_GetTimeframeString());
+   string started = (g_backtestFirstResultTs > 0 ? TimeToString(g_backtestFirstResultTs, TIME_DATE) : "sem_dados");
+   started = _BacktestReportSafeName(started);
+   return("bb_backtest_report_mt5_" + sym + "_" + tf + "_" + started + ".txt");
+}
+
+void _WriteBacktestReportTxt()
+{
+   if(!_ShouldWriteBacktestReport()) return;
+
+   string fileName = _BacktestReportFileName();
+   int handle = FileOpen(fileName, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
+   if(handle == INVALID_HANDLE)
+   {
+      Print("Backtest relatorio MT5: falha ao abrir arquivo ", fileName, " erro=", IntegerToString(GetLastError()));
+      return;
+   }
+
+   string firstDate = (g_backtestFirstResultTs > 0 ? TimeToString(g_backtestFirstResultTs, TIME_DATE) : "-");
+   string lastDate = (g_backtestLastResultTs > 0 ? TimeToString(g_backtestLastResultTs, TIME_DATE) : "-");
+   FileWrite(handle, "RELATORIO DE BACKTEST - BOLLINGER CANDLES BRIDGE MT5");
+   FileWrite(handle, "Ativo: " + _Symbol);
+   FileWrite(handle, "Timeframe: " + _GetTimeframeString());
+   FileWrite(handle, "Fonte: " + _ResolveSignalFonte(""));
+   FileWrite(handle, "Modo do sinal: " + _SignalModeName(g_signalModeCurrent));
+   FileWrite(handle, "Inverter sinal base: " + string(g_invertSignalDirection ? "ON" : "OFF"));
+   FileWrite(handle, "Skip loss: " + string(g_skipUntilLossEnabled ? "PULAR 1 LOSS" : "DESATIVADO"));
+   FileWrite(handle, "Inverter direcao TP/SL: " + string(InpScalperInvertDirection ? "ON" : "OFF"));
+   FileWrite(handle, "Sinal contrario com ordem aberta: " + _ScalperOppositeSignalModeText());
+   FileWrite(handle, "Periodo analisado: " + firstDate + " ate " + lastDate);
+   FileWrite(handle, "");
+   FileWrite(handle, "RESUMO SINAL BASE");
+   FileWrite(handle, "Wins: " + IntegerToString(g_scoreWins));
+   FileWrite(handle, "Losses: " + IntegerToString(g_scoreLosses));
+   FileWrite(handle, "Draws: " + IntegerToString(g_scoreDraws));
+   FileWrite(handle, "Sinais: " + IntegerToString(g_scoreSignals));
+   FileWrite(handle, "Assertividade: " + _HitRateText(g_scoreWins, g_scoreLosses));
+   FileWrite(handle, "");
+   FileWrite(handle, "POR ANO - SINAL BASE");
+   FileWrite(handle, "Ano | Ativo | Wins | Losses | Draws | Sinais | Hit");
+   for(int y = 0; y < ArraySize(g_backtestYearKeys); y++)
+   {
+      int yearSignals = g_backtestYearWins[y] + g_backtestYearLosses[y] + g_backtestYearDraws[y];
+      FileWrite(
+         handle,
+         g_backtestYearKeys[y] +
+         " | " + _Symbol +
+         " | " + IntegerToString(g_backtestYearWins[y]) +
+         " | " + IntegerToString(g_backtestYearLosses[y]) +
+         " | " + IntegerToString(g_backtestYearDraws[y]) +
+         " | " + IntegerToString(yearSignals) +
+         " | " + _HitRateText(g_backtestYearWins[y], g_backtestYearLosses[y])
+      );
+   }
+   FileWrite(handle, "");
+   FileWrite(handle, "POR DATA - SINAL BASE");
+   FileWrite(handle, "Data | Ativo | Wins | Losses | Draws | Sinais | Hit");
+   for(int d = 0; d < ArraySize(g_backtestDateKeys); d++)
+   {
+      int daySignals = g_backtestDateWins[d] + g_backtestDateLosses[d] + g_backtestDateDraws[d];
+      FileWrite(
+         handle,
+         g_backtestDateKeys[d] +
+         " | " + _Symbol +
+         " | " + IntegerToString(g_backtestDateWins[d]) +
+         " | " + IntegerToString(g_backtestDateLosses[d]) +
+         " | " + IntegerToString(g_backtestDateDraws[d]) +
+         " | " + IntegerToString(daySignals) +
+         " | " + _HitRateText(g_backtestDateWins[d], g_backtestDateLosses[d])
+      );
+   }
+   FileWrite(handle, "");
+   FileWrite(handle, "RESUMO OPERACIONAL TP/SL");
+   FileWrite(handle, "Wins: " + IntegerToString(g_scalperScoreWins));
+   FileWrite(handle, "Losses: " + IntegerToString(g_scalperScoreLosses));
+   FileWrite(handle, "Draws: " + IntegerToString(g_scalperScoreDraws));
+   FileWrite(handle, "Operacoes fechadas: " + IntegerToString(g_scalperScoreSignals));
+   FileWrite(handle, "Max loss seq.: " + IntegerToString(g_scalperMaxLossStreak));
+   FileWrite(handle, "Gestao Soros/Gale: " + string(InpEnableScalperSorosGale ? "ON" : "OFF"));
+   FileWrite(handle, "Recuperacao SG em uma mao: " + string(InpScalperSorosGaleSingleHandRecovery ? "ON" : "OFF"));
+   FileWrite(handle, "WhatsApp Soros/Gale: " + string(InpEnableWhatsappNotify ? "ON" : "OFF"));
+   if(InpEnableWhatsappNotify)
+   {
+      FileWrite(handle, "WhatsApp numeros: " + InpWhatsappNumbers);
+      FileWrite(handle, "WhatsApp abertura: " + string(InpWhatsappNotifyOnOpen ? "ON" : "OFF"));
+      FileWrite(handle, "WhatsApp fechamento: " + string(InpWhatsappNotifyOnClose ? "ON" : "OFF"));
+      FileWrite(handle, "WhatsApp avanco SG: " + string(InpWhatsappNotifyOnMgmtChange ? "ON" : "OFF"));
+   }
+   FileWrite(handle, "Nivel atual SG: " + IntegerToString(g_scalperMgmtLevel) + " | Mao atual SG: " + IntegerToString(g_scalperMgmtHand));
+   FileWrite(handle, "Proximo lote SG: " + DoubleToString(g_scalperMgmtNextLots, 2));
+   FileWrite(handle, "Maior nivel SG: " + IntegerToString(g_scalperMgmtHighestLevelReached));
+   FileWrite(handle, "Maior lote SG: " + DoubleToString(g_scalperMgmtHighestLotsReached, 2));
+   if(InpEnableScalperSorosGale)
+   {
+      _EnsureScalperMgmtLevelCountsSize();
+      FileWrite(handle, "OCORRENCIAS POR NIVEL SG");
+      for(int level = 0; level < ArraySize(g_scalperMgmtLevelCounts); level++)
+         FileWrite(handle, "Nivel " + IntegerToString(level) + ": " + IntegerToString(g_scalperMgmtLevelCounts[level]) + " vezes");
+   }
+   FileWrite(handle, "Assertividade: " + _HitRateText(g_scalperScoreWins, g_scalperScoreLosses));
+   FileWrite(handle, "");
+   FileWrite(handle, "POR ANO - OPERACIONAL TP/SL");
+   FileWrite(handle, "Ano | Ativo | Wins | Losses | Draws | Sinais | Hit");
+   for(int sy = 0; sy < ArraySize(g_scalperBacktestYearKeys); sy++)
+   {
+      int yearSignalsScalper = g_scalperBacktestYearWins[sy] + g_scalperBacktestYearLosses[sy] + g_scalperBacktestYearDraws[sy];
+      FileWrite(
+         handle,
+         g_scalperBacktestYearKeys[sy] +
+         " | " + _Symbol +
+         " | " + IntegerToString(g_scalperBacktestYearWins[sy]) +
+         " | " + IntegerToString(g_scalperBacktestYearLosses[sy]) +
+         " | " + IntegerToString(g_scalperBacktestYearDraws[sy]) +
+         " | " + IntegerToString(yearSignalsScalper) +
+         " | " + _HitRateText(g_scalperBacktestYearWins[sy], g_scalperBacktestYearLosses[sy])
+      );
+   }
+   FileWrite(handle, "");
+   FileWrite(handle, "POR DATA - OPERACIONAL TP/SL");
+   FileWrite(handle, "Data | Ativo | Wins | Losses | Draws | Sinais | Hit");
+   for(int sd = 0; sd < ArraySize(g_scalperBacktestDateKeys); sd++)
+   {
+      int daySignalsScalper = g_scalperBacktestDateWins[sd] + g_scalperBacktestDateLosses[sd] + g_scalperBacktestDateDraws[sd];
+      FileWrite(
+         handle,
+         g_scalperBacktestDateKeys[sd] +
+         " | " + _Symbol +
+         " | " + IntegerToString(g_scalperBacktestDateWins[sd]) +
+         " | " + IntegerToString(g_scalperBacktestDateLosses[sd]) +
+         " | " + IntegerToString(g_scalperBacktestDateDraws[sd]) +
+         " | " + IntegerToString(daySignalsScalper) +
+         " | " + _HitRateText(g_scalperBacktestDateWins[sd], g_scalperBacktestDateLosses[sd])
+      );
+   }
+   FileClose(handle);
+   Print("Backtest relatorio MT5 salvo em Common\\Files: ", fileName,
+         " | base=", TerminalInfoString(TERMINAL_COMMONDATA_PATH));
 }
 
 int _PatternScoreIndex(string pattern)
@@ -3234,7 +3770,7 @@ void _ApplyResultToPatternScores(string pattern, string resultValue)
    else g_patternDraws[patternIndex]++;
 }
 
-void _ApplyResultToLocalScores(string resultValue, string pattern)
+void _ApplyResultToLocalScores(string resultValue, string pattern, datetime resultTs = 0)
 {
    string resultNorm = _ToLower(_Trim(resultValue));
    if(resultNorm != "win" && resultNorm != "loss" && resultNorm != "draw") return;
@@ -3242,21 +3778,53 @@ void _ApplyResultToLocalScores(string resultValue, string pattern)
    if(resultNorm == "win") g_scoreWins++;
    else if(resultNorm == "loss") g_scoreLosses++;
    else g_scoreDraws++;
+   _BacktestRegisterResult(resultNorm, resultTs);
    _ApplyResultToPatternScores(pattern, resultValue);
+}
+
+string _ApplyInversionToResult(string resultValue)
+{
+   string resultNorm = _ToLower(_Trim(resultValue));
+   if(!g_invertSignalDirection) return(resultNorm);
+   if(resultNorm == "win") return("loss");
+   if(resultNorm == "loss") return("win");
+   return(resultNorm);
+}
+
+void _ApplyHistoricalResultToLocalScores(string resultValue, string pattern, datetime resultTs = 0)
+{
+   _ApplyResultToLocalScores(_ApplyInversionToResult(resultValue), pattern, resultTs);
 }
 
 void _RegisterScalperSignal()
 {
-   g_scalperScoreSignals++;
 }
 
-void _ApplyResultToScalperScores(string resultValue)
+void _AccumulateScalperScore(string resultNorm, datetime resultTs = 0)
 {
-   string resultNorm = _ToLower(_Trim(resultValue));
-   if(resultNorm != "win" && resultNorm != "loss" && resultNorm != "draw") return;
+   g_scalperScoreSignals++;
    if(resultNorm == "win") g_scalperScoreWins++;
    else if(resultNorm == "loss") g_scalperScoreLosses++;
    else g_scalperScoreDraws++;
+
+   if(resultNorm == "loss")
+   {
+      g_scalperCurrentLossStreak++;
+      if(g_scalperCurrentLossStreak > g_scalperMaxLossStreak)
+         g_scalperMaxLossStreak = g_scalperCurrentLossStreak;
+   }
+   else
+      g_scalperCurrentLossStreak = 0;
+
+   _BacktestRegisterScalperResult(resultNorm, resultTs);
+}
+
+void _ApplyResultToScalperScores(string resultValue, datetime resultTs = 0)
+{
+   string resultNorm = _ToLower(_Trim(resultValue));
+   if(resultNorm != "win" && resultNorm != "loss" && resultNorm != "draw") return;
+   _AccumulateScalperScore(resultNorm, resultTs);
+   _WriteBacktestReportTxt();
 }
 
 bool _HasTrackedScalperTpPosition(ulong positionId)
@@ -3296,6 +3864,190 @@ bool _ConsumeTrackedScalperTpPosition(ulong positionId)
    return(false);
 }
 
+void _RegisterScalperMgmtTrackedPosition(ulong positionId)
+{
+   if(positionId == 0)
+   {
+      _ClearScalperMgmtPendingEntry();
+      return;
+   }
+   if(!_ScalperMgmtEnabled() || !g_scalperMgmtPendingEntry)
+      return;
+
+   int count = ArraySize(g_scalperMgmtPositionIds);
+   ArrayResize(g_scalperMgmtPositionIds, count + 1);
+   ArrayResize(g_scalperMgmtPositionStakeMoney, count + 1);
+   ArrayResize(g_scalperMgmtPositionProfitMoney, count + 1);
+   ArrayResize(g_scalperMgmtPositionLots, count + 1);
+   ArrayResize(g_scalperMgmtPositionLevels, count + 1);
+   ArrayResize(g_scalperMgmtPositionHands, count + 1);
+
+   g_scalperMgmtPositionIds[count] = positionId;
+   g_scalperMgmtPositionStakeMoney[count] = g_scalperMgmtPendingStakeMoney;
+   g_scalperMgmtPositionProfitMoney[count] = g_scalperMgmtPendingProfitMoney;
+   g_scalperMgmtPositionLots[count] = g_scalperMgmtPendingLots;
+   g_scalperMgmtPositionLevels[count] = g_scalperMgmtPendingLevel;
+   g_scalperMgmtPositionHands[count] = g_scalperMgmtPendingHand;
+   _ClearScalperMgmtPendingEntry();
+}
+
+bool _ConsumeScalperMgmtTrackedPosition(ulong positionId,
+                                        double &stakeMoney,
+                                        double &profitMoney,
+                                        double &lots,
+                                        int &level,
+                                        int &hand)
+{
+   stakeMoney = 0.0;
+   profitMoney = 0.0;
+   lots = 0.0;
+   level = 1;
+   hand = 1;
+   if(positionId == 0)
+      return(false);
+
+   int count = ArraySize(g_scalperMgmtPositionIds);
+   for(int i = 0; i < count; i++)
+   {
+      if(g_scalperMgmtPositionIds[i] != positionId)
+         continue;
+
+      stakeMoney = g_scalperMgmtPositionStakeMoney[i];
+      profitMoney = g_scalperMgmtPositionProfitMoney[i];
+      lots = g_scalperMgmtPositionLots[i];
+      level = g_scalperMgmtPositionLevels[i];
+      hand = g_scalperMgmtPositionHands[i];
+
+      for(int j = i; j < count - 1; j++)
+      {
+         g_scalperMgmtPositionIds[j] = g_scalperMgmtPositionIds[j + 1];
+         g_scalperMgmtPositionStakeMoney[j] = g_scalperMgmtPositionStakeMoney[j + 1];
+         g_scalperMgmtPositionProfitMoney[j] = g_scalperMgmtPositionProfitMoney[j + 1];
+         g_scalperMgmtPositionLots[j] = g_scalperMgmtPositionLots[j + 1];
+         g_scalperMgmtPositionLevels[j] = g_scalperMgmtPositionLevels[j + 1];
+         g_scalperMgmtPositionHands[j] = g_scalperMgmtPositionHands[j + 1];
+      }
+
+      ArrayResize(g_scalperMgmtPositionIds, count - 1);
+      ArrayResize(g_scalperMgmtPositionStakeMoney, count - 1);
+      ArrayResize(g_scalperMgmtPositionProfitMoney, count - 1);
+      ArrayResize(g_scalperMgmtPositionLots, count - 1);
+      ArrayResize(g_scalperMgmtPositionLevels, count - 1);
+      ArrayResize(g_scalperMgmtPositionHands, count - 1);
+      return(true);
+   }
+   return(false);
+}
+
+void _ResetScalperScoreBuckets()
+{
+   ArrayResize(g_scalperBacktestDateKeys, 0);
+   ArrayResize(g_scalperBacktestDateWins, 0);
+   ArrayResize(g_scalperBacktestDateLosses, 0);
+   ArrayResize(g_scalperBacktestDateDraws, 0);
+   ArrayResize(g_scalperBacktestYearKeys, 0);
+   ArrayResize(g_scalperBacktestYearWins, 0);
+   ArrayResize(g_scalperBacktestYearLosses, 0);
+   ArrayResize(g_scalperBacktestYearDraws, 0);
+   ArrayResize(g_scalperMgmtLevelCounts, 0);
+   g_scalperScoreWins = 0;
+   g_scalperScoreLosses = 0;
+   g_scalperScoreDraws = 0;
+   g_scalperScoreSignals = 0;
+   g_scalperCurrentLossStreak = 0;
+   g_scalperMaxLossStreak = 0;
+   _ResetScalperMgmtCycle();
+}
+
+bool _HasHistoryTrackedScalperTpPosition(ulong &positionIds[], ulong positionId)
+{
+   if(positionId == 0) return(false);
+   int count = ArraySize(positionIds);
+   for(int i = 0; i < count; i++)
+   {
+      if(positionIds[i] == positionId)
+         return(true);
+   }
+   return(false);
+}
+
+void _TrackHistoryScalperTpPosition(ulong &positionIds[], ulong positionId)
+{
+   if(positionId == 0 || _HasHistoryTrackedScalperTpPosition(positionIds, positionId))
+      return;
+   int count = ArraySize(positionIds);
+   ArrayResize(positionIds, count + 1);
+   positionIds[count] = positionId;
+}
+
+void _RebuildScalperScoresFromHistory()
+{
+   if(!_ShouldWriteBacktestReport()) return;
+
+   datetime historyTo = TimeCurrent();
+   if(historyTo <= 0)
+      historyTo = D'2100.01.01 00:00';
+   if(!HistorySelect(0, historyTo))
+      return;
+
+   _ResetScalperScoreBuckets();
+
+   ulong trackedTpPositionIds[];
+   int deals = HistoryDealsTotal();
+   for(int i = 0; i < deals; i++)
+   {
+      ulong dealTicket = HistoryDealGetTicket(i);
+      if(dealTicket == 0)
+         continue;
+
+      if(HistoryDealGetString(dealTicket, DEAL_SYMBOL) != _Symbol)
+         continue;
+
+      long magic = HistoryDealGetInteger(dealTicket, DEAL_MAGIC);
+      if(magic != BB_SCALPER_MAGIC)
+         continue;
+
+      ENUM_DEAL_ENTRY entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
+      ulong positionId = (ulong)HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+      string comment = HistoryDealGetString(dealTicket, DEAL_COMMENT);
+
+      if(entry == DEAL_ENTRY_IN)
+      {
+         if(StringFind(comment, "BB Scalper TP") >= 0)
+            _TrackHistoryScalperTpPosition(trackedTpPositionIds, positionId);
+         continue;
+      }
+
+      if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_OUT_BY)
+         continue;
+      if(!_HasHistoryTrackedScalperTpPosition(trackedTpPositionIds, positionId))
+         continue;
+
+      ENUM_DEAL_REASON reason = (ENUM_DEAL_REASON)HistoryDealGetInteger(dealTicket, DEAL_REASON);
+      double profit = HistoryDealGetDouble(dealTicket, DEAL_PROFIT) +
+                      HistoryDealGetDouble(dealTicket, DEAL_SWAP) +
+                      HistoryDealGetDouble(dealTicket, DEAL_COMMISSION);
+      string resultValue = "draw";
+      if(reason == DEAL_REASON_TP)
+         resultValue = "win";
+      else if(reason == DEAL_REASON_SL)
+         resultValue = "loss";
+      else if(profit > 0.0)
+         resultValue = "win";
+      else if(profit < 0.0)
+         resultValue = "loss";
+
+      datetime dealTs = (datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME);
+      _AccumulateScalperScore(resultValue, dealTs);
+      if(_ScalperMgmtEnabled())
+      {
+         _UpdateScalperMgmtExtremes(MathMax(0, g_scalperMgmtLevel - 1), HistoryDealGetDouble(dealTicket, DEAL_VOLUME));
+         _RegisterScalperMgmtLevelCount(MathMax(0, g_scalperMgmtLevel - 1));
+         _AdvanceScalperMgmtLevelState(resultValue);
+      }
+   }
+}
+
 string _ResolveSameBarScalperHit(bool isCall, double barOpen, double barClose, double tpPrice, double slPrice)
 {
    double distTp = MathAbs(tpPrice - barOpen);
@@ -3312,7 +4064,7 @@ string _ResolveSameBarScalperHit(bool isCall, double barOpen, double barClose, d
 bool _ResolveHistoricalScalperResult(string direction, int signalShift, string &resultValue)
 {
    resultValue = "";
-   string dir = _NormalizeDirection(direction);
+   string dir = _ResolveScalperTradeDirection(direction);
    if(dir == "unknown") return(false);
    int entryShift = signalShift - 1;
    if(entryShift < 0 || entryShift >= g_Bars) return(false);
@@ -3387,6 +4139,154 @@ string _ScalperLotModeText()
    return("Fixo " + DoubleToString(MathMax(0.0, InpScalperLots), 2));
 }
 
+bool _ScalperMgmtEnabled()
+{
+   return(InpEnableScalperMode && InpEnableScalperSorosGale);
+}
+
+int _ScalperMgmtMaxLevels()
+{
+   return(MathMax(1, InpScalperSorosGaleLevels));
+}
+
+bool _ScalperMgmtUsesSingleHandRecovery()
+{
+   return(InpScalperSorosGaleSingleHandRecovery);
+}
+
+double _ScalperMgmtNextRecoveryRiskMoney(double totalFailedRisk)
+{
+   if(_ScalperMgmtUsesSingleHandRecovery())
+      return(totalFailedRisk);
+   return(totalFailedRisk / 2.0);
+}
+
+void _ResetScalperMgmtCycle()
+{
+   g_scalperMgmtLevel = 1;
+   g_scalperMgmtHand = 1;
+   g_scalperMgmtCycleHadLoss = false;
+   g_scalperMgmtLossSumMoney = 0.0;
+   g_scalperMgmtNextRiskMoney = 0.0;
+   g_scalperMgmtNextLots = 0.0;
+   ArrayResize(g_scalperMgmtLevelSessionPnL, 0);
+}
+
+void _ClearScalperMgmtPendingEntry()
+{
+   g_scalperMgmtPendingEntry = false;
+   g_scalperMgmtPendingStakeMoney = 0.0;
+   g_scalperMgmtPendingProfitMoney = 0.0;
+   g_scalperMgmtPendingLots = 0.0;
+   g_scalperMgmtPendingLevel = 1;
+   g_scalperMgmtPendingHand = 1;
+}
+
+void _SetScalperMgmtPendingEntry(double stakeMoney,
+                                 double profitMoney,
+                                 double lots,
+                                 int level,
+                                 int hand)
+{
+   g_scalperMgmtPendingEntry = true;
+   g_scalperMgmtPendingStakeMoney = MathMax(0.0, stakeMoney);
+   g_scalperMgmtPendingProfitMoney = MathMax(0.0, profitMoney);
+   g_scalperMgmtPendingLots = MathMax(0.0, lots);
+   g_scalperMgmtPendingLevel = MathMax(1, level);
+   g_scalperMgmtPendingHand = MathMax(1, hand);
+   _UpdateScalperMgmtExtremes(MathMax(0, level - 1), lots);
+}
+
+void _UpdateScalperMgmtNextLotPreview(double referenceLots, double referenceStakeMoney)
+{
+   g_scalperMgmtNextLots = 0.0;
+   if(g_scalperMgmtNextRiskMoney <= 0.0 || referenceLots <= 0.0 || referenceStakeMoney <= 0.0)
+      return;
+   double previewLots = referenceLots * (g_scalperMgmtNextRiskMoney / referenceStakeMoney);
+   g_scalperMgmtNextLots = _NormalizeScalperLots(previewLots);
+}
+
+void _AdvanceScalperMgmtFromClosedTrade(string resultValue,
+                                        double stakeMoney,
+                                        double profitMoney,
+                                        double closedLots)
+{
+   if(!_ScalperMgmtEnabled())
+   {
+      _ResetScalperMgmtCycle();
+      return;
+   }
+
+   stakeMoney = MathMax(0.0, stakeMoney);
+   profitMoney = MathMax(0.0, profitMoney);
+   closedLots = MathMax(0.0, closedLots);
+   string resultNorm = _ToLower(_Trim(resultValue));
+
+   if(stakeMoney <= 0.0)
+   {
+      _ResetScalperMgmtCycle();
+      return;
+   }
+
+   if(resultNorm == "win")
+   {
+      if(_ScalperMgmtUsesSingleHandRecovery() || g_scalperMgmtHand >= 2)
+      {
+         _ResetScalperMgmtCycle();
+      }
+      else
+      {
+         g_scalperMgmtNextRiskMoney = stakeMoney + profitMoney;
+         g_scalperMgmtHand = 2;
+         _UpdateScalperMgmtNextLotPreview(closedLots, stakeMoney);
+      }
+      return;
+   }
+
+   if(resultNorm == "loss")
+   {
+      g_scalperMgmtCycleHadLoss = true;
+      double levelBaseStake = stakeMoney;
+      if(!_ScalperMgmtUsesSingleHandRecovery() && g_scalperMgmtHand >= 2 && profitMoney > 0.0)
+      {
+         double divisor = 1.0 + (profitMoney / stakeMoney);
+         if(divisor < 0.01)
+            divisor = 0.01;
+         levelBaseStake = stakeMoney / divisor;
+      }
+      double totalFailedRisk = g_scalperMgmtLossSumMoney + levelBaseStake;
+      g_scalperMgmtLossSumMoney = totalFailedRisk;
+      if(g_scalperMgmtLevel < _ScalperMgmtMaxLevels())
+      {
+         g_scalperMgmtLevel++;
+         g_scalperMgmtHand = 1;
+         g_scalperMgmtNextRiskMoney = _ScalperMgmtNextRecoveryRiskMoney(totalFailedRisk);
+         _UpdateScalperMgmtNextLotPreview(closedLots, stakeMoney);
+      }
+      else
+         _ResetScalperMgmtCycle();
+      return;
+   }
+
+   g_scalperMgmtNextRiskMoney = stakeMoney;
+   _UpdateScalperMgmtNextLotPreview(closedLots, stakeMoney);
+}
+
+string _ScalperMgmtStatusText()
+{
+   if(!_ScalperMgmtEnabled())
+      return("Gestao SG: OFF");
+
+   string nextLotText = (g_scalperMgmtNextLots > 0.0 ? DoubleToString(g_scalperMgmtNextLots, 2) : "base");
+   string lossText = (g_scalperMgmtCycleHadLoss ? " | recuperacao" : "");
+   string handModeText = (_ScalperMgmtUsesSingleHandRecovery() ? " | 1 mao/nivel" : "");
+   return("Gestao SG: ON | Nivel " + IntegerToString(g_scalperMgmtLevel) +
+          " | Mao " + IntegerToString(g_scalperMgmtHand) +
+          " | Prox lote " + nextLotText +
+          lossText +
+          handModeText);
+}
+
 double _ScalperUsdToAccountMoney(double usdAmount)
 {
    double value = MathMax(0.0, usdAmount);
@@ -3430,6 +4330,7 @@ bool _ResolveScalperAutoLots(int tpPoints,
    lotMode = "fixo";
    expectedTpMoney = 0.0;
    expectedSlMoney = 0.0;
+   double baseVolume = volume;
 
    double profitPerPointLot = _ScalperMoneyPerPointPerLot(true);
    double lossPerPointLot = _ScalperMoneyPerPointPerLot(false);
@@ -3438,24 +4339,84 @@ bool _ResolveScalperAutoLots(int tpPoints,
    if(slPoints > 0 && lossPerPointLot > 0.0 && volume > 0.0)
       expectedSlMoney = slPoints * lossPerPointLot * volume;
 
-   if(!InpScalperAutoLotByMoney)
-      return(false);
+   if(InpScalperAutoLotByMoney)
+   {
+      double targetLossMoney = _ScalperUsdToAccountMoney(InpScalperStopLossUsd);
+      if(targetLossMoney > 0.0 && slPoints > 0 && lossPerPointLot > 0.0)
+      {
+         double requestedLots = targetLossMoney / (slPoints * lossPerPointLot);
+         if(requestedLots > 0.0)
+         {
+            double autoLots = _NormalizeScalperLots(requestedLots);
+            if(autoLots > 0.0)
+            {
+               volume = autoLots;
+               expectedTpMoney = (tpPoints > 0 ? (tpPoints * profitPerPointLot * volume) : 0.0);
+               expectedSlMoney = (slPoints > 0 ? (slPoints * lossPerPointLot * volume) : 0.0);
+               lotMode = "auto_sl_usd";
+            }
+         }
+      }
+   }
 
-   double targetLossMoney = _ScalperUsdToAccountMoney(InpScalperStopLossUsd);
-   if(targetLossMoney <= 0.0 || slPoints <= 0 || lossPerPointLot <= 0.0)
-      return(false);
+   double baseExpectedSlMoney = expectedSlMoney;
 
-   double requestedLots = targetLossMoney / (slPoints * lossPerPointLot);
-   if(requestedLots <= 0.0)
-      return(false);
+   if(!_ScalperMgmtEnabled())
+   {
+      if(InpEnableLog)
+         Print("Scalper lot calc: sym=", _Symbol,
+               " mode=", lotMode,
+               " base_lot=", DoubleToString(baseVolume, 2),
+               " final_lot=", DoubleToString(volume, 2),
+               " sl_pts=", IntegerToString(slPoints),
+               " tp_pts=", IntegerToString(tpPoints),
+               " loss_per_point_lot=", DoubleToString(lossPerPointLot, 6),
+               " profit_per_point_lot=", DoubleToString(profitPerPointLot, 6),
+               " exp_sl_money=", DoubleToString(expectedSlMoney, 2),
+               " exp_tp_money=", DoubleToString(expectedTpMoney, 2),
+               " acct_ccy=", AccountInfoString(ACCOUNT_CURRENCY));
+      return(true);
+   }
 
-   volume = _NormalizeScalperLots(requestedLots);
-   if(volume <= 0.0)
-      return(false);
+   if(expectedSlMoney <= 0.0 || expectedTpMoney < 0.0)
+      return(true);
 
+   double targetRiskMoney = g_scalperMgmtNextRiskMoney;
+   if(targetRiskMoney <= 0.0)
+      targetRiskMoney = expectedSlMoney;
+   if(targetRiskMoney <= 0.0)
+      return(true);
+
+   double lossMoneyPerLot = slPoints * lossPerPointLot;
+   if(lossMoneyPerLot <= 0.0)
+      return(true);
+
+   double managedLots = _NormalizeScalperLots(targetRiskMoney / lossMoneyPerLot);
+   if(managedLots <= 0.0)
+      return(true);
+
+   volume = managedLots;
    expectedTpMoney = (tpPoints > 0 ? (tpPoints * profitPerPointLot * volume) : 0.0);
    expectedSlMoney = (slPoints > 0 ? (slPoints * lossPerPointLot * volume) : 0.0);
-   lotMode = "auto_sl_usd";
+   g_scalperMgmtNextLots = volume;
+   lotMode += "+sg";
+   if(InpEnableLog)
+      Print("Scalper lot calc: sym=", _Symbol,
+            " mode=", lotMode,
+            " base_lot=", DoubleToString(baseVolume, 2),
+            " auto_or_base_lot=", DoubleToString((baseExpectedSlMoney > 0.0 ? (baseExpectedSlMoney / MathMax(0.0000001, slPoints * lossPerPointLot)) : baseVolume), 2),
+            " final_lot=", DoubleToString(volume, 2),
+            " sg_level=", IntegerToString(g_scalperMgmtLevel),
+            " sg_hand=", IntegerToString(g_scalperMgmtHand),
+            " sg_target_risk=", DoubleToString(targetRiskMoney, 2),
+            " sl_pts=", IntegerToString(slPoints),
+            " tp_pts=", IntegerToString(tpPoints),
+            " loss_per_point_lot=", DoubleToString(lossPerPointLot, 6),
+            " profit_per_point_lot=", DoubleToString(profitPerPointLot, 6),
+            " base_exp_sl_money=", DoubleToString(baseExpectedSlMoney, 2),
+            " exp_sl_money=", DoubleToString(expectedSlMoney, 2),
+            " exp_tp_money=", DoubleToString(expectedTpMoney, 2),
+            " acct_ccy=", AccountInfoString(ACCOUNT_CURRENCY));
    return(true);
 }
 
@@ -3805,7 +4766,7 @@ bool _AcceptHistoricalSignalByCooldown(datetime signalBarTime, datetime &lastAcc
 bool _HandleSkipCycleCandidate(string direction, string pattern, double bandPrice, datetime touchBarTime, datetime signalBarTime)
 {
    if(!g_skipUntilLossEnabled) return(false);
-   if(_SharedSkipCyclePendingActive())
+   if(g_skipPendingActive)
    {
       if(InpEnableLog)
          Print("Skip loss: sinal ignorado durante avaliacao pendente. sym=", _Symbol, " dir=", direction, " pattern=", pattern);
@@ -3942,7 +4903,7 @@ bool _TriggerSignalAdvanced(string direction,
                             bool pendingUseEntryBarOpen)
 {
    string tf = _GetTimeframeString();
-   string dir = _NormalizeDirection(direction);
+   string dir = _ResolveOperationalDirection(direction);
    if(_BlockSignalByNewsIfNeeded(dir, pattern, signalBarTime))
       return(false);
    if(!_CanEmitLiveSignal(signalBarTime, dir, pattern))
@@ -3992,7 +4953,7 @@ bool _TryPreCloseSignal()
    if(!g_preCloseEnabled) return(false);
    if(g_nextCandleColorConfirmEnabled) return(false);
    if(g_pendingActive) return(false);
-   if(g_skipUntilLossEnabled && _SharedSkipCyclePendingActive()) return(false);
+   if(g_skipUntilLossEnabled && g_skipPendingActive) return(false);
    if(g_Bars < MathMax(10, InpBollingerPeriod + 5)) return(false);
 
    int tfSeconds = _CurrentTfSeconds();
@@ -4127,7 +5088,7 @@ void _OnNewClosedBar()
    }
 
    if(g_pendingActive) return;
-   if(g_skipUntilLossEnabled && _SharedSkipCyclePendingActive()) return;
+   if(g_skipUntilLossEnabled && g_skipPendingActive) return;
 
    if(_UseTouchRsiOnlyMode())
    {
@@ -4332,11 +5293,11 @@ void _BackfillHistoricalVisuals()
                      _AcceptHistoricalSignalByCooldown(confirmedBarTime, histLastAcceptedSignalTime))
                   {
                      _DrawHistoricalSignal(confirmDir, histNextCandleConfirmPattern, shift - 1, histNextCandleConfirmBandPrice, histNextCandleConfirmTouchBarTime);
-                     _ApplyResultToLocalScores(histConfirmedResult, histNextCandleConfirmPattern);
+                     _ApplyHistoricalResultToLocalScores(histConfirmedResult, histNextCandleConfirmPattern, confirmedBarTime);
                      _RegisterScalperSignal();
                      string histConfirmedScalperResult = "";
                      if(_ResolveHistoricalScalperResult(confirmDir, shift - 1, histConfirmedScalperResult))
-                        _ApplyResultToScalperScores(histConfirmedScalperResult);
+                        _ApplyResultToScalperScores(histConfirmedScalperResult, confirmedBarTime);
                   }
                   histSkipCycleState = _SkipCycleNextStateFromResult(histConfirmedResult);
                }
@@ -4346,11 +5307,11 @@ void _BackfillHistoricalVisuals()
                {
                   _DrawHistoricalSignal(confirmDir, histNextCandleConfirmPattern, shift - 1, histNextCandleConfirmBandPrice, histNextCandleConfirmTouchBarTime);
                   _UpdateHistoricalLossBlockState(confirmDir, shift - 1, histConsecutiveLosses, histBlockRemainingSignals);
-                  _ApplyResultToLocalScores(histConfirmedResult, histNextCandleConfirmPattern);
+                  _ApplyHistoricalResultToLocalScores(histConfirmedResult, histNextCandleConfirmPattern, confirmedBarTime);
                   _RegisterScalperSignal();
                   string histConfirmedScalperResult2 = "";
                   if(_ResolveHistoricalScalperResult(confirmDir, shift - 1, histConfirmedScalperResult2))
-                     _ApplyResultToScalperScores(histConfirmedScalperResult2);
+                     _ApplyResultToScalperScores(histConfirmedScalperResult2, confirmedBarTime);
                }
             }
          }
@@ -4418,11 +5379,11 @@ void _BackfillHistoricalVisuals()
                         _AcceptHistoricalSignalByCooldown(Time[shift], histLastAcceptedSignalTime))
                      {
                         _DrawHistoricalSignal("call", "rsi", shift, lowerBand, Time[shift]);
-                        _ApplyResultToLocalScores(histResult, "rsi");
+                        _ApplyHistoricalResultToLocalScores(histResult, "rsi", Time[shift - 1]);
                         _RegisterScalperSignal();
                         string histScalperResult1 = "";
                         if(_ResolveHistoricalScalperResult("call", shift, histScalperResult1))
-                           _ApplyResultToScalperScores(histScalperResult1);
+                           _ApplyResultToScalperScores(histScalperResult1, Time[shift - 1]);
                         histSkipCycleState = _SkipCycleNextStateFromResult(histResult);
                      }
                   }
@@ -4436,11 +5397,11 @@ void _BackfillHistoricalVisuals()
                   {
                      _DrawHistoricalSignal("call", "rsi", shift, lowerBand, Time[shift]);
                      _UpdateHistoricalLossBlockState("call", shift, histConsecutiveLosses, histBlockRemainingSignals);
-                     _ApplyResultToLocalScores(histResult, "rsi");
+                     _ApplyHistoricalResultToLocalScores(histResult, "rsi", Time[shift - 1]);
                      _RegisterScalperSignal();
                      string histScalperResult2 = "";
                      if(_ResolveHistoricalScalperResult("call", shift, histScalperResult2))
-                        _ApplyResultToScalperScores(histScalperResult2);
+                        _ApplyResultToScalperScores(histScalperResult2, Time[shift - 1]);
                   }
                }
             }
@@ -4481,11 +5442,11 @@ void _BackfillHistoricalVisuals()
                         _AcceptHistoricalSignalByCooldown(Time[shift], histLastAcceptedSignalTime))
                      {
                         _DrawHistoricalSignal("put", "rsi", shift, upperBand, Time[shift]);
-                        _ApplyResultToLocalScores(histResult2, "rsi");
+                        _ApplyHistoricalResultToLocalScores(histResult2, "rsi", Time[shift - 1]);
                         _RegisterScalperSignal();
                         string histScalperResult3 = "";
                         if(_ResolveHistoricalScalperResult("put", shift, histScalperResult3))
-                           _ApplyResultToScalperScores(histScalperResult3);
+                           _ApplyResultToScalperScores(histScalperResult3, Time[shift - 1]);
                         histSkipCycleState = _SkipCycleNextStateFromResult(histResult2);
                      }
                   }
@@ -4499,11 +5460,11 @@ void _BackfillHistoricalVisuals()
                   {
                      _DrawHistoricalSignal("put", "rsi", shift, upperBand, Time[shift]);
                      _UpdateHistoricalLossBlockState("put", shift, histConsecutiveLosses, histBlockRemainingSignals);
-                     _ApplyResultToLocalScores(histResult2, "rsi");
+                     _ApplyHistoricalResultToLocalScores(histResult2, "rsi", Time[shift - 1]);
                      _RegisterScalperSignal();
                      string histScalperResult4 = "";
                      if(_ResolveHistoricalScalperResult("put", shift, histScalperResult4))
-                        _ApplyResultToScalperScores(histScalperResult4);
+                        _ApplyResultToScalperScores(histScalperResult4, Time[shift - 1]);
                   }
                }
             }
@@ -4547,11 +5508,11 @@ void _BackfillHistoricalVisuals()
                      _AcceptHistoricalSignalByCooldown(Time[shift], histLastAcceptedSignalTime))
                   {
                      _DrawHistoricalSignal("call", pattern, shift, lowerBandPrice, lowerTouchBarTime);
-                     _ApplyResultToLocalScores(histResult3, pattern);
+                     _ApplyHistoricalResultToLocalScores(histResult3, pattern, Time[shift - 1]);
                      _RegisterScalperSignal();
                      string histScalperResult5 = "";
                      if(_ResolveHistoricalScalperResult("call", shift, histScalperResult5))
-                        _ApplyResultToScalperScores(histScalperResult5);
+                        _ApplyResultToScalperScores(histScalperResult5, Time[shift - 1]);
                      histSkipCycleState = _SkipCycleNextStateFromResult(histResult3);
                   }
                }
@@ -4565,11 +5526,11 @@ void _BackfillHistoricalVisuals()
                {
                   _DrawHistoricalSignal("call", pattern, shift, lowerBandPrice, lowerTouchBarTime);
                   _UpdateHistoricalLossBlockState("call", shift, histConsecutiveLosses, histBlockRemainingSignals);
-                  _ApplyResultToLocalScores(histResult3, pattern);
+                  _ApplyHistoricalResultToLocalScores(histResult3, pattern, Time[shift - 1]);
                   _RegisterScalperSignal();
                   string histScalperResult6 = "";
                   if(_ResolveHistoricalScalperResult("call", shift, histScalperResult6))
-                     _ApplyResultToScalperScores(histScalperResult6);
+                     _ApplyResultToScalperScores(histScalperResult6, Time[shift - 1]);
                }
             }
          }
@@ -4602,11 +5563,11 @@ void _BackfillHistoricalVisuals()
                      _AcceptHistoricalSignalByCooldown(Time[shift], histLastAcceptedSignalTime))
                   {
                      _DrawHistoricalSignal("put", pattern, shift, upperBandPrice, upperTouchBarTime);
-                     _ApplyResultToLocalScores(histResult4, pattern);
+                     _ApplyHistoricalResultToLocalScores(histResult4, pattern, Time[shift - 1]);
                      _RegisterScalperSignal();
                      string histScalperResult7 = "";
                      if(_ResolveHistoricalScalperResult("put", shift, histScalperResult7))
-                        _ApplyResultToScalperScores(histScalperResult7);
+                        _ApplyResultToScalperScores(histScalperResult7, Time[shift - 1]);
                      histSkipCycleState = _SkipCycleNextStateFromResult(histResult4);
                   }
                }
@@ -4620,11 +5581,11 @@ void _BackfillHistoricalVisuals()
                {
                   _DrawHistoricalSignal("put", pattern, shift, upperBandPrice, upperTouchBarTime);
                   _UpdateHistoricalLossBlockState("put", shift, histConsecutiveLosses, histBlockRemainingSignals);
-                  _ApplyResultToLocalScores(histResult4, pattern);
+                  _ApplyHistoricalResultToLocalScores(histResult4, pattern, Time[shift - 1]);
                   _RegisterScalperSignal();
                   string histScalperResult8 = "";
                   if(_ResolveHistoricalScalperResult("put", shift, histScalperResult8))
-                     _ApplyResultToScalperScores(histScalperResult8);
+                     _ApplyResultToScalperScores(histScalperResult8, Time[shift - 1]);
                }
             }
          }
@@ -4636,7 +5597,7 @@ void _BackfillHistoricalVisuals()
 
 void _DrawHistoricalSignal(string direction, string pattern, int shift, double bandPrice, datetime touchBarTime)
 {
-   string dir = _NormalizeDirection(direction);
+   string dir = _ResolveOperationalDirection(direction);
    if(dir == "unknown" || shift < 1 || shift >= g_Bars) return;
    _DrawSignalArrow(dir, Time[shift], (dir == "call" ? Low[shift] : High[shift]));
    _DrawPatternLabel(dir, pattern, Time[shift], (dir == "call" ? Low[shift] : High[shift]));
@@ -4804,9 +5765,16 @@ void _UpdateHistoricalLossBlockState(string direction, int signalShift, int &con
 bool _RsiAllowsDirection(string direction, int shift)
 {
    if(!InpUseRsiFilter) return(true);
+   if(shift < 0 || shift >= g_Bars) return(false);
 
    int period = MathMax(2, g_rsiPeriodCurrent);
-   double rsi = _iRSIValue(_Symbol, _Period, period, PRICE_CLOSE, shift);
+   datetime barTime = Time[shift];
+   if(barTime <= 0) return(false);
+
+   int rsiShift = iBarShift(_Symbol, PERIOD_M15, barTime, false);
+   if(rsiShift < 0) return(false);
+
+   double rsi = _iRSIValue(_Symbol, PERIOD_M15, period, PRICE_CLOSE, rsiShift);
    if(rsi <= 0.0 || rsi > 100.0) return(false);
 
    string dir = _NormalizeDirection(direction);
@@ -5149,6 +6117,37 @@ bool _ScalperSupportsRunnerOrders()
    return(marginMode == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
 }
 
+bool _ScalperSupportsIndependentPositions()
+{
+   long marginMode = AccountInfoInteger(ACCOUNT_MARGIN_MODE);
+   return(marginMode == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
+}
+
+string _BuildScalperOrderComment(string baseComment, string signalDir)
+{
+   string dir = _NormalizeDirection(signalDir);
+   if(dir != "call" && dir != "put")
+      return(baseComment);
+   return(baseComment + " sig=" + dir);
+}
+
+string _ExtractScalperSignalDirection(string comment, string fallbackDir)
+{
+   string text = _ToLower(_Trim(comment));
+   if(StringFind(text, "sig=call") >= 0) return("call");
+   if(StringFind(text, "sig=put") >= 0) return("put");
+   return(_NormalizeDirection(fallbackDir));
+}
+
+string _ScalperOppositeSignalModeText()
+{
+   if(InpScalperOppositeSignalMode == BB_SCALPER_OPPOSITE_IGNORE)
+      return("ignorar");
+   if(InpScalperOppositeSignalMode == BB_SCALPER_OPPOSITE_KEEP_ALL)
+      return("abrir_indep");
+   return("reverter");
+}
+
 bool _SendScalperMarketOrder(string dir,
                              double volume,
                              double price,
@@ -5309,7 +6308,8 @@ void _GetScalperOpenPositionState(string desiredDir,
          continue;
 
       scalperPositionCount++;
-      if(posDir == normalizedDir)
+      string signalDir = _ExtractScalperSignalDirection(PositionGetString(POSITION_COMMENT), posDir);
+      if(signalDir == normalizedDir)
          hasSameDirection = true;
       else
          hasOppositeDirection = true;
@@ -5376,17 +6376,389 @@ bool _CloseOpenScalperPositions(string desiredDir, string signalKey, string patt
    return(true);
 }
 
-bool _TryOpenScalperTrade(string direction, string signalKey, string pattern)
+void _EnsureScalperMgmtLevelSessionPnLSize()
+{
+   int desired = MathMax(1, _ScalperMgmtMaxLevels());
+   int current = ArraySize(g_scalperMgmtLevelSessionPnL);
+   if(current >= desired)
+      return;
+   ArrayResize(g_scalperMgmtLevelSessionPnL, desired);
+   for(int i = current; i < desired; i++)
+      g_scalperMgmtLevelSessionPnL[i] = 0.0;
+}
+
+void _AddScalperMgmtLevelSessionPnL(int displayLevel, double profitMoney)
+{
+   if(displayLevel < 1)
+      return;
+   _EnsureScalperMgmtLevelSessionPnLSize();
+   int levelIndex = displayLevel - 1;
+   if(levelIndex >= ArraySize(g_scalperMgmtLevelSessionPnL))
+      return;
+   g_scalperMgmtLevelSessionPnL[levelIndex] += profitMoney;
+}
+
+double _GetScalperMgmtLevelSessionPnL(int displayLevel)
+{
+   if(displayLevel < 1)
+      return(0.0);
+   _EnsureScalperMgmtLevelSessionPnLSize();
+   int levelIndex = displayLevel - 1;
+   if(levelIndex >= ArraySize(g_scalperMgmtLevelSessionPnL))
+      return(0.0);
+   return(g_scalperMgmtLevelSessionPnL[levelIndex]);
+}
+
+string _WhatsappHttpMethod()
+{
+   string method = _ToUpper(_Trim(InpWhatsappHttpMethod));
+   if(method != "GET" && method != "POST")
+      method = "POST";
+   return(method);
+}
+
+string _WhatsappUrlEncode(string value)
+{
+   string out = "";
+   string src = value;
+   int len = StringLen(src);
+   for(int i = 0; i < len; i++)
+   {
+      ushort ch = (ushort)StringGetCharacter(src, i);
+      if((ch >= '0' && ch <= '9') ||
+         (ch >= 'A' && ch <= 'Z') ||
+         (ch >= 'a' && ch <= 'z') ||
+         ch == '-' || ch == '_' || ch == '.' || ch == '~')
+      {
+         out += StringSubstr(src, i, 1);
+      }
+      else if(ch == ' ')
+         out += "%20";
+      else if(ch == '\r')
+         out += "%0D";
+      else if(ch == '\n')
+         out += "%0A";
+      else
+         out += StringFormat("%%%02X", (int)(ch & 0xFF));
+   }
+   return(out);
+}
+
+int _WhatsappTargetCount(string &targets[])
+{
+   ArrayResize(targets, 0);
+   string raw = _Trim(InpWhatsappNumbers);
+   if(StringLen(raw) == 0)
+      return(0);
+
+   string parts[];
+   int count = StringSplit(raw, ',', parts);
+   if(count <= 0)
+   {
+      ArrayResize(targets, 1);
+      targets[0] = raw;
+      return(1);
+   }
+
+   int valid = 0;
+   for(int i = 0; i < count; i++)
+   {
+      string number = _Trim(parts[i]);
+      if(StringLen(number) == 0)
+         continue;
+      ArrayResize(targets, valid + 1);
+      targets[valid] = number;
+      valid++;
+   }
+   return(valid);
+}
+
+bool _SendWhatsappMessageToNumber(string number, string message)
+{
+   string baseUrl = _Trim(InpWhatsappApiUrl);
+   number = _Trim(number);
+   if(StringLen(baseUrl) == 0 || StringLen(number) == 0)
+      return(false);
+
+   string payload = "number=" + _WhatsappUrlEncode(number) + "&message=" + _WhatsappUrlEncode(message);
+   string method = _WhatsappHttpMethod();
+   string url = baseUrl;
+   string headers = "Content-Type: application/x-www-form-urlencoded\r\n";
+   char data[];
+   ArrayResize(data, 0);
+   if(method == "GET")
+      url += (StringFind(url, "?") >= 0 ? "&" : "?") + payload;
+   else
+      StringToCharArray(payload, data, 0, StringLen(payload));
+
+   char result[];
+   ArrayResize(result, 0);
+   string responseHeaders = "";
+   ResetLastError();
+   int httpCode = WebRequest(method, url, headers, MathMax(1000, InpWhatsappTimeoutMs), data, result, responseHeaders);
+   if(httpCode < 200 || httpCode >= 300)
+   {
+      if(InpEnableLog)
+         Print("WhatsApp falhou: numero=", number,
+               " http=", httpCode,
+               " err=", IntegerToString(GetLastError()));
+      return(false);
+   }
+   return(true);
+}
+
+bool _SendWhatsappMessage(string message)
+{
+   if(!InpEnableWhatsappNotify || StringLen(_Trim(message)) == 0)
+      return(false);
+
+   string targets[];
+   int targetCount = _WhatsappTargetCount(targets);
+   if(targetCount <= 0)
+   {
+      if(InpEnableLog)
+         Print("WhatsApp nao enviado: numeros vazios.");
+      return(false);
+   }
+
+   bool anyOk = false;
+   for(int i = 0; i < targetCount; i++)
+   {
+      if(_SendWhatsappMessageToNumber(targets[i], message))
+         anyOk = true;
+   }
+   return(anyOk);
+}
+
+string _WhatsappDirectionLabel(string direction)
 {
    string dir = _NormalizeDirection(direction);
-   if(dir == "unknown")
+   if(dir == "call") return("COMPRA");
+   if(dir == "put") return("VENDA");
+   return(_ToUpper(dir));
+}
+
+string _FormatAccountMoneyText(double amount)
+{
+   return(DoubleToString(amount, 2) + " " + AccountInfoString(ACCOUNT_CURRENCY));
+}
+
+string _FormatSignedAccountMoneyText(double amount)
+{
+   string sign = (amount > 0.0 ? "+" : "");
+   return(sign + _FormatAccountMoneyText(amount));
+}
+
+string _ReadSignalRsiValue(int shift = 1)
+{
+   double rsiValue = 0.0;
+   if(_EnsureRsiHandle(_Period, g_rsiPeriodCurrent, PRICE_CLOSE))
+      _ReadSingleBuffer(g_rsiHandle, 0, shift, rsiValue);
+   if(rsiValue <= 0.0)
+      return("-");
+   return(DoubleToString(rsiValue, 1));
+}
+
+string _BuildWhatsappOpenReason(string signalDir, string pattern)
+{
+   string dirLabel = _WhatsappDirectionLabel(signalDir);
+   string bandTouch = (_NormalizeDirection(signalDir) == "call" ? "banda inferior" : "banda superior");
+   string patternLabel = _PatternShortLabel(pattern);
+   string rsiText = _ReadSignalRsiValue(1);
+   string modeName = _SignalModeName(g_signalModeCurrent);
+   string p = _ToLower(_Trim(pattern));
+
+   if(p == "rsi" || !_UseCandlePatternMode())
+      return("Ordem de " + dirLabel + " por toque na " + bandTouch + " com RSI " + rsiText + " (modo " + modeName + ")");
+
+   if(!_UseRsiInCurrentMode())
+      return("Ordem de " + dirLabel + " por toque na " + bandTouch + " com padrao " + patternLabel + " (modo " + modeName + ")");
+
+   return("Ordem de " + dirLabel + " por toque na " + bandTouch + " com RSI " + rsiText + " e padrao " + patternLabel + " (modo " + modeName + ")");
+}
+
+string _WhatsappSgBlockText(int level, int hand)
+{
+   if(!_ScalperMgmtEnabled())
+      return("Gestao SG: OFF");
+   return("Nivel " + IntegerToString(level) + " | Mao " + IntegerToString(hand));
+}
+
+string _WhatsappNextLotText(double nextLots, double fallbackLots)
+{
+   double lots = (nextLots > 0.0 ? nextLots : fallbackLots);
+   if(lots <= 0.0)
+      return("base");
+   return(DoubleToString(lots, 2));
+}
+
+double _PreviewBaseScalperLots(int tpPoints, int slPoints)
+{
+   int savedLevel = g_scalperMgmtLevel;
+   int savedHand = g_scalperMgmtHand;
+   double savedNextRisk = g_scalperMgmtNextRiskMoney;
+   double savedNextLots = g_scalperMgmtNextLots;
+   bool savedPending = g_scalperMgmtPendingEntry;
+
+   g_scalperMgmtLevel = 1;
+   g_scalperMgmtHand = 1;
+   g_scalperMgmtNextRiskMoney = 0.0;
+   g_scalperMgmtNextLots = 0.0;
+   g_scalperMgmtPendingEntry = false;
+
+   double volume = 0.0;
+   string lotMode = "";
+   double expectedTpMoney = 0.0;
+   double expectedSlMoney = 0.0;
+   _ResolveScalperAutoLots(tpPoints, slPoints, volume, lotMode, expectedTpMoney, expectedSlMoney);
+
+   g_scalperMgmtLevel = savedLevel;
+   g_scalperMgmtHand = savedHand;
+   g_scalperMgmtNextRiskMoney = savedNextRisk;
+   g_scalperMgmtNextLots = savedNextLots;
+   g_scalperMgmtPendingEntry = savedPending;
+   return(volume);
+}
+
+void _NotifyWhatsappOrderOpened(string signalDir,
+                                string execDir,
+                                string pattern,
+                                double volume,
+                                double price,
+                                double sl,
+                                double tp,
+                                int tpPoints,
+                                int slPoints,
+                                double expectedTpMoney,
+                                double expectedSlMoney,
+                                int sgLevel,
+                                int sgHand)
+{
+   if(!InpEnableWhatsappNotify || !InpWhatsappNotifyOnOpen)
+      return;
+
+   long digitsLong = _Digits;
+   SymbolInfoInteger(_Symbol, SYMBOL_DIGITS, digitsLong);
+   int digitsLocal = (int)digitsLong;
+
+   string message =
+      "BOLLINGER MT5 - ORDEM ABERTA\n" +
+      "Ativo: " + _Symbol + " " + _GetTimeframeString() + "\n" +
+      _BuildWhatsappOpenReason(signalDir, pattern) + "\n" +
+      "Execucao: " + _WhatsappDirectionLabel(execDir) + "\n" +
+      "Lote: " + DoubleToString(volume, 2) + "\n" +
+      "Preco: " + DoubleToString(price, digitsLocal) + "\n" +
+      "Alvo: " + IntegerToString(tpPoints) + " pts (" + _FormatAccountMoneyText(expectedTpMoney) + ")\n" +
+      "Stop: " + IntegerToString(slPoints) + " pts (" + _FormatAccountMoneyText(expectedSlMoney) + ")\n" +
+      "TP preco: " + DoubleToString(tp, digitsLocal) + "\n" +
+      "SL preco: " + DoubleToString(sl, digitsLocal) + "\n" +
+      _WhatsappSgBlockText(sgLevel, sgHand);
+
+   _SendWhatsappMessage(message);
+}
+
+void _NotifyWhatsappMgmtAdvanced(int oldLevel,
+                                 int oldHand,
+                                 int newLevel,
+                                 int newHand,
+                                 string triggerResult,
+                                 double nextLots,
+                                 double fallbackLots)
+{
+   if(!InpEnableWhatsappNotify || !InpWhatsappNotifyOnMgmtChange)
+      return;
+   if(!_ScalperMgmtEnabled())
+      return;
+   if(newLevel < oldLevel || (newLevel == oldLevel && newHand <= oldHand))
+      return;
+
+   string advanceText = "";
+   if(newLevel > oldLevel)
+      advanceText = "Subiu para Nivel " + IntegerToString(newLevel) + " Mao " + IntegerToString(newHand);
+   else
+      advanceText = "Subiu para Mao " + IntegerToString(newHand) + " (Soros) no Nivel " + IntegerToString(newLevel);
+
+   string message =
+      "BOLLINGER MT5 - GESTAO SG AVANCOU\n" +
+      "Ativo: " + _Symbol + "\n" +
+      "De: Nivel " + IntegerToString(oldLevel) + " Mao " + IntegerToString(oldHand) + "\n" +
+      "Para: Nivel " + IntegerToString(newLevel) + " Mao " + IntegerToString(newHand) + "\n" +
+      advanceText + "\n" +
+      "Motivo: " + _ToUpper(_Trim(triggerResult)) + "\n" +
+      "Proximo lote: " + _WhatsappNextLotText(nextLots, fallbackLots);
+
+   _SendWhatsappMessage(message);
+}
+
+void _NotifyWhatsappOrderClosed(string signalDir,
+                                string resultValue,
+                                long dealReason,
+                                double netProfit,
+                                double closedLots,
+                                int closedLevel,
+                                int closedHand,
+                                int nextLevel,
+                                int nextHand,
+                                double nextLots,
+                                double fallbackLots,
+                                int tpPoints,
+                                int slPoints)
+{
+   if(!InpEnableWhatsappNotify || !InpWhatsappNotifyOnClose)
+      return;
+
+   string resultLabel = "FECHAMENTO";
+   if(dealReason == DEAL_REASON_TP || _ToLower(_Trim(resultValue)) == "win")
+      resultLabel = "TAKE";
+   else if(dealReason == DEAL_REASON_SL || _ToLower(_Trim(resultValue)) == "loss")
+      resultLabel = "LOSS";
+
+   double sessionLevelPnL = _GetScalperMgmtLevelSessionPnL(closedLevel);
+   string sessionText = _FormatSignedAccountMoneyText(sessionLevelPnL);
+   string resultMoneyText = _FormatSignedAccountMoneyText(netProfit);
+
+   string message =
+      "BOLLINGER MT5 - ORDEM FECHADA\n" +
+      "Ativo: " + _Symbol + "\n" +
+      "Direcao: " + _WhatsappDirectionLabel(signalDir) + "\n" +
+      "Resultado: " + resultLabel + " (" + _ToUpper(_Trim(resultValue)) + ")\n" +
+      "Valor: " + resultMoneyText + "\n" +
+      "Volume: " + DoubleToString(closedLots, 2) + "\n" +
+      _WhatsappSgBlockText(closedLevel, closedHand) + "\n" +
+      "Sessao do nivel: " + sessionText;
+
+   if(_ScalperMgmtEnabled())
+   {
+      message += "\nProxima gestao: Nivel " + IntegerToString(nextLevel) +
+                 " | Mao " + IntegerToString(nextHand);
+      message += "\nProximo lote: " + _WhatsappNextLotText(nextLots, fallbackLots);
+      if(tpPoints > 0 || slPoints > 0)
+         message += "\nReferencia TP/SL: " + IntegerToString(tpPoints) + "/" + IntegerToString(slPoints) + " pts";
+   }
+
+   _SendWhatsappMessage(message);
+}
+
+bool _TryOpenScalperTrade(string direction, string signalKey, string pattern)
+{
+   string signalDir = _NormalizeDirection(direction);
+   if(signalDir == "unknown")
       return(false);
+   string dir = _ResolveScalperTradeDirection(direction);
 
    bool hasForeignPosition = false;
    bool hasSameDirection = false;
    bool hasOppositeDirection = false;
    int scalperPositionCount = 0;
-   _GetScalperOpenPositionState(dir, hasForeignPosition, hasSameDirection, hasOppositeDirection, scalperPositionCount);
+   _GetScalperOpenPositionState(signalDir, hasForeignPosition, hasSameDirection, hasOppositeDirection, scalperPositionCount);
+
+   if(_ScalperMgmtEnabled() && scalperPositionCount > 0 && InpScalperOppositeSignalMode == BB_SCALPER_OPPOSITE_KEEP_ALL)
+   {
+      if(InpEnableLog)
+         Print("Scalper SG ignorado: gestao Soros/Gale nao permite empilhar posicoes em paralelo em ", _Symbol,
+               " signal_key=", signalKey);
+      return(false);
+   }
 
    if(hasForeignPosition)
    {
@@ -5397,23 +6769,48 @@ bool _TryOpenScalperTrade(string direction, string signalKey, string pattern)
 
    if(scalperPositionCount > 0 && hasOppositeDirection)
    {
-      if(!InpScalperReverseOnOppositeSignal)
+      if(InpScalperOppositeSignalMode == BB_SCALPER_OPPOSITE_KEEP_ALL)
+      {
+         if(!_ScalperSupportsIndependentPositions())
+         {
+            if(InpEnableLog)
+               Print("Scalper ignorado: modo abrir independente requer conta hedging em ", _Symbol,
+                     " signal_key=", signalKey);
+            return(false);
+         }
+      }
+      else if(InpScalperOppositeSignalMode == BB_SCALPER_OPPOSITE_IGNORE)
       {
          if(InpEnableLog)
-            Print("Scalper ignorado: sinal contrario detectado com posicao aberta e reversao OFF em ", _Symbol,
+            Print("Scalper ignorado: sinal contrario detectado com posicao aberta em ", _Symbol,
+                  " modo=", _ScalperOppositeSignalModeText(),
                   " signal_key=", signalKey);
          return(false);
       }
-
-      if(!_CloseOpenScalperPositions(dir, signalKey, pattern))
+      else if(!_CloseOpenScalperPositions(dir, signalKey, pattern))
          return(false);
    }
 
    if(scalperPositionCount > 0 && hasSameDirection && !hasOppositeDirection)
    {
-      if(InpEnableLog)
-         Print("Scalper mantido: sinal a favor com posicao aberta em ", _Symbol, " signal_key=", signalKey);
-      return(false);
+      if(InpScalperOppositeSignalMode == BB_SCALPER_OPPOSITE_KEEP_ALL)
+      {
+         if(!_ScalperSupportsIndependentPositions())
+         {
+            if(InpEnableLog)
+               Print("Scalper ignorado: modo abrir independente requer conta hedging em ", _Symbol,
+                     " signal_key=", signalKey);
+            return(false);
+         }
+      }
+      else
+      {
+         if(InpEnableLog)
+            Print("Scalper mantido: sinal a favor com posicao aberta em ", _Symbol,
+                  " modo=", _ScalperOppositeSignalModeText(),
+                  " signal_key=", signalKey);
+         return(false);
+      }
    }
 
    double pointValue = _ScalperPointValue();
@@ -5475,11 +6872,31 @@ bool _TryOpenScalperTrade(string direction, string signalKey, string pattern)
    g_trade.SetDeviationInPoints(20);
    g_trade.SetTypeFillingBySymbol(_Symbol);
 
-   if(!_SendScalperMarketOrder(dir, volume, price, sl, tp, "BB Scalper TP", signalKey, pattern))
+   string tpComment = _BuildScalperOrderComment("BB Scalper TP", signalDir);
+   if(!_SendScalperMarketOrder(dir, volume, price, sl, tp, tpComment, signalKey, pattern))
       return(false);
+   if(_ScalperMgmtEnabled())
+      _SetScalperMgmtPendingEntry(expectedSlMoney, expectedTpMoney, volume, g_scalperMgmtLevel, g_scalperMgmtHand);
+   else
+      _ClearScalperMgmtPendingEntry();
+
+   _NotifyWhatsappOrderOpened(signalDir,
+                              dir,
+                              pattern,
+                              volume,
+                              price,
+                              sl,
+                              tp,
+                              tpPoints,
+                              slPoints,
+                              expectedTpMoney,
+                              expectedSlMoney,
+                              g_scalperMgmtLevel,
+                              g_scalperMgmtHand);
 
    Print("Scalper aberto: sym=", _Symbol,
-         " dir=", dir,
+         " signal_dir=", signalDir,
+         " exec_dir=", dir,
          " lot=", DoubleToString(volume, 2),
          " entry=", DoubleToString(price, digitsLocal),
          " tp=", DoubleToString(tp, digitsLocal),
@@ -5499,7 +6916,8 @@ bool _TryOpenScalperTrade(string direction, string signalKey, string pattern)
          double runnerPrice = _EntryPriceForDirection(dir);
          if(runnerPrice > 0.0)
          {
-            if(_SendScalperMarketOrder(dir, volume, runnerPrice, sl, 0.0, "BB Scalper Runner", signalKey, pattern))
+            string runnerComment = _BuildScalperOrderComment("BB Scalper Runner", signalDir);
+            if(_SendScalperMarketOrder(dir, volume, runnerPrice, sl, 0.0, runnerComment, signalKey, pattern))
             {
                Print("Scalper runner aberto: sym=", _Symbol,
                      " dir=", dir,
@@ -5542,7 +6960,10 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    if(entry == DEAL_ENTRY_IN)
    {
       if(StringFind(comment, "BB Scalper TP") >= 0)
+      {
          _TrackScalperTpPosition(positionId);
+         _RegisterScalperMgmtTrackedPosition(positionId);
+      }
       return;
    }
 
@@ -5558,6 +6979,13 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    if(!isScalperTpPosition)
       return;
 
+   double mgmtStakeMoney = 0.0;
+   double mgmtProfitMoney = 0.0;
+   double mgmtLots = 0.0;
+   int mgmtLevel = 1;
+   int mgmtHand = 1;
+   bool hasMgmtTracked = _ConsumeScalperMgmtTrackedPosition(positionId, mgmtStakeMoney, mgmtProfitMoney, mgmtLots, mgmtLevel, mgmtHand);
+
    ENUM_DEAL_REASON reason = (ENUM_DEAL_REASON)HistoryDealGetInteger(trans.deal, DEAL_REASON);
    double profit = HistoryDealGetDouble(trans.deal, DEAL_PROFIT) +
                    HistoryDealGetDouble(trans.deal, DEAL_SWAP) +
@@ -5572,12 +7000,88 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    else if(profit < 0.0)
       resultValue = "loss";
 
-   _ApplyResultToScalperScores(resultValue);
+   datetime dealTs = (datetime)HistoryDealGetInteger(trans.deal, DEAL_TIME);
+   _ApplyResultToScalperScores(resultValue, dealTs);
+
+   int oldSgLevel = mgmtLevel;
+   int oldSgHand = mgmtHand;
+   int tpPoints = 0;
+   int slPoints = 0;
+   bool atrTpApplied = false;
+   bool atrSlApplied = false;
+   long stopsLevelLong = 0;
+   SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL, stopsLevelLong);
+   int minStopPoints = (int)MathMax(0, stopsLevelLong);
+   int atrShift = (g_Bars > 1 ? 1 : 0);
+   _ResolveScalperRiskPoints(atrShift, minStopPoints, tpPoints, slPoints, atrTpApplied, atrSlApplied);
+   double fallbackLots = _PreviewBaseScalperLots(tpPoints, slPoints);
+   double closedLots = mgmtLots;
+   if(closedLots <= 0.0)
+      closedLots = HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
+   ENUM_DEAL_TYPE dealType = (ENUM_DEAL_TYPE)HistoryDealGetInteger(trans.deal, DEAL_TYPE);
+   string signalDirFallback = (dealType == DEAL_TYPE_SELL ? "call" : "put");
+   string signalDir = _ExtractScalperSignalDirection(comment, signalDirFallback);
+
+   if(hasMgmtTracked)
+      _AddScalperMgmtLevelSessionPnL(mgmtLevel, profit);
+
+   if(_ScalperMgmtEnabled())
+   {
+      g_scalperMgmtLevel = mgmtLevel;
+      g_scalperMgmtHand = mgmtHand;
+      if(hasMgmtTracked)
+      {
+         _RegisterScalperMgmtLevelCount(MathMax(0, mgmtLevel - 1));
+         _AdvanceScalperMgmtFromClosedTrade(resultValue, mgmtStakeMoney, mgmtProfitMoney, closedLots);
+      }
+      else
+         _ResetScalperMgmtCycle();
+
+      _NotifyWhatsappOrderClosed(signalDir,
+                                 resultValue,
+                                 (long)reason,
+                                 profit,
+                                 closedLots,
+                                 oldSgLevel,
+                                 oldSgHand,
+                                 g_scalperMgmtLevel,
+                                 g_scalperMgmtHand,
+                                 g_scalperMgmtNextLots,
+                                 fallbackLots,
+                                 tpPoints,
+                                 slPoints);
+      _NotifyWhatsappMgmtAdvanced(oldSgLevel,
+                                  oldSgHand,
+                                  g_scalperMgmtLevel,
+                                  g_scalperMgmtHand,
+                                  resultValue,
+                                  g_scalperMgmtNextLots,
+                                  fallbackLots);
+   }
+   else if(InpEnableWhatsappNotify && InpWhatsappNotifyOnClose)
+   {
+      _NotifyWhatsappOrderClosed(signalDir,
+                                 resultValue,
+                                 (long)reason,
+                                 profit,
+                                 closedLots,
+                                 1,
+                                 1,
+                                 1,
+                                 1,
+                                 0.0,
+                                 fallbackLots,
+                                 tpPoints,
+                                 slPoints);
+   }
    if(InpEnableLog)
       Print("Scalper fechado: sym=", _Symbol,
             " result=", resultValue,
             " profit=", DoubleToString(profit, 2),
-            " reason=", IntegerToString((int)reason));
+            " reason=", IntegerToString((int)reason),
+            " sg_level=", IntegerToString(g_scalperMgmtLevel),
+            " sg_hand=", IntegerToString(g_scalperMgmtHand),
+            " sg_next_lot=", DoubleToString(g_scalperMgmtNextLots, 2));
    _RefreshChartUi();
 }
 
@@ -5621,7 +7125,7 @@ void _ProcessPendingVirtualResult()
    g_skipLastResult = _ToUpper(resultValue);
    g_skipLastSymbol = _Symbol;
    g_skipLastSent = true;
-   _ApplyResultToLocalScores(resultValue, g_pendingPattern);
+   _ApplyResultToLocalScores(resultValue, g_pendingPattern, iTime(_Symbol, _Period, shift));
    _UpdateLossBlockState(resultValue);
    _SyncGlobalScoreboard();
    _RefreshChartUi();
@@ -5856,6 +7360,24 @@ string _NormalizeDirection(string direction)
    if(d == "CALL" || d == "BUY" || d == "UP") return("call");
    if(d == "PUT" || d == "SELL" || d == "DOWN") return("put");
    return("unknown");
+}
+
+string _ResolveOperationalDirection(string direction)
+{
+   string dir = _NormalizeDirection(direction);
+   if(!g_invertSignalDirection) return(dir);
+   if(dir == "call") return("put");
+   if(dir == "put") return("call");
+   return("unknown");
+}
+
+string _ResolveScalperTradeDirection(string direction)
+{
+   string dir = _NormalizeDirection(direction);
+   if(!InpScalperInvertDirection) return(dir);
+   if(dir == "call") return("put");
+   if(dir == "put") return("call");
+   return(dir);
 }
 
 string _ResolveSignalFonte(string fonteOverride)

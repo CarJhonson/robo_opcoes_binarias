@@ -147,6 +147,7 @@ class GuiConfig:
     trading_history_click: Point | None = None # Ícone de histórico (relógio) à esquerda
     notification_close_click: Point | None = None
     trading_history_roi: Rect | None = None # ROI da lista/detalhe do histórico para leitura do último trade
+    history_result_read_mode: str = "cv_first"  # cv_first | cv_only | ocr
     asset_sidebar_roi: list[int] = field(default_factory=lambda: [0, 100, 300, 600]) # Área do menu lateral (Tendências, Digital, Watchlist)
     asset_name_roi: list[int] = field(default_factory=lambda: [0, 0, 350, 60]) # Área do nome do ativo (topo esquerdo)
     asset_name_ocr_confirm_enabled: bool = False
@@ -157,6 +158,7 @@ class GuiConfig:
     asset_use_options_flow: bool = False
     asset_use_watchlist: bool = True
     asset_select_by_keyboard: bool = True
+    asset_require_symbol_match: bool = False  # IQ: exige OCR do nome no 1o resultado da busca
     iq_asset_mode: str = "digital"
     timer_roi: Rect | None = None # ROI do cronômetro (ex: [x, y, w, h])
     expiry_menu_roi: Rect | None = None # ROI do menu de expiração (lista de tempos) para OCR
@@ -181,10 +183,13 @@ class GuiConfig:
     expiry_label: str = "5 min"
     manual_result_prompt_enabled: bool = True
     manual_result_prompt_timeout_seconds: float = 120.0
+    prefer_panel_result_first: bool = False
     puma_window_title: str = "Puma Broker"
     puma_chart_roi: Rect | None = None
     puma_asset_first_result_roi: Rect | None = None
     puma_asset_closed_roi: Rect | None = None
+    # Se True, exige OCR "listado" no 1o resultado; se False (padrao), so cancela em fechado/vazio claros.
+    puma_require_listed_ocr: bool = False
     puma_asset_search_click: Point | None = None
     puma_asset_result_click: Point | None = None
     puma_invest_click: Point | None = None
@@ -201,6 +206,16 @@ class GuiConfig:
     puma_expiry_menu_roi: Rect | None = None
     puma_history_click: Point | None = None
     puma_history_roi: Rect | None = None
+    puma_operations_click: Point | None = None  # aba Operações (lista ao vivo)
+    puma_operations_roi: Rect | None = None  # ROI do preço/ROI da operação em andamento
+    puma_live_bias_enabled: bool = True  # monitora a favor/contra via CV
+    puma_live_bias_poll_seconds: float = 0.25  # intervalo entre leituras CV do ROI a favor/contra
+    puma_live_timer_ocr_seconds: float = 0.70  # intervalo entre OCR do cronômetro do marcador
+    puma_result_history_delay_seconds: float = 5.0  # espera apos cronometro ~0 antes de ler historico
+    puma_timer_read_delay_seconds: float = 30.0  # espera apos abrir trade antes de ler o cronometro
+    puma_history_poll_interval_seconds: float = 1.0  # intervalo entre leituras do historico
+    puma_history_open_settle_seconds: float = 0.30  # espera apos clicar no historico
+    puma_history_fast_cv_only: bool = True  # prioriza CV e evita OCR pesado no resultado
     quotex_window_title: str = "Quotex"
     quotex_chart_roi: Rect | None = None
     quotex_assets_button_click: Point | None = None
@@ -217,6 +232,16 @@ class GuiConfig:
     quotex_min_payout_percent: float = 85.0
     tesseract_cmd: str = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
     alert_popup_ocr_roi: Rect | None = None
+    mend_card_window_title: str = "INDICADOR MEND"
+    mend_card_signal_roi: Rect | None = None
+    mend_card_read_mode: str = "dom"
+    mend_card_poll_seconds: float = 0.5
+    mend_card_signal_max_age_seconds: float = 120.0
+    mend_card_default_timeframe: str = "M1"
+    mend_card_source_name: str = "mend-web"
+    mend_card_cdp_url: str = "http://127.0.0.1:9222"
+    mend_card_site_url_match: str = "mendindicador.com"
+    mend_card_execute_advance_seconds: float = 0.0
     mt5_bridge_path: str = ""
     ignore_pings: bool = False
     signal_max_age_seconds: float = 50.0
@@ -229,6 +254,9 @@ class GuiConfig:
     line_update_min_distance_px: int = 12
     prevent_overlapping_trades: bool = True
     restart_after_trade: bool = False
+    # Último modo iniciado pelo Manager (para religar Copy Trader no dia seguinte).
+    last_robot_mode: str = ""
+    last_robot_dry_run: bool = False
     soros_gale_whatsapp_numbers_csv: str = ""
     soros_gale_zapi_base_url: str = ""
     soros_gale_zapi_verify_ssl: bool = False
@@ -348,9 +376,41 @@ class StrategyState:
     enabled: bool = False
     strategy_mode: str = "classic"
     gale1_enabled: bool = True
+    # Acréscimo % sobre a mão que deu LOSS para calcular o valor da reentrada (Gale 1).
+    gale1_stake_bonus_percent: float = 20.0
+    # PUMA: antecipa win/loss pelo FAVOR/CONTRA e reclica CALL/PUT (sem mudar valor/tempo).
+    gale1_puma_early_crypto_seconds: int = 4  # cripto/híbrida (apareceu "Próxima vela")
+    gale1_puma_early_normal_seconds: int = 1  # demais ativos
+    # Gestão "Meta em dias": banca inicial → meta em N dias (mão + soros; gale=1 op).
+    meta_bank_initial: float = 1000.0
+    meta_bank_target: float = 2000.0
+    meta_days: int = 30
+    meta_ops_per_day: int = 0  # 0 = até bater a meta do dia
+    meta_start_date: str = ""
+    meta_day_date: str = ""
+    meta_day_index: int = 1
+    meta_day_profit: float = 0.0
+    meta_day_ops: int = 0
+    meta_day_goal: float = 0.0
+    meta_day_pct: float = 0.0
+    meta_current_bank: float = 1000.0
+    meta_base_stake: float = 2.0
+    meta_soros_pending: bool = False
+    meta_awaiting_gale: bool = False
+    meta_daily_done: bool = False
+    meta_plan_done: bool = False
+    # Após meta do dia: aguarda virada civil e religa sozinho (estrategia + Copy Trader).
+    meta_auto_resume_pending: bool = False
     recovery_enabled: bool = False
     soros_gale_enabled: bool = False
+    # every_loss | gale_loss_only — com reentrada (Gale 1) + Soros Gale
+    soros_gale_level_up_on: str = "every_loss"
     single_active_mode: bool = False
+    single_active_skip_asset_selection: bool = False
+    single_active_skip_expiry_selection: bool = False
+    single_active_prepare_value_only: bool = False
+    single_active_ignore_timer_ocr: bool = False
+    single_active_use_internal_result_timer: bool = False
     first_half_hour_only: bool = False
     signal_source_filter: str = ""
     timeframe_preference: str = "auto"
@@ -653,6 +713,11 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         if isinstance(gui, dict)
         else None,
         trading_history_roi=_parse_rect(gui.get("trading_history_roi")) if isinstance(gui, dict) else None,
+        history_result_read_mode=_coerce_str(
+            gui.get("history_result_read_mode"), GuiConfig.history_result_read_mode
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.history_result_read_mode,
         asset_sidebar_roi=_coerce_list_int(gui.get("asset_sidebar_roi"), [0, 100, 300, 600])
         if isinstance(gui, dict)
         else [0, 100, 300, 600],
@@ -685,6 +750,11 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         asset_select_by_keyboard=_coerce_bool(gui.get("asset_select_by_keyboard"), GuiConfig.asset_select_by_keyboard)
         if isinstance(gui, dict)
         else GuiConfig.asset_select_by_keyboard,
+        asset_require_symbol_match=_coerce_bool(
+            gui.get("asset_require_symbol_match"), GuiConfig.asset_require_symbol_match
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.asset_require_symbol_match,
         iq_asset_mode=(
             (_coerce_str(gui.get("iq_asset_mode"), GuiConfig.iq_asset_mode).strip().lower() or GuiConfig.iq_asset_mode)
             if isinstance(gui, dict)
@@ -765,12 +835,22 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         )
         if isinstance(gui, dict)
         else GuiConfig.manual_result_prompt_timeout_seconds,
+        prefer_panel_result_first=_coerce_bool(
+            gui.get("prefer_panel_result_first"), GuiConfig.prefer_panel_result_first
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.prefer_panel_result_first,
         puma_window_title=_coerce_str(gui.get("puma_window_title"), GuiConfig.puma_window_title)
         if isinstance(gui, dict)
         else GuiConfig.puma_window_title,
         puma_chart_roi=_parse_rect(gui.get("puma_chart_roi")) if isinstance(gui, dict) else None,
         puma_asset_first_result_roi=_parse_rect(gui.get("puma_asset_first_result_roi")) if isinstance(gui, dict) else None,
         puma_asset_closed_roi=_parse_rect(gui.get("puma_asset_closed_roi")) if isinstance(gui, dict) else None,
+        puma_require_listed_ocr=_coerce_bool(
+            gui.get("puma_require_listed_ocr"), GuiConfig.puma_require_listed_ocr
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.puma_require_listed_ocr,
         puma_asset_search_click=_parse_point(gui.get("puma_asset_search_click")) if isinstance(gui, dict) else None,
         puma_asset_result_click=_parse_point(gui.get("puma_asset_result_click")) if isinstance(gui, dict) else None,
         puma_invest_click=_parse_point(gui.get("puma_invest_click")) if isinstance(gui, dict) else None,
@@ -787,6 +867,48 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         puma_expiry_menu_roi=_parse_rect(gui.get("puma_expiry_menu_roi")) if isinstance(gui, dict) else None,
         puma_history_click=_parse_point(gui.get("puma_history_click")) if isinstance(gui, dict) else None,
         puma_history_roi=_parse_rect(gui.get("puma_history_roi")) if isinstance(gui, dict) else None,
+        puma_operations_click=_parse_point(gui.get("puma_operations_click")) if isinstance(gui, dict) else None,
+        puma_operations_roi=_parse_rect(gui.get("puma_operations_roi")) if isinstance(gui, dict) else None,
+        puma_live_bias_enabled=_coerce_bool(
+            gui.get("puma_live_bias_enabled"), GuiConfig.puma_live_bias_enabled
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.puma_live_bias_enabled,
+        puma_live_bias_poll_seconds=_coerce_float(
+            gui.get("puma_live_bias_poll_seconds"), GuiConfig.puma_live_bias_poll_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.puma_live_bias_poll_seconds,
+        puma_live_timer_ocr_seconds=_coerce_float(
+            gui.get("puma_live_timer_ocr_seconds"), GuiConfig.puma_live_timer_ocr_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.puma_live_timer_ocr_seconds,
+        puma_result_history_delay_seconds=_coerce_float(
+            gui.get("puma_result_history_delay_seconds"), GuiConfig.puma_result_history_delay_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.puma_result_history_delay_seconds,
+        puma_timer_read_delay_seconds=_coerce_float(
+            gui.get("puma_timer_read_delay_seconds"), GuiConfig.puma_timer_read_delay_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.puma_timer_read_delay_seconds,
+        puma_history_poll_interval_seconds=_coerce_float(
+            gui.get("puma_history_poll_interval_seconds"), GuiConfig.puma_history_poll_interval_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.puma_history_poll_interval_seconds,
+        puma_history_open_settle_seconds=_coerce_float(
+            gui.get("puma_history_open_settle_seconds"), GuiConfig.puma_history_open_settle_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.puma_history_open_settle_seconds,
+        puma_history_fast_cv_only=_coerce_bool(
+            gui.get("puma_history_fast_cv_only"), GuiConfig.puma_history_fast_cv_only
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.puma_history_fast_cv_only,
         quotex_window_title=_coerce_str(gui.get("quotex_window_title"), GuiConfig.quotex_window_title)
         if isinstance(gui, dict)
         else GuiConfig.quotex_window_title,
@@ -815,6 +937,42 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         if isinstance(gui, dict)
         else GuiConfig.tesseract_cmd,
         alert_popup_ocr_roi=_parse_rect(gui.get("alert_popup_ocr_roi")) if isinstance(gui, dict) else None,
+        mend_card_window_title=_coerce_str(gui.get("mend_card_window_title"), GuiConfig.mend_card_window_title)
+        if isinstance(gui, dict)
+        else GuiConfig.mend_card_window_title,
+        mend_card_signal_roi=_parse_rect(gui.get("mend_card_signal_roi")) if isinstance(gui, dict) else None,
+        mend_card_read_mode=_coerce_str(gui.get("mend_card_read_mode"), GuiConfig.mend_card_read_mode)
+        if isinstance(gui, dict)
+        else GuiConfig.mend_card_read_mode,
+        mend_card_poll_seconds=_coerce_float(gui.get("mend_card_poll_seconds"), GuiConfig.mend_card_poll_seconds)
+        if isinstance(gui, dict)
+        else GuiConfig.mend_card_poll_seconds,
+        mend_card_signal_max_age_seconds=_coerce_float(
+            gui.get("mend_card_signal_max_age_seconds"), GuiConfig.mend_card_signal_max_age_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.mend_card_signal_max_age_seconds,
+        mend_card_default_timeframe=_coerce_str(
+            gui.get("mend_card_default_timeframe"), GuiConfig.mend_card_default_timeframe
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.mend_card_default_timeframe,
+        mend_card_source_name=_coerce_str(gui.get("mend_card_source_name"), GuiConfig.mend_card_source_name)
+        if isinstance(gui, dict)
+        else GuiConfig.mend_card_source_name,
+        mend_card_cdp_url=_coerce_str(gui.get("mend_card_cdp_url"), GuiConfig.mend_card_cdp_url)
+        if isinstance(gui, dict)
+        else GuiConfig.mend_card_cdp_url,
+        mend_card_site_url_match=_coerce_str(
+            gui.get("mend_card_site_url_match"), GuiConfig.mend_card_site_url_match
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.mend_card_site_url_match,
+        mend_card_execute_advance_seconds=_coerce_float(
+            gui.get("mend_card_execute_advance_seconds"), GuiConfig.mend_card_execute_advance_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.mend_card_execute_advance_seconds,
         mt5_bridge_path=_coerce_str(gui.get("mt5_bridge_path"), GuiConfig.mt5_bridge_path)
         if isinstance(gui, dict)
         else GuiConfig.mt5_bridge_path,
@@ -859,6 +1017,12 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         )
         if isinstance(gui, dict)
         else GuiConfig.restart_after_trade,
+        last_robot_mode=_coerce_str(gui.get("last_robot_mode"), GuiConfig.last_robot_mode)
+        if isinstance(gui, dict)
+        else GuiConfig.last_robot_mode,
+        last_robot_dry_run=_coerce_bool(gui.get("last_robot_dry_run"), GuiConfig.last_robot_dry_run)
+        if isinstance(gui, dict)
+        else GuiConfig.last_robot_dry_run,
         soros_gale_whatsapp_numbers_csv=_coerce_str(
             gui.get("soros_gale_whatsapp_numbers_csv"), GuiConfig.soros_gale_whatsapp_numbers_csv
         )
@@ -1221,16 +1385,49 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
     strategy_state_raw = raw.get("strategy_state", {})
     strategy_mode_raw = _coerce_str(strategy_state_raw.get("strategy_mode"), "").strip().lower()
     soros_gale_enabled_raw = _coerce_bool(strategy_state_raw.get("soros_gale_enabled"), False)
-    if strategy_mode_raw not in {"classic", "soros_gale", "soros_100"}:
+    if strategy_mode_raw not in {"classic", "soros_gale", "soros_100", "meta_dias"}:
         strategy_mode_raw = "soros_gale" if soros_gale_enabled_raw else "classic"
 
     strategy_state = StrategyState(
         enabled=_coerce_bool(strategy_state_raw.get("enabled"), False),
         strategy_mode=strategy_mode_raw,
         gale1_enabled=_coerce_bool(strategy_state_raw.get("gale1_enabled"), True),
+        gale1_stake_bonus_percent=max(
+            0.0,
+            _coerce_float(strategy_state_raw.get("gale1_stake_bonus_percent"), 20.0),
+        ),
+        gale1_puma_early_crypto_seconds=max(
+            1,
+            min(30, int(_coerce_float(strategy_state_raw.get("gale1_puma_early_crypto_seconds"), 4.0))),
+        ),
+        gale1_puma_early_normal_seconds=max(
+            1,
+            min(15, int(_coerce_float(strategy_state_raw.get("gale1_puma_early_normal_seconds"), 1.0))),
+        ),
         recovery_enabled=_coerce_bool(strategy_state_raw.get("recovery_enabled"), False),
         soros_gale_enabled=soros_gale_enabled_raw,
+        soros_gale_level_up_on=(
+            "gale_loss_only"
+            if str(strategy_state_raw.get("soros_gale_level_up_on") or "").strip().lower()
+            in {"gale_loss_only", "gale_only", "only_gale", "somente_gale"}
+            else "every_loss"
+        ),
         single_active_mode=_coerce_bool(strategy_state_raw.get("single_active_mode"), False),
+        single_active_skip_asset_selection=_coerce_bool(
+            strategy_state_raw.get("single_active_skip_asset_selection"), False
+        ),
+        single_active_skip_expiry_selection=_coerce_bool(
+            strategy_state_raw.get("single_active_skip_expiry_selection"), False
+        ),
+        single_active_prepare_value_only=_coerce_bool(
+            strategy_state_raw.get("single_active_prepare_value_only"), False
+        ),
+        single_active_ignore_timer_ocr=_coerce_bool(
+            strategy_state_raw.get("single_active_ignore_timer_ocr"), False
+        ),
+        single_active_use_internal_result_timer=_coerce_bool(
+            strategy_state_raw.get("single_active_use_internal_result_timer"), False
+        ),
         first_half_hour_only=_coerce_bool(strategy_state_raw.get("first_half_hour_only"), False),
         signal_source_filter=_coerce_str(strategy_state_raw.get("signal_source_filter"), ""),
         timeframe_preference=_coerce_str(strategy_state_raw.get("timeframe_preference"), "auto"),
@@ -1252,6 +1449,26 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         stop_loss_target=_coerce_optional_float(strategy_state_raw.get("stop_loss_target")),
         last_result=_coerce_str(strategy_state_raw.get("last_result"), None),
         next_step_description=_coerce_str(strategy_state_raw.get("next_step_description"), "Aguardando início"),
+        meta_bank_initial=max(0.01, _coerce_float(strategy_state_raw.get("meta_bank_initial"), 1000.0)),
+        meta_bank_target=max(0.01, _coerce_float(strategy_state_raw.get("meta_bank_target"), 2000.0)),
+        meta_days=max(1, min(3650, _coerce_int(strategy_state_raw.get("meta_days"), 30))),
+        meta_ops_per_day=max(0, min(500, _coerce_int(strategy_state_raw.get("meta_ops_per_day"), 0))),
+        meta_start_date=_coerce_str(strategy_state_raw.get("meta_start_date"), ""),
+        meta_day_date=_coerce_str(strategy_state_raw.get("meta_day_date"), ""),
+        meta_day_index=max(1, _coerce_int(strategy_state_raw.get("meta_day_index"), 1)),
+        meta_day_profit=_coerce_float(strategy_state_raw.get("meta_day_profit"), 0.0),
+        meta_day_ops=max(0, _coerce_int(strategy_state_raw.get("meta_day_ops"), 0)),
+        meta_day_goal=_coerce_float(strategy_state_raw.get("meta_day_goal"), 0.0),
+        meta_day_pct=_coerce_float(strategy_state_raw.get("meta_day_pct"), 0.0),
+        meta_current_bank=max(0.0, _coerce_float(strategy_state_raw.get("meta_current_bank"), 1000.0)),
+        meta_base_stake=max(0.01, _coerce_float(strategy_state_raw.get("meta_base_stake"), 2.0)),
+        meta_soros_pending=_coerce_bool(strategy_state_raw.get("meta_soros_pending"), False),
+        meta_awaiting_gale=_coerce_bool(strategy_state_raw.get("meta_awaiting_gale"), False),
+        meta_daily_done=_coerce_bool(strategy_state_raw.get("meta_daily_done"), False),
+        meta_plan_done=_coerce_bool(strategy_state_raw.get("meta_plan_done"), False),
+        meta_auto_resume_pending=_coerce_bool(
+            strategy_state_raw.get("meta_auto_resume_pending"), False
+        ),
     )
 
     return BotConfig(
