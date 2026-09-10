@@ -1,6 +1,6 @@
 #property copyright "Copyright 2026, GC Softwares"
 #property link      "https://gcsoftwares.com"
-#property version   "1.00"
+#property version   "1.03"
 #property strict
 
 enum ENUM_BB_SIGNAL_MODE
@@ -37,6 +37,12 @@ input string InpIdRobo = "demo"; // ID do robo | Identificador deste robo no pai
 input string InpFonteSinal = "bollinger"; // Fonte do sinal | Nome da estrategia enviado ao painel
 input bool InpLogsDetalhados = true; // Logs detalhados | Mostra eventos e acoes no Diario
 input bool InpLogsVerbosos = true; // Logs verbosos | Mostra detalhes extras dos sinais
+input bool InpEnviarResultadoGaleVirtual = true; // Resultado gale virtual | Apos LOSS, avalia a proxima vela como Gale 1 e envia ao painel
+
+input group "Entrada Inteligente"
+input bool InpEntradaInteligente = true; // Entrada inteligente | Envia ARM, aguarda taxa melhor no MT4 e so entao envia EXECUTE ao Copy Trader
+input double InpEntradaInteligentePips = 2.0; // Offset em pips | PUT aguarda subir | CALL aguarda cair em relacao a abertura da vela
+input int InpEntradaInteligenteMaxWaitSeg = 0; // Tempo maximo de espera (s) | 0 = ate o fim da vela atual
 
 input group "Alertas"
 input bool InpAlertaPopup = true; // Alerta pop-up | Mostra aviso na tela do terminal
@@ -120,6 +126,17 @@ input double InpCorpoMaximoDojiPontos = 3.0; // Corpo maximo do Doji | Limite em
 input double InpRelacaoSombraMartelo = 2.0; // Relacao minima da sombra do martelo | Tamanho da cauda em relacao ao corpo
 input double InpPavioOpostoMaxCorpo = 0.7; // Pavio oposto maximo | Percentual do corpo aceito em martelo e estrela
 
+input group "Aberturas de sessao Forex"
+input bool InpBloquearAberturaSessao = true; // Bloquear aberturas de sessao | Nao envia sinais na janela de abertura (GMT)
+input int InpJanelaAposAberturaMin = 60; // Minutos apos a abertura | Janela de bloqueio depois do horario (padrao 60)
+input int InpJanelaAntesAberturaMin = 0; // Minutos antes da abertura | 0 = so depois da abertura
+input int InpAjusteGmtHoras = 0; // Ajuste GMT (horas) | Use +1/-1 se o horario da sua corretora/DST estiver deslocado
+input bool InpBloquearAsia = true; // Asia / Toquio | Bloqueia 00:00 GMT
+input bool InpBloquearLondres = true; // Londres | Bloqueia 08:00 GMT
+input bool InpBloquearNovaYork = true; // Nova York | Bloqueia 13:00 GMT
+input bool InpBloquearSydney = true; // Sydney / abertura semanal | Bloqueia 22:00 GMT
+input string InpHorariosExtrasGmt = ""; // Horarios extras GMT | Ex.: 07:00,14:30 (separados por virgula)
+
 input group "Ciclo e Pre-Close"
 input int InpToleranciaResultadoPontos = 0; // Tolerancia do resultado | Margem em pontos para considerar empate (draw)
 input int InpPreCloseSegundos = 5; // Pre-close | Segundos antes do fechamento da vela para antecipar o sinal
@@ -158,6 +175,36 @@ string   g_pendingSignalTf = "";
 string   g_pendingFonte = "";
 string   g_pendingPattern = "";
 bool     g_pendingUseEntryBarOpen = false;
+
+bool     g_smartEntryActive = false;
+bool     g_smartEntryIsCall = false;
+double   g_smartEntryCandleOpen = 0.0;
+double   g_smartEntryTargetPrice = 0.0;
+datetime g_smartEntryDeadline = 0;
+datetime g_smartEntrySignalTs = 0;
+string   g_smartEntrySignalKey = "";
+string   g_smartEntryTf = "";
+string   g_smartEntryFonte = "";
+string   g_smartEntryPattern = "";
+double   g_smartEntryBandPrice = 0.0;
+string   g_smartEntryLevelId = "";
+datetime g_smartEntryTouchBarTime = 0;
+datetime g_smartEntrySignalBarTime = 0;
+datetime g_smartEntryPendingEntryBarTime = 0;
+bool     g_smartEntryPendingUseEntryBarOpen = false;
+double   g_smartEntryAnchorPrice = 0.0;
+bool     g_smartEntryDrawVisuals = false;
+
+// Gale virtual 1: apos LOSS da entrada, avalia a proxima vela e reporta ao painel.
+bool     g_galePendingActive = false;
+bool     g_galePendingIsCall = false;
+double   g_galePendingEntryPrice = 0.0;
+datetime g_galePendingEntryBarTime = 0;
+datetime g_galePendingSignalTs = 0;
+string   g_galePendingSignalKey = "";
+string   g_galePendingSignalTf = "";
+string   g_galePendingFonte = "";
+int      g_galePendingLevel = 1;
 int      g_consecutiveLosses = 0;
 int      g_blockRemainingSignals = 0;
 ENUM_BB_SIGNAL_MODE g_signalModeCurrent = BB_SIGNAL_TOUCH_RSI_PATTERN;
@@ -222,6 +269,8 @@ string   g_skipLastResult = "";
 string   g_skipLastSymbol = "";
 bool     g_skipLastSent = false;
 bool     g_preCloseEnabled = true;
+bool     g_smartEntryEnabled = true;
+double   g_smartEntryOffsetPips = 2.0;
 bool     g_enableSignalCooldown = true;
 bool     g_nextCandleColorConfirmEnabled = false;
 bool     g_requireCloseInsideBand = true;
@@ -395,6 +444,8 @@ int OnInit()
    g_skipUntilLossEnabled = _IsSkipLossEnabled();
    // Com confirmacao da proxima vela, entrada antecipada fica OFF por padrao.
    g_preCloseEnabled = !InpConfirmarCorProximaVela;
+   g_smartEntryEnabled = InpEntradaInteligente;
+   g_smartEntryOffsetPips = MathMax(0.0, InpEntradaInteligentePips);
    g_enableSignalCooldown = InpAtivarCooldownEntreSinais;
    g_nextCandleColorConfirmEnabled = InpConfirmarCorProximaVela;
    g_requireCloseInsideBand = InpExigirFechamentoDentroBanda;
@@ -410,11 +461,14 @@ int OnInit()
    _LoadSharedSkipUntilLossEnabled();
    _LoadSharedInvertSignalDirection();
    _LoadSharedPreCloseEnabled();
+   _LoadSharedSmartEntryEnabled();
+   _LoadSharedSmartEntryOffsetPips();
    _LoadSharedSignalCooldownEnabled();
    _LoadSharedNextCandleColorConfirmEnabled();
    _LoadSharedRequireCloseInsideBand();
    if(InpLogsDetalhados)
-      Print("EA Bollinger Candles Bridge iniciado. fonte=", _ResolveSignalFonte(""), " tf=", _GetTimeframeString());
+      Print("EA Bollinger Candles Bridge iniciado. fonte=", _ResolveSignalFonte(""), " tf=", _GetTimeframeString(),
+            " sessao=", _SessionOpenStatusText());
    _DeleteObjectsByPrefix("BB_SIG_");
    _DeleteObjectsByPrefix("BB_PAT_");
    _DeleteObjectsByPrefix("BB_TOUCH_");
@@ -430,6 +484,7 @@ int OnInit()
 
 void OnDeinit(const int reason)
 {
+   _ClearGalePending();
    _WriteBacktestReportTxt();
    if(_UseMasterUiMode() && _CurrentMasterUiChartId() == ChartID())
       GlobalVariableDel(_SharedMasterUiChartKey());
@@ -457,6 +512,8 @@ void OnTick()
    if(_LoadSharedSkipUntilLossEnabled()) sharedConfigChanged = true;
    if(_LoadSharedInvertSignalDirection()) sharedConfigChanged = true;
    if(_LoadSharedPreCloseEnabled()) sharedConfigChanged = true;
+   if(_LoadSharedSmartEntryEnabled()) sharedConfigChanged = true;
+   if(_LoadSharedSmartEntryOffsetPips()) sharedConfigChanged = true;
    if(_LoadSharedSignalCooldownEnabled()) sharedConfigChanged = true;
    if(_LoadSharedNextCandleColorConfirmEnabled()) sharedConfigChanged = true;
    if(sharedConfigChanged)
@@ -475,7 +532,9 @@ void OnTick()
       _RefreshChartUi();
    }
    _ProcessPendingVirtualResult();
+   _ProcessPendingGaleVirtualResult();
    _ProcessSkipCyclePending();
+   _ProcessSmartEntryPending();
    _TryPreCloseSignal();
 
    datetime closedBarTime = iTime(_Symbol, _Period, 1);
@@ -509,6 +568,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       if(_LoadSharedSkipUntilLossEnabled()) changed = true;
       if(_LoadSharedInvertSignalDirection()) changed = true;
       if(_LoadSharedPreCloseEnabled()) changed = true;
+      if(_LoadSharedSmartEntryEnabled()) changed = true;
+      if(_LoadSharedSmartEntryOffsetPips()) changed = true;
       if(_LoadSharedSignalCooldownEnabled()) changed = true;
       if(_LoadSharedNextCandleColorConfirmEnabled()) changed = true;
       if(_LoadSharedRequireCloseInsideBand()) changed = true;
@@ -560,6 +621,24 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    if(sparam == "BB_UI_INVERT_SIGNAL_TOGGLE")
    {
       _ToggleInvertSignalDirection();
+      return;
+   }
+
+   if(sparam == "BB_UI_SMART_ENTRY_TOGGLE")
+   {
+      _ToggleSmartEntry();
+      return;
+   }
+
+   if(sparam == "BB_UI_SMART_ENTRY_PIPS_DEC")
+   {
+      _AdjustSmartEntryOffsetPips(-0.5);
+      return;
+   }
+
+   if(sparam == "BB_UI_SMART_ENTRY_PIPS_INC")
+   {
+      _AdjustSmartEntryOffsetPips(0.5);
       return;
    }
 
@@ -870,6 +949,46 @@ void _CreateUiBox(string name, int x, int y, int w, int h, color bg, color borde
    ObjectSetInteger(0, name, OBJPROP_SELECTED, false);
 }
 
+void _CreateUiLabelCorner(string name, string text, int x, int y, color c, int fontSize, int corner)
+{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_CORNER, corner);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+}
+
+void _CreateUiBoxCorner(string name, int x, int y, int w, int h, color bg, color border, int corner)
+{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_CORNER, corner);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, border);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTED, false);
+}
+
+int _ScoreboardTopRightX(int panelW)
+{
+   int chartW = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS, 0);
+   if(chartW <= 0) chartW = 1200;
+   int margin = 12;
+   int x = chartW - panelW - margin;
+   if(x < margin) x = margin;
+   return(x);
+}
+
 void _CreateChartUi()
 {
    _RefreshChartUi();
@@ -889,7 +1008,7 @@ void _RefreshChartUi()
    {
       _DeleteMainControlUi();
       _DeleteExtendedScoreUi();
-      _RenderLocalScoreUi(InpUiPosicaoX, InpUiPosicaoY);
+      _RenderLocalScoreUiTopRight();
       return;
    }
 
@@ -1047,12 +1166,15 @@ void _RefreshChartUi()
       clrWhite);
    int skipBoxX = x + InpUiLarguraBotao + 18;
    int skipBoxY = y + 16;
-   _CreateUiBox("BB_UI_SKIP_STATUS_BOX", skipBoxX - 6, skipBoxY - 2, 230, 72, C'25,25,25', clrDimGray);
+   _CreateUiBox("BB_UI_SKIP_STATUS_BOX", skipBoxX - 6, skipBoxY - 2, 230, 86, C'25,25,25', clrDimGray);
    _CreateUiLabel("BB_UI_SKIP_CYCLE_INFO", _SkipCycleStatusLine1(), skipBoxX, skipBoxY + 1, clrWhite, 8);
    _CreateUiLabel("BB_UI_SKIP_STATE", _SkipCycleStatusLine2(), skipBoxX, skipBoxY + 15, _SkipCycleStateColor(), 8);
    _CreateUiLabel("BB_UI_SKIP_EVAL", _SkipCycleStatusLine3(), skipBoxX, skipBoxY + 29, _SkipCycleEvalColor(), 8);
    _CreateUiLabel("BB_UI_SKIP_ANALYSIS", _SkipCycleStatusLine4(), skipBoxX, skipBoxY + 43, clrWhite, 8);
    _CreateUiLabel("BB_UI_SKIP_LAST", _SkipCycleStatusLine5(), skipBoxX, skipBoxY + 57, clrSilver, 8);
+   string sessionTxt = _SessionOpenStatusText();
+   _CreateUiLabel("BB_UI_SESSION_BLOCK", sessionTxt, skipBoxX, skipBoxY + 71,
+      (StringFind(sessionTxt, "BLOQUEADO") >= 0 ? clrOrangeRed : clrGold), 8);
    _CreateUiButton("BB_UI_PRECLOSE_TOGGLE",
       (g_preCloseEnabled ? "Entrada antecip.: ON" : "Entrada antecip.: OFF"),
       x,
@@ -1109,8 +1231,36 @@ void _RefreshChartUi()
       trendY + 317,
       clrSilver,
       8);
+   _CreateUiButton("BB_UI_SMART_ENTRY_TOGGLE",
+      (g_smartEntryEnabled ? "Entrada intelig.: ON" : "Entrada intelig.: OFF"),
+      x,
+      trendY + 338,
+      InpUiLarguraBotao + 24,
+      20,
+      (g_smartEntryEnabled ? clrDarkGreen : C'55,55,55'),
+      clrWhite);
+   _CreateUiLabel("BB_UI_SMART_ENTRY_INFO",
+      "ARM + espera taxa melhor no MT4 antes do EXECUTE (todos os ativos)",
+      x + InpUiLarguraBotao + 32,
+      trendY + 341,
+      clrSilver,
+      8);
+   _CreateUiLabel("BB_UI_SMART_ENTRY_PIPS_LABEL",
+      "Offset taxa: " + DoubleToString(g_smartEntryOffsetPips, 1) + " pips",
+      x + 4,
+      trendY + 362,
+      clrWhite,
+      8);
+   _CreateUiButton("BB_UI_SMART_ENTRY_PIPS_DEC", "-0.5", x + InpUiLarguraBotao + 32, trendY + 359, 44, 18, C'60,60,60', clrWhite);
+   _CreateUiButton("BB_UI_SMART_ENTRY_PIPS_INC", "+0.5", x + InpUiLarguraBotao + 80, trendY + 359, 44, 18, C'60,60,60', clrWhite);
+   _CreateUiLabel("BB_UI_SMART_ENTRY_PIPS_INFO",
+      "PUT sobe / CALL cai vs abertura (todos os ativos)",
+      x + InpUiLarguraBotao + 128,
+      trendY + 362,
+      clrSilver,
+      8);
 
-   int patternY = y + 16 + (InpUiAlturaBotao + 4) * 3 + 352;
+   int patternY = trendY + 386;
    int patternW = MathMax(68, (InpUiLarguraBotao / 2) - 4);
    int gap = 4;
    _CreateUiLabel("BB_UI_PATTERNS_TITLE", "Padroes ligados", x, patternY, clrWhite, 9);
@@ -1133,62 +1283,7 @@ void _RefreshChartUi()
    _CreatePatternToggleButton("BB_UI_PAT_EVENING", "Estrela Noite", x, patternY, patternW, g_enableEveningStar, false);
 
    if(InpExibirPlacares)
-   {
-      int scoreY = patternY + InpUiAlturaBotao + 10;
-      int panelW = MathMax(InpUiLarguraBotao + 55, 210);
-      int panelH = 50;
-      _CreateUiBox("BB_UI_SCORE_LOCAL_BOX", x - 4, scoreY - 2, panelW, panelH, C'20,20,20', clrDimGray);
-      _CreateUiLabel("BB_UI_SCORE_LOCAL_TITLE", "Placar do ativo", x + 4, scoreY + 2, clrWhite, 9);
-      _CreateUiLabel("BB_UI_SCORE_LOCAL_L1", _ScoreLine1(g_scoreWins, g_scoreLosses), x + 8, scoreY + 18, clrWhite, 9);
-      _CreateUiLabel("BB_UI_SCORE_LOCAL_L2", _ScoreLine2(g_scoreDraws, g_scoreSignals), x + 8, scoreY + 32, clrGainsboro, 9);
-
-      int globalY = scoreY + panelH + 8;
-      int gw = 0, gl = 0, gd = 0, gs = 0;
-      _GetGlobalScores(gw, gl, gd, gs);
-      _CreateUiBox("BB_UI_SCORE_GLOBAL_BOX", x - 4, globalY - 2, panelW, panelH, C'20,20,20', clrDimGray);
-      _CreateUiLabel("BB_UI_SCORE_GLOBAL_TITLE", "Placar geral abertos", x + 4, globalY + 2, clrWhite, 9);
-      _CreateUiLabel("BB_UI_SCORE_GLOBAL_L1", _ScoreLine1(gw, gl), x + 8, globalY + 18, clrWhite, 9);
-      _CreateUiLabel("BB_UI_SCORE_GLOBAL_L2", _GlobalScoreLine2(gw, gl, gd, gs), x + 8, globalY + 32, clrGainsboro, 9);
-
-      int patternWins[BB_PATTERN_SCORE_COUNT];
-      int patternLosses[BB_PATTERN_SCORE_COUNT];
-      int patternDraws[BB_PATTERN_SCORE_COUNT];
-      int patternSignals[BB_PATTERN_SCORE_COUNT];
-      _GetGlobalPatternScores(patternWins, patternLosses, patternDraws, patternSignals);
-
-      int patternGlobalY = globalY + panelH + 8;
-      int patternPanelW = MathMax(InpUiLarguraBotao + 120, 275);
-      int visiblePatternLines = 0;
-      for(int i = 0; i < BB_PATTERN_SCORE_COUNT; i++)
-      {
-         if(patternSignals[i] > 0)
-            visiblePatternLines++;
-      }
-      int patternPanelH = 36 + MathMax(1, visiblePatternLines) * 14;
-      _CreateUiBox("BB_UI_SCORE_PATTERN_BOX", x - 4, patternGlobalY - 2, patternPanelW, patternPanelH, C'20,20,20', clrDimGray);
-      _CreateUiLabel("BB_UI_SCORE_PATTERN_TITLE", "Placar geral por padrao", x + 4, patternGlobalY + 2, clrWhite, 9);
-
-      int lineY = patternGlobalY + 18;
-      int lineIndex = 0;
-      ObjectDelete(0, "BB_UI_SCORE_PATTERN_EMPTY");
-      for(int p = 0; p < BB_PATTERN_SCORE_COUNT; p++)
-      {
-         if(patternSignals[p] <= 0)
-            continue;
-         _CreateUiLabel("BB_UI_SCORE_PATTERN_L" + IntegerToString(lineIndex),
-            _PatternScoreLine(p, patternWins[p], patternLosses[p], patternDraws[p], patternSignals[p]),
-            x + 8,
-            lineY,
-            clrGainsboro,
-            8);
-         lineY += 14;
-         lineIndex++;
-      }
-      if(lineIndex == 0)
-         _CreateUiLabel("BB_UI_SCORE_PATTERN_EMPTY", "Aguardando sinais por padrao", x + 8, lineY, clrSilver, 8);
-      for(int extra = lineIndex; extra < BB_PATTERN_SCORE_COUNT; extra++)
-         ObjectDelete(0, "BB_UI_SCORE_PATTERN_L" + IntegerToString(extra));
-   }
+      _RenderFullScoreUiTopRight();
    else
       _DeleteScoreUi();
 }
@@ -1392,7 +1487,7 @@ string _FmtMMSS(int seconds)
 
 bool _AnyEvaluationPendingLocal()
 {
-   return(g_pendingActive || g_skipPendingActive);
+   return(g_pendingActive || g_skipPendingActive || g_galePendingActive || g_smartEntryActive);
 }
 
 int _EvaluationRemainingSeconds()
@@ -1402,6 +1497,8 @@ int _EvaluationRemainingSeconds()
       barTime = g_skipPendingEntryBarTime;
    else if(g_pendingActive)
       barTime = g_pendingEntryBarTime;
+   else if(g_galePendingActive)
+      barTime = g_galePendingEntryBarTime;
    if(barTime <= 0) return(-1);
    return((int)((barTime + _CurrentTfSeconds()) - TimeCurrent()));
 }
@@ -1452,6 +1549,15 @@ string _SkipCycleStatusLine4()
       return("Em analise: " + _Symbol + " " + _GetTimeframeString() + " " +
              (g_skipPendingIsCall ? "CALL" : "PUT") + patt + " [" + mode + "]");
    }
+   if(g_smartEntryActive)
+   {
+      string patt3 = (StringLen(g_smartEntryPattern) > 0 ? " " + _PatternShortLabel(g_smartEntryPattern) : "");
+      int rem = (g_smartEntryDeadline > 0 ? (int)(g_smartEntryDeadline - TimeCurrent()) : -1);
+      return("Aguardando taxa: " + _Symbol + " " + g_smartEntryTf + " " +
+             (g_smartEntryIsCall ? "CALL" : "PUT") + patt3 +
+             " alvo=" + DoubleToString(g_smartEntryTargetPrice, Digits) +
+             (rem >= 0 ? " rest=" + IntegerToString(rem) + "s" : ""));
+   }
    if(g_pendingActive)
    {
       string patt2 = (StringLen(g_pendingPattern) > 0 ? " " + _PatternShortLabel(g_pendingPattern) : "");
@@ -1475,6 +1581,114 @@ string _PreCloseStatusText()
 {
    return("Entrada antecipada: " + string(g_preCloseEnabled ? "ON" : "OFF") +
           " | Antecedencia: " + IntegerToString(MathMax(1, InpPreCloseSegundos)) + "s");
+}
+
+int _GmtMinutesOfDay(datetime ts)
+{
+   datetime gmtTs = ts;
+   if(gmtTs <= 0)
+      gmtTs = TimeGMT();
+   else
+   {
+      datetime localNow = TimeCurrent();
+      datetime gmtNow = TimeGMT();
+      int drift = (int)(gmtNow - localNow);
+      gmtTs = ts + drift;
+   }
+   gmtTs += InpAjusteGmtHoras * 3600;
+   int h = TimeHour(gmtTs);
+   int m = TimeMinute(gmtTs);
+   return(h * 60 + m);
+}
+
+int _ParseHmmToMinutes(string token)
+{
+   string t = StringTrimLeft(StringTrimRight(token));
+   if(StringLen(t) < 3) return(-1);
+   int colon = StringFind(t, ":");
+   if(colon <= 0) return(-1);
+   int h = (int)StringToInteger(StringSubstr(t, 0, colon));
+   int m = (int)StringToInteger(StringSubstr(t, colon + 1));
+   if(h < 0 || h > 23 || m < 0 || m > 59) return(-1);
+   return(h * 60 + m);
+}
+
+bool _MinutesInSessionWindow(int nowMin, int openMin, int beforeMin, int afterMin)
+{
+   int start = openMin - beforeMin;
+   int end = openMin + afterMin;
+   if(nowMin >= start && nowMin < end)
+      return(true);
+   if(start < 0 && (nowMin >= (start + 1440) || nowMin < end))
+      return(true);
+   if(end > 1440 && (nowMin >= start || nowMin < (end - 1440)))
+      return(true);
+   return(false);
+}
+
+string _SessionOpenBlockReason(datetime ts)
+{
+   if(!InpBloquearAberturaSessao)
+      return("");
+
+   int afterMin = MathMax(1, InpJanelaAposAberturaMin);
+   int beforeMin = MathMax(0, InpJanelaAntesAberturaMin);
+   int nowMin = _GmtMinutesOfDay(ts);
+
+   if(InpBloquearAsia && _MinutesInSessionWindow(nowMin, 0, beforeMin, afterMin))
+      return("Asia/Toquio 00:00 GMT");
+   if(InpBloquearLondres && _MinutesInSessionWindow(nowMin, 8 * 60, beforeMin, afterMin))
+      return("Londres 08:00 GMT");
+   if(InpBloquearNovaYork && _MinutesInSessionWindow(nowMin, 13 * 60, beforeMin, afterMin))
+      return("Nova York 13:00 GMT");
+   if(InpBloquearSydney && _MinutesInSessionWindow(nowMin, 22 * 60, beforeMin, afterMin))
+      return("Sydney 22:00 GMT");
+
+   string extras = StringTrimLeft(StringTrimRight(InpHorariosExtrasGmt));
+   if(StringLen(extras) > 0)
+   {
+      string parts[];
+      int n = StringSplit(extras, ',', parts);
+      for(int i = 0; i < n; i++)
+      {
+         int openMin = _ParseHmmToMinutes(parts[i]);
+         if(openMin < 0) continue;
+         if(_MinutesInSessionWindow(nowMin, openMin, beforeMin, afterMin))
+            return("horario extra " + StringTrimLeft(StringTrimRight(parts[i])) + " GMT");
+      }
+   }
+   return("");
+}
+
+bool _IsSessionOpenBlocked(datetime ts, string context)
+{
+   string reason = _SessionOpenBlockReason(ts);
+   if(StringLen(reason) == 0)
+      return(false);
+   if(InpLogsDetalhados)
+   {
+      static datetime s_lastSessionBlockLog = 0;
+      datetime nowTs = (ts > 0 ? ts : TimeCurrent());
+      if(s_lastSessionBlockLog <= 0 || (nowTs - s_lastSessionBlockLog) >= 60)
+      {
+         s_lastSessionBlockLog = nowTs;
+         Print("Abertura de sessao: sinal bloqueado. motivo=", reason,
+               " contexto=", context,
+               " janela=", IntegerToString(MathMax(0, InpJanelaAntesAberturaMin)),
+               "+", IntegerToString(MathMax(1, InpJanelaAposAberturaMin)), "min GMT");
+      }
+   }
+   return(true);
+}
+
+string _SessionOpenStatusText()
+{
+   if(!InpBloquearAberturaSessao)
+      return("Sessoes: filtro OFF");
+   string reason = _SessionOpenBlockReason(TimeCurrent());
+   if(StringLen(reason) > 0)
+      return("Sessoes: BLOQUEADO " + reason);
+   return("Sessoes: livre | janela " + IntegerToString(MathMax(1, InpJanelaAposAberturaMin)) + "min");
 }
 
 void _ApplyFilterPreset(ENUM_BB_FILTER_PRESET preset)
@@ -1732,6 +1946,16 @@ string _SharedPreCloseEnabledKey()
    return("BB_CFG_PRECLOSE_ENABLED");
 }
 
+string _SharedSmartEntryEnabledKey()
+{
+   return("BB_CFG_SMART_ENTRY_ENABLED");
+}
+
+string _SharedSmartEntryOffsetPipsKey()
+{
+   return("BB_CFG_SMART_ENTRY_OFFSET_PIPS");
+}
+
 string _SharedSignalCooldownEnabledKey()
 {
    return("BB_CFG_SIGNAL_COOLDOWN_ENABLED");
@@ -1980,6 +2204,42 @@ bool _LoadSharedPreCloseEnabled()
    return(true);
 }
 
+bool _LoadSharedSmartEntryEnabled()
+{
+   string key = _SharedSmartEntryEnabledKey();
+   bool current = g_smartEntryEnabled;
+   if(!GlobalVariableCheck(key))
+   {
+      GlobalVariableSet(key, (current ? 1.0 : 0.0));
+      return(false);
+   }
+
+   bool shared = (MathRound(GlobalVariableGet(key)) != 0);
+   if(shared == current) return(false);
+   g_smartEntryEnabled = shared;
+   if(!g_smartEntryEnabled && g_smartEntryActive)
+      _CancelSmartEntryPending("smart_entry_disabled", Bid);
+   return(true);
+}
+
+bool _LoadSharedSmartEntryOffsetPips()
+{
+   string key = _SharedSmartEntryOffsetPipsKey();
+   double current = MathMax(0.0, g_smartEntryOffsetPips);
+   if(!GlobalVariableCheck(key))
+   {
+      GlobalVariableSet(key, current);
+      return(false);
+   }
+
+   double shared = MathMax(0.0, GlobalVariableGet(key));
+   if(MathAbs(shared - current) < 0.0000001) return(false);
+   g_smartEntryOffsetPips = shared;
+   if(g_smartEntryActive)
+      g_smartEntryTargetPrice = _SmartEntryTargetPrice(g_smartEntryIsCall, g_smartEntryCandleOpen);
+   return(true);
+}
+
 bool _LoadSharedSignalCooldownEnabled()
 {
    string key = _SharedSignalCooldownEnabledKey();
@@ -2176,6 +2436,16 @@ void _ResetUiDefaults()
 
    g_preCloseEnabled = !InpConfirmarCorProximaVela;
    GlobalVariableSet(_SharedPreCloseEnabledKey(), (g_preCloseEnabled ? 1.0 : 0.0));
+
+   g_smartEntryEnabled = InpEntradaInteligente;
+   GlobalVariableSet(_SharedSmartEntryEnabledKey(), (g_smartEntryEnabled ? 1.0 : 0.0));
+   if(!g_smartEntryEnabled && g_smartEntryActive)
+      _CancelSmartEntryPending("smart_entry_disabled", Bid);
+
+   g_smartEntryOffsetPips = MathMax(0.0, InpEntradaInteligentePips);
+   GlobalVariableSet(_SharedSmartEntryOffsetPipsKey(), g_smartEntryOffsetPips);
+   if(g_smartEntryActive)
+      g_smartEntryTargetPrice = _SmartEntryTargetPrice(g_smartEntryIsCall, g_smartEntryCandleOpen);
 
    g_enableSignalCooldown = InpAtivarCooldownEntreSinais;
    GlobalVariableSet(_SharedSignalCooldownEnabledKey(), (g_enableSignalCooldown ? 1.0 : 0.0));
@@ -2429,6 +2699,40 @@ void _TogglePreClose()
    _BroadcastConfigRefresh();
 }
 
+void _ToggleSmartEntry()
+{
+   g_smartEntryEnabled = !g_smartEntryEnabled;
+   GlobalVariableSet(_SharedSmartEntryEnabledKey(), (g_smartEntryEnabled ? 1.0 : 0.0));
+   if(!g_smartEntryEnabled && g_smartEntryActive)
+      _CancelSmartEntryPending("smart_entry_disabled", Bid);
+   if(InpLogsDetalhados)
+      Print("UI: entrada inteligente = ", (g_smartEntryEnabled ? "ON" : "OFF"),
+            " | pips=", DoubleToString(g_smartEntryOffsetPips, 1),
+            " | max_wait=", IntegerToString(MathMax(0, InpEntradaInteligenteMaxWaitSeg)), "s");
+   _BumpGlobalScoreRevision();
+   _RebuildSignalVisuals();
+   _BroadcastConfigRefresh();
+}
+
+void _AdjustSmartEntryOffsetPips(double delta)
+{
+   double next = MathMax(0.0, MathMin(50.0, NormalizeDouble(g_smartEntryOffsetPips + delta, 1)));
+   if(MathAbs(next - g_smartEntryOffsetPips) < 0.0000001)
+   {
+      _RefreshChartUi();
+      return;
+   }
+   g_smartEntryOffsetPips = next;
+   GlobalVariableSet(_SharedSmartEntryOffsetPipsKey(), g_smartEntryOffsetPips);
+   if(g_smartEntryActive)
+      g_smartEntryTargetPrice = _SmartEntryTargetPrice(g_smartEntryIsCall, g_smartEntryCandleOpen);
+   if(InpLogsDetalhados)
+      Print("UI: offset entrada inteligente = ", DoubleToString(g_smartEntryOffsetPips, 1), " pips");
+   _BumpGlobalScoreRevision();
+   _RebuildSignalVisuals();
+   _BroadcastConfigRefresh();
+}
+
 void _ToggleSignalCooldown()
 {
    g_enableSignalCooldown = !g_enableSignalCooldown;
@@ -2539,6 +2843,82 @@ void _RenderLocalScoreUi(int x, int scoreY)
    _CreateUiLabel("BB_UI_SCORE_LOCAL_L2", _ScoreLine2(g_scoreDraws, g_scoreSignals), x + 8, scoreY + 32, clrGainsboro, 9);
 }
 
+void _RenderLocalScoreUiTopRight()
+{
+   int corner = 0; // coordenadas absolutas a partir do canto superior esquerdo
+   int panelW = MathMax(InpUiLarguraBotao + 55, 210);
+   int panelH = 50;
+   int scoreX = _ScoreboardTopRightX(panelW);
+   int scoreY = 10;
+   _CreateUiBoxCorner("BB_UI_SCORE_LOCAL_BOX", scoreX - 4, scoreY - 2, panelW, panelH, C'20,20,20', clrDimGray, corner);
+   _CreateUiLabelCorner("BB_UI_SCORE_LOCAL_TITLE", "Placar do ativo", scoreX + 4, scoreY + 2, clrWhite, 9, corner);
+   _CreateUiLabelCorner("BB_UI_SCORE_LOCAL_L1", _ScoreLine1(g_scoreWins, g_scoreLosses), scoreX + 8, scoreY + 18, clrWhite, 9, corner);
+   _CreateUiLabelCorner("BB_UI_SCORE_LOCAL_L2", _ScoreLine2(g_scoreDraws, g_scoreSignals), scoreX + 8, scoreY + 32, clrGainsboro, 9, corner);
+}
+
+void _RenderFullScoreUiTopRight()
+{
+   int corner = 0; // coordenadas absolutas a partir do canto superior esquerdo
+   int panelW = MathMax(InpUiLarguraBotao + 55, 220);
+   int panelH = 50;
+   int scoreX = _ScoreboardTopRightX(panelW);
+   int scoreY = 10;
+
+   _CreateUiBoxCorner("BB_UI_SCORE_LOCAL_BOX", scoreX - 4, scoreY - 2, panelW, panelH, C'20,20,20', clrDimGray, corner);
+   _CreateUiLabelCorner("BB_UI_SCORE_LOCAL_TITLE", "Placar do ativo", scoreX + 4, scoreY + 2, clrWhite, 9, corner);
+   _CreateUiLabelCorner("BB_UI_SCORE_LOCAL_L1", _ScoreLine1(g_scoreWins, g_scoreLosses), scoreX + 8, scoreY + 18, clrWhite, 9, corner);
+   _CreateUiLabelCorner("BB_UI_SCORE_LOCAL_L2", _ScoreLine2(g_scoreDraws, g_scoreSignals), scoreX + 8, scoreY + 32, clrGainsboro, 9, corner);
+
+   int globalY = scoreY + panelH + 8;
+   int gw = 0, gl = 0, gd = 0, gs = 0;
+   _GetGlobalScores(gw, gl, gd, gs);
+   _CreateUiBoxCorner("BB_UI_SCORE_GLOBAL_BOX", scoreX - 4, globalY - 2, panelW, panelH, C'20,20,20', clrDimGray, corner);
+   _CreateUiLabelCorner("BB_UI_SCORE_GLOBAL_TITLE", "Placar geral abertos", scoreX + 4, globalY + 2, clrWhite, 9, corner);
+   _CreateUiLabelCorner("BB_UI_SCORE_GLOBAL_L1", _ScoreLine1(gw, gl), scoreX + 8, globalY + 18, clrWhite, 9, corner);
+   _CreateUiLabelCorner("BB_UI_SCORE_GLOBAL_L2", _GlobalScoreLine2(gw, gl, gd, gs), scoreX + 8, globalY + 32, clrGainsboro, 9, corner);
+
+   int patternWins[BB_PATTERN_SCORE_COUNT];
+   int patternLosses[BB_PATTERN_SCORE_COUNT];
+   int patternDraws[BB_PATTERN_SCORE_COUNT];
+   int patternSignals[BB_PATTERN_SCORE_COUNT];
+   _GetGlobalPatternScores(patternWins, patternLosses, patternDraws, patternSignals);
+
+   int patternGlobalY = globalY + panelH + 8;
+   int patternPanelW = MathMax(panelW, 275);
+   int patternScoreX = _ScoreboardTopRightX(patternPanelW);
+   int visiblePatternLines = 0;
+   for(int i = 0; i < BB_PATTERN_SCORE_COUNT; i++)
+   {
+      if(patternSignals[i] > 0)
+         visiblePatternLines++;
+   }
+   int patternPanelH = 36 + MathMax(1, visiblePatternLines) * 14;
+   _CreateUiBoxCorner("BB_UI_SCORE_PATTERN_BOX", patternScoreX - 4, patternGlobalY - 2, patternPanelW, patternPanelH, C'20,20,20', clrDimGray, corner);
+   _CreateUiLabelCorner("BB_UI_SCORE_PATTERN_TITLE", "Placar geral por padrao", patternScoreX + 4, patternGlobalY + 2, clrWhite, 9, corner);
+
+   int lineY = patternGlobalY + 18;
+   int lineIndex = 0;
+   ObjectDelete(0, "BB_UI_SCORE_PATTERN_EMPTY");
+   for(int p = 0; p < BB_PATTERN_SCORE_COUNT; p++)
+   {
+      if(patternSignals[p] <= 0)
+         continue;
+      _CreateUiLabelCorner("BB_UI_SCORE_PATTERN_L" + IntegerToString(lineIndex),
+         _PatternScoreLine(p, patternWins[p], patternLosses[p], patternDraws[p], patternSignals[p]),
+         patternScoreX + 8,
+         lineY,
+         clrGainsboro,
+         8,
+         corner);
+      lineY += 14;
+      lineIndex++;
+   }
+   if(lineIndex == 0)
+      _CreateUiLabelCorner("BB_UI_SCORE_PATTERN_EMPTY", "Aguardando sinais por padrao", patternScoreX + 8, lineY, clrSilver, 8, corner);
+   for(int extra = lineIndex; extra < BB_PATTERN_SCORE_COUNT; extra++)
+      ObjectDelete(0, "BB_UI_SCORE_PATTERN_L" + IntegerToString(extra));
+}
+
 void _DeleteMainControlUi()
 {
    ObjectDelete(0, "BB_UI_TITLE");
@@ -2584,6 +2964,7 @@ void _DeleteMainControlUi()
    ObjectDelete(0, "BB_UI_SKIP_EVAL");
    ObjectDelete(0, "BB_UI_SKIP_ANALYSIS");
    ObjectDelete(0, "BB_UI_SKIP_LAST");
+   ObjectDelete(0, "BB_UI_SESSION_BLOCK");
    ObjectDelete(0, "BB_UI_PRECLOSE_TOGGLE");
    ObjectDelete(0, "BB_UI_PRECLOSE_INFO");
    ObjectDelete(0, "BB_UI_SIGNAL_COOLDOWN_TOGGLE");
@@ -3286,6 +3667,8 @@ bool _HandleSkipCycleCandidate(string direction, string pattern, double bandPric
    string dir = _ResolveOperationalDirection(direction);
    if(!_CanEmitLiveSignal(signalBarTime, dir, pattern))
       return(true);
+   if(_IsSessionOpenBlocked(TimeCurrent(), "skip_cycle"))
+      return(true);
    string tf = _GetTimeframeString();
    string fonte = _ResolveSignalFonte("");
    datetime signalTs = TimeCurrent();
@@ -3442,11 +3825,48 @@ bool _TriggerSignalAdvanced(string direction,
    string dir = _ResolveOperationalDirection(direction);
    if(!_CanEmitLiveSignal(signalBarTime, dir, pattern))
       return(false);
+   if(_IsSessionOpenBlocked(TimeCurrent(), "trigger"))
+      return(false);
    string fonte = _ResolveSignalFonte("");
    datetime signalTs = TimeCurrent();
    string levelId = "bb_" + pattern;
    string signalKey = _BuildSignalKey(_Symbol, dir, tf, signalTs, levelId, -1, bandPrice);
-   bool ok = _SendCloudExecuteSignal(_Symbol, dir, tf, bandPrice, levelId, signalTs, signalKey, pattern, touchBarTime);
+   double candleOpen = Open[0];
+   if(pendingUseEntryBarOpen && pendingEntryBarTime > 0)
+   {
+      int entryShift = iBarShift(_Symbol, _Period, pendingEntryBarTime, true);
+      if(entryShift >= 0 && entryShift < Bars)
+         candleOpen = Open[entryShift];
+   }
+   if(candleOpen <= 0.0 && signalBarTime > 0)
+   {
+      int signalShift = iBarShift(_Symbol, _Period, signalBarTime, true);
+      if(signalShift >= 0 && signalShift < Bars)
+         candleOpen = Open[signalShift];
+   }
+
+   if(g_smartEntryEnabled)
+   {
+      bool okArm = _SendCloudTradeSignal(_Symbol, dir, tf, bandPrice, levelId, signalTs, signalKey, pattern, touchBarTime, "arm", candleOpen, 0.0, 0.0, "");
+      if(!okArm) return(false);
+      _StartSmartEntryPending(dir, pattern, bandPrice, levelId, signalTs, signalKey, touchBarTime, signalBarTime, signalAnchorPrice, pendingEntryBarTime, pendingUseEntryBarOpen, candleOpen, drawDefaultVisuals);
+
+      // Resultado virtual + gale partem do ARM (mesmo se EXECUTE nao acontecer / timeout).
+      if(drawDefaultVisuals)
+      {
+         int signalShiftArm = iBarShift(_Symbol, _Period, signalBarTime, true);
+         if(signalShiftArm >= 0 && signalShiftArm < Bars)
+            signalAnchorPrice = (dir == "call" ? Low[signalShiftArm] : High[signalShiftArm]);
+         _DrawSignalArrow(dir, signalBarTime, signalAnchorPrice);
+         _DrawPatternLabel(dir, pattern, signalBarTime, signalAnchorPrice);
+      }
+      _ActivatePendingAfterExecute(dir, pattern, signalTs, signalKey, pendingEntryBarTime, pendingUseEntryBarOpen, signalBarTime);
+      _RememberLiveSignalCooldown(signalBarTime);
+      g_lastTriggeredSignalBarTime = signalBarTime;
+      return(true);
+   }
+
+   bool ok = _SendCloudTradeSignal(_Symbol, dir, tf, bandPrice, levelId, signalTs, signalKey, pattern, touchBarTime, "execute", candleOpen, 0.0, 0.0, "");
    if(!ok) return(false);
    if(InpAtivarScalper)
       _TryOpenScalperTrade(dir, signalKey, pattern);
@@ -3486,6 +3906,7 @@ bool _TryPreCloseSignal()
    if(!g_preCloseEnabled) return(false);
    if(g_nextCandleColorConfirmEnabled) return(false);
    if(g_pendingActive) return(false);
+   if(g_smartEntryActive) return(false);
    if(g_skipUntilLossEnabled && g_skipPendingActive) return(false);
    if(Bars < MathMax(10, InpPeriodoBandas + 5)) return(false);
 
@@ -3565,7 +3986,10 @@ void _ProcessSkipCyclePending()
       diff / Point,
       closePrice,
       TimeCurrent(),
-      g_skipPendingFonte);
+      g_skipPendingFonte,
+      false,
+      0,
+      false);
 
    int currentState = _GetSkipCycleState();
    _SetSkipCycleState(_SkipCycleNextStateFromResult(resultValue, currentState));
@@ -3623,6 +4047,7 @@ void _OnNewClosedBar()
    }
 
    if(g_pendingActive) return;
+   if(g_smartEntryActive) return;
    if(g_skipUntilLossEnabled && g_skipPendingActive) return;
 
    if(_UseTouchOnlyMode() || _UseTouchRsiOnlyMode())
@@ -4667,6 +5092,61 @@ bool _TryOpenScalperTrade(string direction, string signalKey, string pattern)
    return(true);
 }
 
+void _ClearGalePending()
+{
+   g_galePendingActive = false;
+   g_galePendingIsCall = false;
+   g_galePendingEntryPrice = 0.0;
+   g_galePendingEntryBarTime = 0;
+   g_galePendingSignalTs = 0;
+   g_galePendingSignalKey = "";
+   g_galePendingSignalTf = "";
+   g_galePendingFonte = "";
+   g_galePendingLevel = 1;
+}
+
+void _StartGalePendingAfterLoss()
+{
+   if(!InpEnviarResultadoGaleVirtual) return;
+   if(StringLen(g_pendingSignalKey) <= 0 || g_pendingSignalTs <= 0) return;
+
+   int periodSec = (int)PeriodSeconds(_Period);
+   if(periodSec <= 0) periodSec = 60;
+   datetime galeBarTime = (datetime)((int)g_pendingEntryBarTime + periodSec);
+   if(galeBarTime <= 0) return;
+
+   int galeShift = iBarShift(_Symbol, _Period, galeBarTime, true);
+   double galeEntry = 0.0;
+   if(galeShift >= 0)
+      galeEntry = iOpen(_Symbol, _Period, galeShift);
+   if(galeEntry <= 0.0)
+   {
+      int entryShift = iBarShift(_Symbol, _Period, g_pendingEntryBarTime, true);
+      if(entryShift >= 0)
+         galeEntry = iClose(_Symbol, _Period, entryShift);
+   }
+   if(galeEntry <= 0.0)
+      galeEntry = g_pendingEntryPrice;
+   if(galeEntry <= 0.0) return;
+
+   g_galePendingActive = true;
+   g_galePendingIsCall = g_pendingIsCall;
+   g_galePendingEntryPrice = galeEntry;
+   g_galePendingEntryBarTime = galeBarTime;
+   g_galePendingSignalTs = g_pendingSignalTs;
+   g_galePendingSignalKey = g_pendingSignalKey;
+   g_galePendingSignalTf = g_pendingSignalTf;
+   g_galePendingFonte = g_pendingFonte;
+   g_galePendingLevel = 1;
+
+   if(InpLogsDetalhados)
+      Print("Gale virtual 1 agendado: ", _Symbol, " ",
+            (g_galePendingIsCall ? "call" : "put"),
+            " signal_key=", g_galePendingSignalKey,
+            " gale_bar=", TimeToString(galeBarTime, TIME_DATE|TIME_MINUTES),
+            " entry=", DoubleToString(galeEntry, Digits));
+}
+
 void _ProcessPendingVirtualResult()
 {
    if(!g_pendingActive) return;
@@ -4698,11 +5178,19 @@ void _ProcessPendingVirtualResult()
       profitEstimate,
       closePrice,
       TimeCurrent(),
-      g_pendingFonte);
+      g_pendingFonte,
+      false,
+      0,
+      false);
 
    if(InpLogsDetalhados)
       Print("Virtual pending fechado: ", _Symbol, " ", (g_pendingIsCall ? "call" : "put"), " result=", resultValue,
             " entry=", DoubleToString(entryPrice, Digits), " close=", DoubleToString(closePrice, Digits));
+
+   if(resultValue == "loss")
+      _StartGalePendingAfterLoss();
+   else
+      _ClearGalePending();
 
    g_skipLastResult = _ToUpper(resultValue);
    g_skipLastSymbol = _Symbol;
@@ -4712,6 +5200,7 @@ void _ProcessPendingVirtualResult()
    _SyncGlobalScoreboard();
    _RefreshChartUi();
 
+   string closedSignalKey = g_pendingSignalKey;
    g_pendingActive = false;
    g_pendingIsCall = false;
    g_pendingEntryPrice = 0.0;
@@ -4722,17 +5211,321 @@ void _ProcessPendingVirtualResult()
    g_pendingFonte = "";
    g_pendingPattern = "";
    g_pendingUseEntryBarOpen = false;
+
+   // Se ainda esperava taxa para EXECUTE, cancela a espera (resultado ja foi ao painel).
+   if(g_smartEntryActive && StringLen(closedSignalKey) > 0 && g_smartEntrySignalKey == closedSignalKey)
+      _CancelSmartEntryPending("virtual_result_ready", Bid);
 }
 
-bool _SendCloudExecuteSignal(string symbol, string direction, string timeframe, double bandPrice, string levelId, datetime signalTs, string signalKey, string pattern, datetime touchBarTime)
+void _ProcessPendingGaleVirtualResult()
+{
+   if(!g_galePendingActive) return;
+   if(!InpEnviarResultadoGaleVirtual)
+   {
+      _ClearGalePending();
+      return;
+   }
+
+   int shift = iBarShift(_Symbol, _Period, g_galePendingEntryBarTime, true);
+   if(shift < 0 || shift == 0) return;
+
+   double closePrice = iClose(_Symbol, _Period, shift);
+   if(closePrice <= 0.0) return;
+   double entryPrice = g_galePendingEntryPrice;
+   if(entryPrice <= 0.0)
+      entryPrice = iOpen(_Symbol, _Period, shift);
+   if(entryPrice <= 0.0) return;
+
+   double tol = MathMax(0, InpToleranciaResultadoPontos) * Point;
+   double diff = (g_galePendingIsCall ? (closePrice - entryPrice) : (entryPrice - closePrice));
+   string resultValue = "draw";
+   if(diff > tol) resultValue = "win";
+   else if(diff < -tol) resultValue = "loss";
+
+   double profitEstimate = diff / Point;
+   int galeLevel = MathMax(1, g_galePendingLevel);
+   bool winOnGale = (resultValue == "win");
+
+   _SendCloudSignalResult(_Symbol,
+      (g_galePendingIsCall ? "call" : "put"),
+      g_galePendingSignalTf,
+      g_galePendingSignalTs,
+      g_galePendingSignalKey,
+      resultValue,
+      profitEstimate,
+      closePrice,
+      TimeCurrent(),
+      g_galePendingFonte,
+      true,
+      galeLevel,
+      winOnGale);
+
+   if(InpLogsDetalhados)
+      Print("Gale virtual ", galeLevel, " fechado: ", _Symbol, " ",
+            (g_galePendingIsCall ? "call" : "put"),
+            " result=", resultValue,
+            (winOnGale ? " [WIN NO GALE]" : ""),
+            " entry=", DoubleToString(entryPrice, Digits),
+            " close=", DoubleToString(closePrice, Digits),
+            " signal_key=", g_galePendingSignalKey);
+
+   _ClearGalePending();
+   _RefreshChartUi();
+}
+
+double _PipSizeForSymbol()
+{
+   if(Digits == 3 || Digits == 5) return(Point * 10.0);
+   if(Digits == 2 || Digits == 4) return(Point);
+   return(Point);
+}
+
+double _SmartEntryOffsetPrice()
+{
+   return(MathMax(0.0, g_smartEntryOffsetPips) * _PipSizeForSymbol());
+}
+
+double _SmartEntryTargetPrice(bool isCall, double candleOpen)
+{
+   double offset = _SmartEntryOffsetPrice();
+   if(isCall)
+      return(candleOpen - offset);
+   return(candleOpen + offset);
+}
+
+bool _SmartEntryPriceMatched(bool isCall, double candleOpen, double currentBid)
+{
+   double target = _SmartEntryTargetPrice(isCall, candleOpen);
+   if(isCall)
+      return(currentBid <= target);
+   return(currentBid >= target);
+}
+
+void _ClearSmartEntryPending()
+{
+   g_smartEntryActive = false;
+   g_smartEntryIsCall = false;
+   g_smartEntryCandleOpen = 0.0;
+   g_smartEntryTargetPrice = 0.0;
+   g_smartEntryDeadline = 0;
+   g_smartEntrySignalTs = 0;
+   g_smartEntrySignalKey = "";
+   g_smartEntryTf = "";
+   g_smartEntryFonte = "";
+   g_smartEntryPattern = "";
+   g_smartEntryBandPrice = 0.0;
+   g_smartEntryLevelId = "";
+   g_smartEntryTouchBarTime = 0;
+   g_smartEntrySignalBarTime = 0;
+   g_smartEntryPendingEntryBarTime = 0;
+   g_smartEntryPendingUseEntryBarOpen = false;
+   g_smartEntryAnchorPrice = 0.0;
+   g_smartEntryDrawVisuals = false;
+}
+
+void _StartSmartEntryPending(string direction,
+                             string pattern,
+                             double bandPrice,
+                             string levelId,
+                             datetime signalTs,
+                             string signalKey,
+                             datetime touchBarTime,
+                             datetime signalBarTime,
+                             double signalAnchorPrice,
+                             datetime pendingEntryBarTime,
+                             bool pendingUseEntryBarOpen,
+                             double candleOpen,
+                             bool drawDefaultVisuals)
+{
+   string dir = _ResolveOperationalDirection(direction);
+   bool isCall = (dir == "call");
+   int maxWait = MathMax(0, InpEntradaInteligenteMaxWaitSeg);
+   if(maxWait <= 0)
+   {
+      int tfSec = _CurrentTfSeconds();
+      maxWait = (int)((Time[0] + tfSec) - TimeCurrent());
+      if(maxWait < 5) maxWait = 5;
+   }
+
+   g_smartEntryActive = true;
+   g_smartEntryIsCall = isCall;
+   g_smartEntryCandleOpen = candleOpen;
+   g_smartEntryTargetPrice = _SmartEntryTargetPrice(isCall, candleOpen);
+   g_smartEntryDeadline = TimeCurrent() + maxWait;
+   g_smartEntrySignalTs = signalTs;
+   g_smartEntrySignalKey = signalKey;
+   g_smartEntryTf = _GetTimeframeString();
+   g_smartEntryFonte = _ResolveSignalFonte("");
+   g_smartEntryPattern = pattern;
+   g_smartEntryBandPrice = bandPrice;
+   g_smartEntryLevelId = levelId;
+   g_smartEntryTouchBarTime = touchBarTime;
+   g_smartEntrySignalBarTime = signalBarTime;
+   g_smartEntryPendingEntryBarTime = pendingEntryBarTime;
+   g_smartEntryPendingUseEntryBarOpen = pendingUseEntryBarOpen;
+   g_smartEntryAnchorPrice = signalAnchorPrice;
+   g_smartEntryDrawVisuals = drawDefaultVisuals;
+
+   if(InpLogsDetalhados)
+      Print("Entrada inteligente ARM: ", _Symbol, " ", dir,
+            " open=", DoubleToString(candleOpen, Digits),
+            " alvo=", DoubleToString(g_smartEntryTargetPrice, Digits),
+            " timeout=", IntegerToString(maxWait), "s",
+            " pattern=", pattern);
+}
+
+void _ActivatePendingAfterExecute(string direction,
+                                  string pattern,
+                                  datetime signalTs,
+                                  string signalKey,
+                                  datetime pendingEntryBarTime,
+                                  bool pendingUseEntryBarOpen,
+                                  datetime signalBarTime)
+{
+   string dir = _ResolveOperationalDirection(direction);
+   g_pendingActive = true;
+   g_pendingIsCall = (dir == "call");
+   g_pendingEntryPrice = _EntryPriceForDirection(dir);
+   g_pendingEntryBarTime = pendingEntryBarTime;
+   g_pendingSignalTs = signalTs;
+   g_pendingSignalKey = signalKey;
+   g_pendingSignalTf = _GetTimeframeString();
+   g_pendingFonte = _ResolveSignalFonte("");
+   g_pendingPattern = pattern;
+   g_pendingUseEntryBarOpen = pendingUseEntryBarOpen;
+   if(InpLogsDetalhados)
+      Print("Virtual pending iniciado: ", _Symbol, " ", dir,
+            " entry_bar=", TimeToString(pendingEntryBarTime, TIME_DATE|TIME_MINUTES),
+            " pattern=", pattern,
+            " preclose=", (pendingUseEntryBarOpen ? "true" : "false"));
+}
+
+bool _CompleteSmartEntryExecute(double executePrice)
+{
+   if(!g_smartEntryActive) return(false);
+   string dir = (g_smartEntryIsCall ? "call" : "put");
+   bool ok = _SendCloudTradeSignal(_Symbol,
+                                   dir,
+                                   g_smartEntryTf,
+                                   g_smartEntryBandPrice,
+                                   g_smartEntryLevelId,
+                                   g_smartEntrySignalTs,
+                                   g_smartEntrySignalKey,
+                                   g_smartEntryPattern,
+                                   g_smartEntryTouchBarTime,
+                                   "execute",
+                                   g_smartEntryCandleOpen,
+                                   executePrice,
+                                   g_smartEntryTargetPrice,
+                                   "");
+   if(!ok) return(false);
+
+   if(InpAtivarScalper)
+      _TryOpenScalperTrade(dir, g_smartEntrySignalKey, g_smartEntryPattern);
+
+   // Visuals/pending ja iniciados no ARM; so reenvia EXECUTE ao Copy Trader.
+   if(g_smartEntryDrawVisuals && !g_pendingActive)
+   {
+      int signalShift = iBarShift(_Symbol, _Period, g_smartEntrySignalBarTime, true);
+      double anchor = g_smartEntryAnchorPrice;
+      if(signalShift >= 0 && signalShift < Bars)
+         anchor = (dir == "call" ? Low[signalShift] : High[signalShift]);
+      _DrawSignalArrow(dir, g_smartEntrySignalBarTime, anchor);
+      _DrawPatternLabel(dir, g_smartEntryPattern, g_smartEntrySignalBarTime, anchor);
+   }
+
+   if(!g_pendingActive)
+   {
+      _ActivatePendingAfterExecute(dir,
+                                   g_smartEntryPattern,
+                                   g_smartEntrySignalTs,
+                                   g_smartEntrySignalKey,
+                                   g_smartEntryPendingEntryBarTime,
+                                   g_smartEntryPendingUseEntryBarOpen,
+                                   g_smartEntrySignalBarTime);
+   }
+   else if(InpLogsDetalhados)
+      Print("Entrada inteligente EXECUTE: pending virtual ja ativo desde o ARM. signal_key=", g_smartEntrySignalKey);
+
+   if(InpLogsDetalhados)
+      Print("Entrada inteligente EXECUTE: ", _Symbol, " ", dir,
+            " px=", DoubleToString(executePrice, Digits),
+            " alvo=", DoubleToString(g_smartEntryTargetPrice, Digits),
+            " signal_key=", g_smartEntrySignalKey);
+   _ClearSmartEntryPending();
+   _RefreshChartUi();
+   return(true);
+}
+
+bool _CancelSmartEntryPending(string reason, double lastPrice)
+{
+   if(!g_smartEntryActive) return(false);
+   string dir = (g_smartEntryIsCall ? "call" : "put");
+   bool ok = _SendCloudTradeSignal(_Symbol,
+                                   dir,
+                                   g_smartEntryTf,
+                                   g_smartEntryBandPrice,
+                                   g_smartEntryLevelId,
+                                   g_smartEntrySignalTs,
+                                   g_smartEntrySignalKey,
+                                   g_smartEntryPattern,
+                                   g_smartEntryTouchBarTime,
+                                   "cancel",
+                                   g_smartEntryCandleOpen,
+                                   lastPrice,
+                                   g_smartEntryTargetPrice,
+                                   reason);
+   if(InpLogsDetalhados)
+      Print("Entrada inteligente CANCELADA: ", _Symbol, " ", dir,
+            " motivo=", reason,
+            " open=", DoubleToString(g_smartEntryCandleOpen, Digits),
+            " alvo=", DoubleToString(g_smartEntryTargetPrice, Digits),
+            (lastPrice > 0.0 ? " ultimo=" + DoubleToString(lastPrice, Digits) : ""));
+   _ClearSmartEntryPending();
+   _RefreshChartUi();
+   return(ok);
+}
+
+void _ProcessSmartEntryPending()
+{
+   if(!g_smartEntryActive) return;
+   double bid = Bid;
+   if(bid <= 0.0) return;
+
+   if(_SmartEntryPriceMatched(g_smartEntryIsCall, g_smartEntryCandleOpen, bid))
+   {
+      _CompleteSmartEntryExecute(bid);
+      return;
+   }
+
+   if(g_smartEntryDeadline > 0 && TimeCurrent() >= g_smartEntryDeadline)
+      _CancelSmartEntryPending("smart_entry_timeout", bid);
+}
+
+bool _SendCloudTradeSignal(string symbol,
+                           string direction,
+                           string timeframe,
+                           double bandPrice,
+                           string levelId,
+                           datetime signalTs,
+                           string signalKey,
+                           string pattern,
+                           datetime touchBarTime,
+                           string action,
+                           double candleOpen,
+                           double triggerPrice,
+                           double targetPrice,
+                           string cancelReason)
 {
    if(IsTesting()) return(false);
    string sym = _NormalizeSymbol(symbol);
    string dir = _NormalizeDirection(direction);
    string tf = _NormalizeTf(timeframe);
    string fonte = _ResolveSignalFonte("");
+   string act = _ToLower(StringTrimLeft(StringTrimRight(action)));
    if(StringLen(tf) == 0) tf = _GetTimeframeString();
    if(dir == "unknown") return(false);
+   if(StringLen(act) == 0) act = "execute";
 
    string json = "{";
    if(StringLen(StringTrimLeft(StringTrimRight(InpIdRobo))) > 0)
@@ -4741,7 +5534,7 @@ bool _SendCloudExecuteSignal(string symbol, string direction, string timeframe, 
    json += ",\"direction\":\"" + dir + "\"";
    json += ",\"timeframe\":\"" + tf + "\"";
    json += ",\"timestamp\":" + IntegerToString((int)signalTs);
-   json += ",\"action\":\"execute\"";
+   json += ",\"action\":\"" + act + "\"";
    json += ",\"fonte\":\"" + fonte + "\"";
    json += ",\"source\":\"metatrader\"";
    json += ",\"event\":\"signal\"";
@@ -4754,21 +5547,41 @@ bool _SendCloudExecuteSignal(string symbol, string direction, string timeframe, 
       json += ",\"pattern\":\"" + pattern + "\"";
    if(touchBarTime > 0)
       json += ",\"touch_bar_ts\":" + IntegerToString((int)touchBarTime);
-   json += ",\"level_disarmed\":true";
+   if(candleOpen > 0.0)
+      json += ",\"candle_open\":" + DoubleToString(candleOpen, Digits);
+   if(triggerPrice > 0.0)
+      json += ",\"trigger_price\":" + DoubleToString(triggerPrice, Digits);
+   if(targetPrice > 0.0)
+      json += ",\"target_price\":" + DoubleToString(targetPrice, Digits);
+   if(StringLen(cancelReason) > 0)
+      json += ",\"cancel_reason\":\"" + cancelReason + "\"";
+   if(act == "execute" || act == "arm")
+      json += ",\"level_disarmed\":true";
    json += "}";
 
    string response = "";
    int status = 0;
-   bool ok = _PostSignalJson(json, "Sinal", response, status);
-   if(ok)
+   string reqLabel = "Sinal";
+   if(act == "arm") reqLabel = "ARM";
+   else if(act == "cancel") reqLabel = "Cancel";
+   bool ok = _PostSignalJson(json, reqLabel, response, status);
+   if(ok && (act == "execute" || act == "arm"))
    {
-      Print("Sinal enviado (", sym, " ", dir, ") fonte=", fonte, " signal_key=", signalKey, " pattern=", pattern);
-      _NotifySignal(sym, dir, tf);
+      Print("Sinal ", act, " (", sym, " ", dir, ") fonte=", fonte, " signal_key=", signalKey, " pattern=", pattern);
+      if(act == "execute")
+         _NotifySignal(sym, dir, tf);
    }
    return(ok);
 }
 
-bool _SendCloudSignalResult(string symbol, string direction, string timeframe, datetime signalTs, string signalKey, string resultValue, double profitEstimate, double closePrice, datetime resolvedTs, string fonte)
+bool _SendCloudExecuteSignal(string symbol, string direction, string timeframe, double bandPrice, string levelId, datetime signalTs, string signalKey, string pattern, datetime touchBarTime)
+{
+   double candleOpen = Open[0];
+   if(candleOpen <= 0.0) candleOpen = 0.0;
+   return(_SendCloudTradeSignal(symbol, direction, timeframe, bandPrice, levelId, signalTs, signalKey, pattern, touchBarTime, "execute", candleOpen, 0.0, 0.0, ""));
+}
+
+bool _SendCloudSignalResult(string symbol, string direction, string timeframe, datetime signalTs, string signalKey, string resultValue, double profitEstimate, double closePrice, datetime resolvedTs, string fonte, bool isGale, int galeLevel, bool winOnGale)
 {
    if(IsTesting()) return(false);
    string sym = _NormalizeSymbol(symbol);
@@ -4779,7 +5592,30 @@ bool _SendCloudSignalResult(string symbol, string direction, string timeframe, d
    if(resultNorm != "win" && resultNorm != "loss" && resultNorm != "draw" && resultNorm != "unknown")
       resultNorm = "unknown";
    if(StringLen(signalKey) == 0 || signalTs <= 0) return(false);
-   if(_WasSignalResultSent(signalKey, resultNorm)) return(true);
+
+   int galeLvl = 0;
+   if(isGale)
+      galeLvl = MathMax(1, galeLevel);
+   bool winGale = (isGale && winOnGale && resultNorm == "win");
+   if(_WasSignalResultSent(signalKey, resultNorm, galeLvl)) return(true);
+
+   string resultLabel = "DRAW";
+   if(resultNorm == "win")
+   {
+      if(winGale)
+         resultLabel = "WIN (Gale " + IntegerToString(galeLvl) + ")";
+      else
+         resultLabel = "WIN";
+   }
+   else if(resultNorm == "loss")
+   {
+      if(isGale)
+         resultLabel = "LOSS (Gale " + IntegerToString(galeLvl) + ")";
+      else
+         resultLabel = "LOSS";
+   }
+   else if(resultNorm == "unknown")
+      resultLabel = "UNKNOWN";
 
    string json = "{";
    if(StringLen(StringTrimLeft(StringTrimRight(InpIdRobo))) > 0)
@@ -4791,20 +5627,53 @@ bool _SendCloudSignalResult(string symbol, string direction, string timeframe, d
    json += ",\"event\":\"signal_result\"";
    json += ",\"signal_key\":\"" + signalKey + "\"";
    json += ",\"result\":\"" + resultNorm + "\"";
+   json += ",\"effective_result\":\"" + resultNorm + "\"";
+   json += ",\"result_label\":\"" + resultLabel + "\"";
    json += ",\"profit_estimate\":" + DoubleToString(profitEstimate, 2);
    json += ",\"close_price\":" + DoubleToString(closePrice, Digits);
    json += ",\"resolved_ts\":" + IntegerToString((int)resolvedTs);
    json += ",\"fonte\":\"" + _ResolveSignalFonte(fonte) + "\"";
    json += ",\"source\":\"metatrader\"";
+   if(isGale)
+   {
+      json += ",\"is_gale\":true";
+      json += ",\"gale_level\":" + IntegerToString(galeLvl);
+      json += ",\"gale_step\":" + IntegerToString(galeLvl);
+      json += ",\"result_stage\":\"gale\"";
+      if(winGale)
+         json += ",\"win_on_gale\":true";
+      else
+         json += ",\"win_on_gale\":false";
+      if(winGale)
+         json += ",\"status\":\"fechado / win (gale " + IntegerToString(galeLvl) + ")\"";
+      else
+         json += ",\"status\":\"fechado / " + resultNorm + " (gale " + IntegerToString(galeLvl) + ")\"";
+   }
+   else
+   {
+      json += ",\"is_gale\":false";
+      json += ",\"win_on_gale\":false";
+      json += ",\"gale_level\":0";
+      json += ",\"gale_step\":0";
+      json += ",\"result_stage\":\"entry\"";
+      json += ",\"status\":\"fechado / " + resultNorm + "\"";
+   }
    json += "}";
 
    string response = "";
    int status = 0;
-   bool ok = _PostSignalJson(json, "Resultado", response, status);
+   string reqLabel = "Resultado";
+   if(isGale) reqLabel = "Resultado Gale";
+   bool ok = _PostSignalJson(json, reqLabel, response, status);
    if(ok)
    {
-      _MarkSignalResultSent(signalKey, resultNorm, resolvedTs);
-      Print("Resultado enviado signal_key=", signalKey, " result=", resultNorm);
+      _MarkSignalResultSent(signalKey, resultNorm, resolvedTs, galeLvl);
+      if(isGale && winGale)
+         Print("Resultado enviado signal_key=", signalKey, " result=", resultNorm, " [WIN NO GALE]");
+      else if(isGale)
+         Print("Resultado enviado signal_key=", signalKey, " result=", resultNorm, " [GALE]");
+      else
+         Print("Resultado enviado signal_key=", signalKey, " result=", resultNorm);
    }
    return(ok);
 }
@@ -4961,7 +5830,7 @@ string _BuildSignalKey(string symbol, string direction, string timeframe, dateti
    return("sig_" + sym + "_" + dir + "_" + tf + "_" + IntegerToString((int)signalTs) + "_" + _SignalHashSuffix(seed));
 }
 
-string _SignalResultSentKey(string signalKey, string result)
+string _SignalResultSentKey(string signalKey, string result, int galeLevel)
 {
    string safeSignalKey = "";
    for(int i=0; i<StringLen(signalKey); i++)
@@ -4973,18 +5842,21 @@ string _SignalResultSentKey(string signalKey, string result)
    if(StringLen(safeSignalKey) == 0) safeSignalKey = "empty";
    string rid = StringTrimLeft(StringTrimRight(InpIdRobo));
    if(StringLen(rid) == 0) rid = "robot";
-   return("GC_SIG_RESULT_" + rid + "_" + safeSignalKey + "_" + _ToUpper(result));
+   string key = "GC_SIG_RESULT_" + rid + "_" + safeSignalKey + "_" + _ToUpper(result);
+   if(galeLevel > 0)
+      key += "_G" + IntegerToString(galeLevel);
+   return(key);
 }
 
-bool _WasSignalResultSent(string signalKey, string result)
+bool _WasSignalResultSent(string signalKey, string result, int galeLevel)
 {
-   string k = _SignalResultSentKey(signalKey, result);
+   string k = _SignalResultSentKey(signalKey, result, galeLevel);
    return(GlobalVariableCheck(k) && GlobalVariableGet(k) > 0.0);
 }
 
-void _MarkSignalResultSent(string signalKey, string result, datetime at)
+void _MarkSignalResultSent(string signalKey, string result, datetime at, int galeLevel)
 {
-   GlobalVariableSet(_SignalResultSentKey(signalKey, result), double(at));
+   GlobalVariableSet(_SignalResultSentKey(signalKey, result, galeLevel), double(at));
 }
 
 string _GetTimeframeString()

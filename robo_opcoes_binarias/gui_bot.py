@@ -4753,6 +4753,9 @@ class IqOptionGuiBot:
             raise RuntimeError(f"Defina as variáveis de ambiente {email_env} e {pass_env}")
 
         try:
+            from .iqoptionapi_compat import apply_iqoptionapi_websocket_compat
+
+            apply_iqoptionapi_websocket_compat()
             from iqoptionapi.api import IQOptionAPI  # type: ignore[import-not-found]
             from iqoptionapi.constants import ACTIVES  # type: ignore[import-not-found]
         except Exception as e:
@@ -9851,9 +9854,302 @@ def _soros_gale_level_values(initial_stake: float, payout_rate: float, target_le
 
 def _resolve_strategy_mode(state: object) -> str:
     mode = str(getattr(state, "strategy_mode", "") or "").strip().lower()
-    if mode in {"classic", "soros_gale", "soros_100", "meta_dias"}:
+    if mode == "mao_fixa":
+        mode = "fixed_hand"
+    if mode in {"classic", "fixed_hand", "soros_gale", "soros_100", "meta_dias", "signal_recovery", "soros_n2"}:
         return mode
     return "soros_gale" if bool(getattr(state, "soros_gale_enabled", False)) else "classic"
+
+
+def _brt_today() -> str:
+    """Data civil em horário de Brasília (America/Sao_Paulo)."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%Y-%m-%d")
+    except Exception:
+        # Fallback aproximado: UTC-3
+        return (datetime.datetime.utcnow() - datetime.timedelta(hours=3)).strftime("%Y-%m-%d")
+
+
+def _strategy_soros_n2_paused(state: object) -> bool:
+    if _resolve_strategy_mode(state) != "soros_n2":
+        return False
+    return bool(getattr(state, "soros_n2_daily_done", False))
+
+
+def _soros_n2_level_base(
+    initial_stake: float,
+    *,
+    gale_level: int = 1,
+    gale_multiplier: float = 2.0,
+) -> float:
+    """Mão base do nível atual (Nível 1 = initial; Nível N = initial * mult^(N-1))."""
+    base = max(0.01, float(initial_stake))
+    lvl = max(1, int(gale_level or 1))
+    mult = max(1.0, float(gale_multiplier or 2.0))
+    if lvl <= 1:
+        return _round_money(base)
+    return _round_money(base * (mult ** (lvl - 1)))
+
+
+def build_soros_n2_start_kv(
+    *,
+    initial_stake: float,
+    stop_win_cycles: int = 2,
+    stop_loss_consec: int = 2,
+    stop_loss_day: int = 3,
+    stop_win_enabled: bool = True,
+    stop_loss_enabled: bool = True,
+    gale_enabled: bool = True,
+    gale_trigger_losses: int = 4,
+    gale_multiplier: float = 2.0,
+    gale_max_level: int = 2,
+    gale_stop_on_elevated_loss: bool = True,
+    enabled: bool = True,
+) -> dict[str, object]:
+    stake = max(0.01, float(initial_stake))
+    today = _brt_today()
+    gale_on = bool(gale_enabled)
+    trigger = max(1, int(gale_trigger_losses))
+    mult = max(1.0, float(gale_multiplier))
+    max_lvl = max(2, int(gale_max_level))
+    sw_on = bool(stop_win_enabled)
+    sl_on = bool(stop_loss_enabled)
+    # Sem Stop Loss do dia, o loss elevado nunca encerra a sessão.
+    stop_elev = bool(gale_stop_on_elevated_loss) and sl_on
+    if sw_on:
+        sw_txt = f"Stop Win={max(1, int(stop_win_cycles))} ciclos"
+    else:
+        sw_txt = "Stop Win=OFF (não encerra)"
+    if gale_on:
+        stop_txt = (
+            f"loss no Nv{max_lvl} = Stop Loss do dia"
+            if stop_elev
+            else f"loss no Nv{max_lvl} = volta à mão base (sem encerrar)"
+        )
+        risk_txt = (
+            f"SorosGale ON: após {trigger} losses Passo1 eleva mão x{mult:.1f} "
+            f"(máx Nv{max_lvl}); {stop_txt}."
+        )
+    elif sl_on:
+        risk_txt = (
+            f"Stop Loss={max(1, int(stop_loss_consec))} losses Passo1 seguidos "
+            f"(máx {max(1, int(stop_loss_day))}/dia)."
+        )
+    else:
+        risk_txt = "Stop Loss=OFF (não encerra)."
+    return {
+        "enabled": bool(enabled),
+        "strategy_mode": "soros_n2",
+        "initial_stake": float(stake),
+        "current_stake": float(stake),
+        "soros_pending": False,
+        "soros_n2_hand": 1,
+        "soros_n2_stop_win_cycles": max(1, int(stop_win_cycles)),
+        "soros_n2_stop_loss_consec": max(1, int(stop_loss_consec)),
+        "soros_n2_stop_loss_day": max(1, int(stop_loss_day)),
+        "soros_n2_stop_win_enabled": sw_on,
+        "soros_n2_stop_loss_enabled": sl_on,
+        "soros_n2_cycles_today": 0,
+        "soros_n2_step1_losses_today": 0,
+        "soros_n2_step1_consec": 0,
+        "soros_n2_day_date": today,
+        "soros_n2_day_profit": 0.0,
+        "soros_n2_daily_done": False,
+        "soros_n2_daily_done_reason": "",
+        "soros_n2_auto_resume_pending": False,
+        "soros_n2_gale_enabled": gale_on,
+        "soros_n2_gale_trigger_losses": trigger,
+        "soros_n2_gale_multiplier": float(mult),
+        "soros_n2_gale_level": 1,
+        "soros_n2_gale_max_level": max_lvl,
+        "soros_n2_gale_stop_on_elevated_loss": bool(gale_stop_on_elevated_loss),
+        "session_profit": 0.0,
+        "consecutive_losses": 0,
+        "consecutive_wins": 0,
+        "next_step_description": (
+            f"Soros N2: Passo 1 ($ {stake:.2f}). {sw_txt} | {risk_txt}"
+        ),
+    }
+
+
+def build_soros_n2_resume_kv(state: object) -> dict[str, object]:
+    """Religa Soros N2 no novo dia BRT (zera contadores do dia)."""
+    stake = max(0.01, float(getattr(state, "initial_stake", 2.0) or 2.0))
+    today = _brt_today()
+    sw = max(1, int(getattr(state, "soros_n2_stop_win_cycles", 2) or 2))
+    slc = max(1, int(getattr(state, "soros_n2_stop_loss_consec", 2) or 2))
+    sld = max(1, int(getattr(state, "soros_n2_stop_loss_day", 3) or 3))
+    sw_on = bool(getattr(state, "soros_n2_stop_win_enabled", True))
+    sl_on = bool(getattr(state, "soros_n2_stop_loss_enabled", True))
+    gale_on = bool(getattr(state, "soros_n2_gale_enabled", True))
+    trigger = max(1, int(getattr(state, "soros_n2_gale_trigger_losses", 4) or 4))
+    mult = max(1.0, float(getattr(state, "soros_n2_gale_multiplier", 2.0) or 2.0))
+    max_lvl = max(2, int(getattr(state, "soros_n2_gale_max_level", 2) or 2))
+    stop_elev = bool(getattr(state, "soros_n2_gale_stop_on_elevated_loss", True))
+    return {
+        "enabled": True,
+        "strategy_mode": "soros_n2",
+        "current_stake": float(stake),
+        "initial_stake": float(stake),
+        "soros_pending": False,
+        "soros_n2_hand": 1,
+        "soros_n2_cycles_today": 0,
+        "soros_n2_step1_losses_today": 0,
+        "soros_n2_step1_consec": 0,
+        "soros_n2_day_date": today,
+        "soros_n2_day_profit": 0.0,
+        "soros_n2_daily_done": False,
+        "soros_n2_daily_done_reason": "",
+        "soros_n2_auto_resume_pending": False,
+        "soros_n2_stop_win_cycles": sw,
+        "soros_n2_stop_loss_consec": slc,
+        "soros_n2_stop_loss_day": sld,
+        "soros_n2_stop_win_enabled": sw_on,
+        "soros_n2_stop_loss_enabled": sl_on,
+        "soros_n2_gale_enabled": gale_on,
+        "soros_n2_gale_trigger_losses": trigger,
+        "soros_n2_gale_multiplier": float(mult),
+        "soros_n2_gale_level": 1,
+        "soros_n2_gale_max_level": max_lvl,
+        "soros_n2_gale_stop_on_elevated_loss": stop_elev,
+        "session_profit": 0.0,
+        "consecutive_losses": 0,
+        "consecutive_wins": 0,
+        "next_step_description": (
+            f"Soros N2: novo dia BRT {today}. Passo 1 ($ {stake:.2f}). "
+            f"SW={'ON ' + str(sw) if sw_on else 'OFF'} | "
+            + (
+                f"SorosGale ON (gatilho {trigger}, x{mult:.1f}, máx Nv{max_lvl})."
+                if gale_on
+                else (f"SL={'ON' if sl_on else 'OFF'}.")
+            )
+        ),
+    }
+
+
+def try_auto_resume_soros_n2(config_path: str | None = None) -> bool:
+    """Religa Soros N2 após 00:00 BRT se o dia anterior encerrou por Stop Win/Loss."""
+    path = str(config_path or _runtime_config_path() or "config.toml")
+    try:
+        from .config import load_config
+        from .ui import ConfigTomlEditor
+
+        cfg = load_config(path)
+        st = cfg.strategy_state
+        mode = str(getattr(st, "strategy_mode", "") or "").strip().lower()
+        if mode != "soros_n2":
+            return False
+        pending = bool(getattr(st, "soros_n2_auto_resume_pending", False))
+        daily_done = bool(getattr(st, "soros_n2_daily_done", False))
+        enabled = bool(getattr(st, "enabled", False))
+        if not pending and not (daily_done and not enabled):
+            return False
+        today = _brt_today()
+        day_date = str(getattr(st, "soros_n2_day_date", "") or "")
+        if day_date and day_date >= today:
+            return False
+
+        try:
+            clear_emergency_stop()
+        except Exception:
+            pass
+
+        kv = build_soros_n2_resume_kv(st)
+        ConfigTomlEditor(path).save_strategy_state_kv(kv)
+        logger.warning(
+            "SOROS N2: religamento automático após 00:00 BRT — estratégia ligada de novo (dia %s).",
+            today,
+        )
+        return True
+    except Exception as exc:
+        logger.error("Soros N2: falha no religamento automático: %s", exc)
+        return False
+
+
+def wait_soros_n2_auto_resume(
+    config_path: str | None = None,
+    *,
+    poll_seconds: float = 60.0,
+) -> bool:
+    """Aguarda 00:00 BRT e religa Soros N2. Retorna True se religou."""
+    path = str(config_path or _runtime_config_path() or "config.toml")
+    poll = max(15.0, float(poll_seconds or 60.0))
+    logged_wait = False
+    while True:
+        try:
+            from .config import load_config
+
+            cfg = load_config(path)
+            st = cfg.strategy_state
+            mode = str(getattr(st, "strategy_mode", "") or "").strip().lower()
+            if mode != "soros_n2":
+                return False
+            pending = bool(getattr(st, "soros_n2_auto_resume_pending", False))
+            daily_done = bool(getattr(st, "soros_n2_daily_done", False))
+            enabled = bool(getattr(st, "enabled", False))
+            if not pending and not (daily_done and not enabled):
+                return False
+            if try_auto_resume_soros_n2(path):
+                return True
+            if not logged_wait:
+                logger.warning(
+                    "SOROS N2: aguardando 00:00 BRT para religar (dia atual=%s, last=%s).",
+                    _brt_today(),
+                    str(getattr(st, "soros_n2_day_date", "") or "-"),
+                )
+                logged_wait = True
+        except Exception as exc:
+            logger.error("Soros N2 wait auto-resume: %s", exc)
+        time.sleep(poll)
+
+
+def _signal_recovery_bonus_amount(state: object) -> float:
+    """Bônus em $ legado (somado depois do cálculo com payout)."""
+    try:
+        return max(0.0, float(getattr(state, "signal_recovery_bonus", 0.0) or 0.0))
+    except Exception:
+        return 0.0
+
+
+def _signal_recovery_bonus_percent(state: object) -> float:
+    try:
+        return max(0.0, float(getattr(state, "signal_recovery_bonus_percent", 0.0) or 0.0))
+    except Exception:
+        return 0.0
+
+
+def _signal_recovery_next_stake(
+    initial: float,
+    loss_to_recover: float,
+    *,
+    payout_rate: float = 0.85,
+    bonus_percent: float = 0.0,
+    bonus_money: float = 0.0,
+) -> float:
+    """
+    Próxima entrada na recuperação (próximo sinal).
+
+    Sem prejuízo: mão normal (valor inicial).
+    Com prejuízo: (prejuízo + lucro_alvo) / payout, onde lucro_alvo = valor inicial.
+    Assim, no WIN: lucro bruto - prejuízo = valor da entrada inicial (ex.: $ 2).
+    Bônus % multiplica essa mão; bônus $ (legado) soma no final.
+    """
+    base = max(0.01, float(initial))
+    loss = max(0.0, float(loss_to_recover))
+    payout = max(0.01, min(0.99, float(payout_rate or 0.85)))
+    pct = max(0.0, float(bonus_percent or 0.0))
+    extra = max(0.0, float(bonus_money or 0.0))
+    if loss <= 0.0:
+        return _round_money(base)
+    # stake * payout - loss == base  =>  stake = (loss + base) / payout
+    target_profit = base  # lucro líquido desejado = valor da entrada inicial
+    stake = (loss + target_profit) / payout
+    if pct > 0.0:
+        stake = stake * (1.0 + pct / 100.0)
+    stake = stake + extra
+    return _round_money(max(base, stake))
 
 
 def _meta_dias_daily_pct(initial: float, target: float, days: int) -> float:
@@ -10408,6 +10704,136 @@ def _format_profit_status(value: float) -> str:
     return "zerado"
 
 
+def _build_signal_recovery_whatsapp_message(
+    *,
+    result: str,
+    stake_used: float,
+    trade_profit: float,
+    session_profit: float,
+    loss_to_recover: float,
+    bonus: float,
+    initial_stake: float,
+    next_stake: float,
+    description: str,
+    disabled_after: bool,
+) -> str:
+    result_label = str(result or "").strip().upper()
+    session_status = _format_profit_status(session_profit)
+    loss = max(0.0, float(loss_to_recover))
+    if bool(disabled_after):
+        status_line = "Status: encerrado (meta atingida)"
+    elif loss > 0:
+        status_line = f"Prejuizo a recuperar: $ {loss:.2f}"
+    else:
+        status_line = "Prejuizo zerado — proxima mao normal"
+
+    lines = [
+        "ROBO RECUPERACAO (PROXIMO SINAL)",
+        f"Resultado: {result_label}",
+        f"Entrada: $ {float(stake_used):.2f}",
+        f"Trade: {_format_profit_status(trade_profit)}",
+        f"Sessao: {session_status}",
+        status_line,
+        f"Mao normal: $ {float(initial_stake):.2f}",
+    ]
+    if float(bonus) > 0:
+        lines.append(f"Bonus: {float(bonus):.2f}%")
+    lines.append(f"Proxima entrada: $ {float(next_stake):.2f}")
+    desc = str(description or "").strip()
+    if desc:
+        lines.append(f"Detalhe: {desc}")
+    return "\n".join(lines)
+
+
+def _send_signal_recovery_whatsapp_update(
+    *,
+    result: str,
+    stake_used: float,
+    trade_profit: float,
+    session_profit: float,
+    loss_to_recover: float,
+    bonus: float,
+    initial_stake: float,
+    next_stake: float,
+    description: str,
+    disabled_after: bool,
+) -> None:
+    try:
+        from .mt5_log_publisher import _parse_whatsapp_targets, _send_whatsapp_via_zapi
+    except Exception as exc:
+        logger.error("WhatsApp Recuperacao: falha ao importar integracao Z-API: %s", exc)
+        _save_soros_gale_whatsapp_status(
+            status="erro_importacao",
+            message="",
+            detail=str(exc),
+            sent_count=0,
+            error_count=1,
+        )
+        return
+
+    settings = _load_soros_gale_whatsapp_settings()
+    targets = _parse_whatsapp_targets(str(settings.get("whatsapp_numbers_csv") or ""))
+    if not targets:
+        logger.info("WhatsApp Recuperacao: nenhum numero configurado localmente.")
+        _save_soros_gale_whatsapp_status(
+            status="sem_destinos",
+            message="",
+            detail="Nenhum numero configurado no config.toml do robo",
+            sent_count=0,
+            error_count=0,
+        )
+        return
+
+    message = _build_signal_recovery_whatsapp_message(
+        result=result,
+        stake_used=stake_used,
+        trade_profit=trade_profit,
+        session_profit=session_profit,
+        loss_to_recover=loss_to_recover,
+        bonus=bonus,
+        initial_stake=initial_stake,
+        next_stake=next_stake,
+        description=description,
+        disabled_after=disabled_after,
+    )
+
+    try:
+        sent_count, error_count = _send_whatsapp_via_zapi(
+            base_url=str(settings.get("zapi_base_url") or ""),
+            verify_ssl=bool(settings.get("zapi_verify_ssl", False)),
+            instance_id=str(settings.get("zapi_instance_id") or ""),
+            instance_token=str(settings.get("zapi_instance_token") or ""),
+            client_token=str(settings.get("zapi_client_token") or ""),
+            target_numbers=targets,
+            message=message,
+        )
+        if error_count <= 0:
+            _save_soros_gale_whatsapp_status(
+                status="enviado",
+                message=message,
+                detail="Recuperacao (proximo sinal) enviado",
+                sent_count=int(sent_count),
+                error_count=0,
+            )
+        else:
+            _save_soros_gale_whatsapp_status(
+                status="parcial",
+                message=message,
+                detail="Envio concluido com pendencias",
+                sent_count=int(sent_count),
+                error_count=int(error_count),
+            )
+    except Exception as exc:
+        logger.error("WhatsApp Recuperacao: falha ao enviar mensagem: %s", exc)
+        _save_soros_gale_whatsapp_status(
+            status="erro_envio",
+            message=message,
+            detail=str(exc),
+            sent_count=0,
+            error_count=max(1, len(targets)),
+        )
+
+
 def _build_soros_gale_whatsapp_message(
     *,
     result: str,
@@ -10627,8 +11053,239 @@ def _update_strategy_after_result(
         meta_kv_extra: dict[str, object] = {}
         send_meta_whatsapp = False
         meta_wa_payload: dict[str, object] = {}
+        send_signal_recovery_whatsapp = False
+        signal_recovery_wa_payload: dict[str, object] = {}
+        soros_n2_kv_extra: dict[str, object] = {}
+        just_hit_soros_n2_stop = False
 
-        if strategy_mode == "meta_dias":
+        if strategy_mode == "soros_n2":
+            trade_profit = _round_money(current * payout_rate) if res == "win" else (-current)
+            today = _brt_today()
+            day_date = str(getattr(state, "soros_n2_day_date", "") or "")
+            hand = 2 if int(getattr(state, "soros_n2_hand", 1) or 1) >= 2 else 1
+            cycles = max(0, int(getattr(state, "soros_n2_cycles_today", 0) or 0))
+            step1_day = max(0, int(getattr(state, "soros_n2_step1_losses_today", 0) or 0))
+            step1_consec = max(0, int(getattr(state, "soros_n2_step1_consec", 0) or 0))
+            day_profit = float(getattr(state, "soros_n2_day_profit", 0.0) or 0.0)
+            daily_done = bool(getattr(state, "soros_n2_daily_done", False))
+            done_reason = str(getattr(state, "soros_n2_daily_done_reason", "") or "")
+            sw_cycles = max(1, int(getattr(state, "soros_n2_stop_win_cycles", 2) or 2))
+            sl_consec = max(1, int(getattr(state, "soros_n2_stop_loss_consec", 2) or 2))
+            sl_day = max(1, int(getattr(state, "soros_n2_stop_loss_day", 3) or 3))
+            sw_enabled = bool(getattr(state, "soros_n2_stop_win_enabled", True))
+            sl_enabled = bool(getattr(state, "soros_n2_stop_loss_enabled", True))
+            gale_on = bool(getattr(state, "soros_n2_gale_enabled", True))
+            gale_trigger = max(1, int(getattr(state, "soros_n2_gale_trigger_losses", 4) or 4))
+            gale_mult = max(1.0, float(getattr(state, "soros_n2_gale_multiplier", 2.0) or 2.0))
+            gale_max_level = max(2, int(getattr(state, "soros_n2_gale_max_level", 2) or 2))
+            gale_stop_on_elevated_loss = bool(
+                getattr(state, "soros_n2_gale_stop_on_elevated_loss", True)
+            ) and sl_enabled
+            gale_level = max(1, min(gale_max_level, int(getattr(state, "soros_n2_gale_level", 1) or 1)))
+            was_daily_done = bool(daily_done)
+            level_base = _soros_n2_level_base(
+                initial, gale_level=gale_level, gale_multiplier=gale_mult
+            )
+
+            # Virada de dia BRT: zera contadores e libera novo dia.
+            if day_date and day_date != today:
+                cycles = 0
+                step1_day = 0
+                step1_consec = 0
+                day_profit = 0.0
+                daily_done = False
+                done_reason = ""
+                hand = 1
+                gale_level = 1
+                level_base = initial
+                new_session_profit = 0.0
+            elif not day_date:
+                day_date = today
+            day_date = today
+
+            if daily_done:
+                # Já encerrou o dia: não muda stake/ciclos; mantém pausa.
+                new_stake = initial
+                gale_level = 1
+                desc = f"Soros N2: dia encerrado ({done_reason or 'stop'}). Aguarda 00:00 BRT."
+                management_stop_hit = True
+            else:
+                new_session_profit = _round_money(float(new_session_profit) + trade_profit)
+                day_profit = _round_money(day_profit + trade_profit)
+                lvl_tag = "SorosGale" if gale_level >= 2 else "base"
+
+                if res == "win":
+                    new_losses = 0
+                    new_wins += 1
+                    if hand == 1:
+                        # Passo 1 WIN → avança para mão de Soros (entrada + lucro).
+                        step1_consec = 0
+                        hand = 2
+                        new_soros_pending = True
+                        new_stake = _round_money(current + trade_profit)
+                        desc = (
+                            f"Soros N2 [{lvl_tag}]: Passo 1 WIN (+$ {trade_profit:.2f}). "
+                            f"Próxima = Passo 2 ($ {new_stake:.2f})"
+                        )
+                    else:
+                        # Passo 2 WIN → ciclo completo.
+                        cycles += 1
+                        hand = 1
+                        new_soros_pending = False
+                        recovered = gale_level >= 2
+                        if recovered:
+                            # Regra de ouro: após recuperar, volta IMEDIATAMENTE à mão base.
+                            gale_level = 1
+                            level_base = initial
+                            new_stake = initial
+                            step1_consec = 0
+                            sw_label = f"{cycles}/{sw_cycles}" if sw_enabled else str(cycles)
+                            desc = (
+                                f"Soros N2: CICLO SorosGale {sw_label} recuperado "
+                                f"(+$ {trade_profit:.2f}, dia $ {day_profit:.2f}). "
+                                f"Volta à mão base $ {initial:.2f}"
+                            )
+                        else:
+                            new_stake = initial
+                            step1_consec = 0
+                            sw_label = f"{cycles}/{sw_cycles}" if sw_enabled else str(cycles)
+                            desc = (
+                                f"Soros N2: CICLO {sw_label} concluído "
+                                f"(+$ {trade_profit:.2f}). Volta ao Passo 1 ($ {initial:.2f})"
+                            )
+                        if sw_enabled and cycles >= sw_cycles:
+                            daily_done = True
+                            done_reason = f"Stop Win: {cycles} ciclo(s) completo(s)"
+                            desc = (
+                                f"Soros N2: {done_reason}. "
+                                f"Lucro do dia $ {day_profit:.2f}. Para até 00:00 BRT."
+                            )
+                else:
+                    new_wins = 0
+                    new_losses += 1
+                    new_soros_pending = False
+                    if gale_on and gale_level >= 2:
+                        # Loss em qualquer mão do nível elevado.
+                        hand = 1
+                        new_soros_pending = False
+                        if gale_level < gale_max_level:
+                            # Ainda há nível acima: sobe (ex.: Nv2 → Nv3 se máx=3).
+                            gale_level = int(gale_level) + 1
+                            level_base = _soros_n2_level_base(
+                                initial, gale_level=gale_level, gale_multiplier=gale_mult
+                            )
+                            new_stake = level_base
+                            desc = (
+                                f"Soros N2: LOSS no nível elevado — sobe para Nv{gale_level}/"
+                                f"{gale_max_level} ($ {level_base:.2f}). "
+                                f"Saldo dia $ {day_profit:.2f}"
+                            )
+                        elif gale_stop_on_elevated_loss:
+                            daily_done = True
+                            done_reason = (
+                                f"Stop Loss SorosGale: loss no Nv{gale_level} "
+                                f"(mão $ {level_base:.2f}, saldo dia $ {day_profit:.2f})"
+                            )
+                            gale_level = 1
+                            new_stake = initial
+                            desc = f"Soros N2: {done_reason}. Para até 00:00 BRT."
+                        else:
+                            # Configurado para NÃO encerrar: volta à mão base e segue.
+                            gale_level = 1
+                            level_base = initial
+                            new_stake = initial
+                            desc = (
+                                f"Soros N2: LOSS no nível elevado (máx Nv{gale_max_level}) — "
+                                f"volta à mão base $ {initial:.2f} (sem encerrar o dia). "
+                                f"Saldo dia $ {day_profit:.2f}"
+                            )
+                    elif hand == 1:
+                        # Loss no Passo 1 (nível base).
+                        step1_day += 1
+                        step1_consec += 1
+                        hand = 1
+                        if gale_on and step1_day >= gale_trigger:
+                            gale_level = 2
+                            level_base = _soros_n2_level_base(
+                                initial, gale_level=2, gale_multiplier=gale_mult
+                            )
+                            new_stake = level_base
+                            step1_consec = 0
+                            desc = (
+                                f"Soros N2: {step1_day} losses Passo1 — ativa SorosGale "
+                                f"(mão elevada $ {level_base:.2f}). Saldo dia $ {day_profit:.2f}"
+                            )
+                        elif not gale_on:
+                            new_stake = initial
+                            desc = (
+                                f"Soros N2: Passo 1 LOSS ({step1_consec} seguidos / "
+                                f"{step1_day} no dia). Mantém $ {initial:.2f}"
+                            )
+                            if sl_enabled:
+                                if step1_consec >= sl_consec:
+                                    daily_done = True
+                                    done_reason = (
+                                        f"Stop Loss: {step1_consec} losses seguidos no Passo 1"
+                                    )
+                                elif step1_day >= sl_day:
+                                    daily_done = True
+                                    done_reason = (
+                                        f"Stop Loss: {step1_day} losses no Passo 1 no dia"
+                                    )
+                            if daily_done:
+                                desc = (
+                                    f"Soros N2: {done_reason}. "
+                                    f"Saldo do dia $ {day_profit:.2f}. Para até 00:00 BRT."
+                                )
+                        else:
+                            new_stake = initial
+                            desc = (
+                                f"Soros N2: Passo 1 LOSS ({step1_day}/{gale_trigger} p/ SorosGale). "
+                                f"Mantém $ {initial:.2f}. Saldo dia $ {day_profit:.2f}"
+                            )
+                    else:
+                        # Loss no Passo 2 (nível base): prejuízo real ≈ mão base; reinicia ciclo.
+                        hand = 1
+                        new_stake = initial
+                        desc = (
+                            f"Soros N2: Passo 2 LOSS (prejuízo real ≈ $ {level_base:.2f}). "
+                            f"Reinicia Passo 1 ($ {initial:.2f})"
+                        )
+
+            just_hit_soros_n2_stop = bool(daily_done and not was_daily_done)
+            if daily_done:
+                management_stop_hit = True
+                new_stake = initial
+                hand = 1
+                gale_level = 1
+                new_soros_pending = False
+
+            soros_n2_kv_extra = {
+                "soros_n2_hand": int(hand),
+                "soros_n2_cycles_today": int(cycles),
+                "soros_n2_step1_losses_today": int(step1_day),
+                "soros_n2_step1_consec": int(step1_consec),
+                "soros_n2_day_date": day_date,
+                "soros_n2_day_profit": float(day_profit),
+                "soros_n2_daily_done": bool(daily_done),
+                "soros_n2_daily_done_reason": done_reason,
+                "soros_n2_auto_resume_pending": bool(daily_done),
+                "soros_n2_stop_win_cycles": int(sw_cycles),
+                "soros_n2_stop_loss_consec": int(sl_consec),
+                "soros_n2_stop_loss_day": int(sl_day),
+                "soros_n2_stop_win_enabled": bool(sw_enabled),
+                "soros_n2_stop_loss_enabled": bool(sl_enabled),
+                "soros_n2_gale_enabled": bool(gale_on),
+                "soros_n2_gale_trigger_losses": int(gale_trigger),
+                "soros_n2_gale_multiplier": float(gale_mult),
+                "soros_n2_gale_level": int(gale_level),
+                "soros_n2_gale_max_level": int(gale_max_level),
+                "soros_n2_gale_stop_on_elevated_loss": bool(
+                    getattr(state, "soros_n2_gale_stop_on_elevated_loss", True)
+                ),
+            }
+
+        elif strategy_mode == "meta_dias":
             trade_profit = _round_money(current * payout_rate) if res == "win" else (-current)
             today = datetime.datetime.now().strftime("%Y-%m-%d")
             bank_initial = max(0.01, float(getattr(state, "meta_bank_initial", initial) or initial))
@@ -10866,6 +11523,97 @@ def _update_strategy_after_result(
             new_rec_step = 0
             new_loss_sum = 0.0
             new_session_profit += trade_profit
+        elif strategy_mode == "signal_recovery":
+            # Gale de recuperação no PRÓXIMO sinal (não reentra na hora).
+            # LOSS: acumula prejuízo; próximo = (prejuízo + entrada_inicial) / payout (+ bônus %).
+            # WIN: zera prejuízo e volta à mão normal. Lucro alvo no WIN = valor da entrada inicial.
+            trade_profit = _round_money(current * payout_rate) if res == "win" else (-current)
+            bonus_money = _signal_recovery_bonus_amount(state)
+            bonus_pct = _signal_recovery_bonus_percent(state)
+            if res == "win":
+                new_losses = 0
+                new_wins += 1
+                new_loss_sum = 0.0
+                new_stake = _signal_recovery_next_stake(
+                    initial,
+                    0.0,
+                    payout_rate=payout_rate,
+                    bonus_percent=bonus_pct,
+                    bonus_money=bonus_money,
+                )
+                desc = (
+                    "Recuperação (próximo sinal): WIN. "
+                    f"Prejuízo zerado. Próxima mão normal $ {new_stake:.2f}"
+                )
+            else:
+                new_wins = 0
+                new_losses += 1
+                new_loss_sum = _round_money(float(new_loss_sum) + float(current))
+                new_stake = _signal_recovery_next_stake(
+                    initial,
+                    new_loss_sum,
+                    payout_rate=payout_rate,
+                    bonus_percent=bonus_pct,
+                    bonus_money=bonus_money,
+                )
+                desc = (
+                    f"Recuperação (próximo sinal): LOSS. Prejuízo acumulado $ {new_loss_sum:.2f}. "
+                    f"Próximo = (prejuízo + entrada $ {initial:.2f}) / payout"
+                    + (f" + {bonus_pct:.0f}%" if bonus_pct > 0 else "")
+                    + (f" + $ {bonus_money:.2f}" if bonus_money > 0 else "")
+                    + f" = $ {new_stake:.2f} (lucro alvo $ {initial:.2f})"
+                )
+            new_soros_pending = False
+            new_recovery = False
+            new_rec_step = 0
+            new_session_profit += trade_profit
+            send_signal_recovery_whatsapp = True
+            signal_recovery_wa_payload = {
+                "result": res,
+                "stake_used": float(current),
+                "trade_profit": float(trade_profit),
+                "session_profit": float(new_session_profit),
+                "loss_to_recover": float(new_loss_sum),
+                "bonus": float(bonus_pct),
+                "initial_stake": float(initial),
+                "next_stake": float(new_stake),
+                "description": desc,
+            }
+        elif strategy_mode == "fixed_hand":
+            trade_profit = _round_money(current * payout_rate) if res == "win" else (-current)
+            new_stake = _round_money(initial)
+            new_soros_pending = False
+            new_recovery = False
+            new_rec_step = 0
+            if res == "win":
+                new_losses = 0
+                new_wins += 1
+                new_loss_sum = 0.0
+                if is_gale:
+                    desc = (
+                        "Mão fixa: WIN no Gale 1. "
+                        f"Próxima entrada = mão base $ {new_stake:.2f}"
+                    )
+                else:
+                    desc = f"Mão fixa: WIN. Próxima entrada = mão base $ {new_stake:.2f}"
+            else:
+                new_wins = 0
+                new_losses += 1
+                if is_gale:
+                    desc = (
+                        "Mão fixa: LOSS no Gale 1. "
+                        f"Próxima entrada = mão base $ {new_stake:.2f}"
+                    )
+                elif gale1_enabled:
+                    gale_preview = _gale1_stake_from_loss(current, gale1_bonus_percent)
+                    desc = (
+                        "Mão fixa: LOSS. "
+                        f"Reentrada Gale 1 = $ {gale_preview:.2f}; "
+                        f"depois volta à mão base $ {new_stake:.2f}"
+                    )
+                else:
+                    desc = f"Mão fixa: LOSS. Próxima entrada = mão base $ {new_stake:.2f}"
+            new_session_profit += trade_profit
         elif soros_gale_enabled:
             trade_profit = _round_money(current * payout_rate) if res == "win" else (-current)
             next_level = soros_gale_level
@@ -11057,6 +11805,9 @@ def _update_strategy_after_result(
                 stop_target_hit = True
             elif bool(meta_kv_extra.get("meta_daily_done")):
                 stop_target_hit = True
+        elif strategy_mode == "soros_n2":
+            if bool(soros_n2_kv_extra.get("soros_n2_daily_done")):
+                stop_target_hit = True
         elif state.stop_win_target is not None and new_session_profit >= float(state.stop_win_target):
             stop_target_hit = True
             desc = f"Meta de WIN atingida ($ {new_session_profit:.2f})! Robo pausado para novas entradas."
@@ -11089,6 +11840,8 @@ def _update_strategy_after_result(
             kv.update(meta_kv_extra)
         else:
             just_hit_meta_stop = False
+        if soros_n2_kv_extra:
+            kv.update(soros_n2_kv_extra)
         
         # Usa o editor para salvar no TOML
         editor = ConfigTomlEditor(_runtime_config_path())
@@ -11116,10 +11869,27 @@ def _update_strategy_after_result(
                 _send_meta_dias_whatsapp_update(**meta_wa_payload)
             except Exception as exc:
                 logger.error("WhatsApp Meta Dias: falha ao enviar: %s", exc)
+        elif send_signal_recovery_whatsapp and signal_recovery_wa_payload:
+            try:
+                _send_signal_recovery_whatsapp_update(
+                    disabled_after=bool(should_disable or stop_target_hit),
+                    **signal_recovery_wa_payload,
+                )
+            except Exception as exc:
+                logger.error("WhatsApp Recuperacao: falha ao enviar: %s", exc)
 
         if just_hit_meta_stop:
             logger.warning(
                 "META EM DIAS: meta atingida — desligando estratégia e solicitando parada do websocket/robô."
+            )
+            try:
+                request_emergency_stop()
+            except Exception:
+                pass
+
+        if just_hit_soros_n2_stop:
+            logger.warning(
+                "SOROS N2: Stop Win/Loss do dia — desligando até 00:00 BRT e solicitando parada do robô."
             )
             try:
                 request_emergency_stop()
@@ -11170,7 +11940,16 @@ def _reset_strategy_after_unknown() -> None:
                 else (
                     f"Resultado nao confirmado. Soros 100% voltou para a mão base atual de $ {soros100_base:.2f}."
                     if strategy_mode == "soros_100"
-                    else "Resultado nao confirmado. Proxima entrada volta ao valor original ate sair um resultado valido."
+                    else (
+                        "Resultado nao confirmado. Recuperação (próximo sinal) zerou o prejuízo "
+                        f"e voltou à mão normal $ {initial:.2f}."
+                        if strategy_mode == "signal_recovery"
+                        else (
+                            f"Resultado nao confirmado. Soros N2 voltou ao Passo 1 ($ {initial:.2f})."
+                            if strategy_mode == "soros_n2"
+                            else "Resultado nao confirmado. Proxima entrada volta ao valor original ate sair um resultado valido."
+                        )
+                    )
                 )
             ),
             "soros_gale_current_level": 1,
@@ -11181,6 +11960,11 @@ def _reset_strategy_after_unknown() -> None:
         }
         if strategy_mode == "soros_100":
             kv["current_stake"] = float(soros100_base)
+        if strategy_mode == "soros_n2":
+            kv["soros_n2_hand"] = 1
+            kv["soros_pending"] = False
+            kv["soros_n2_gale_level"] = 1
+            kv["current_stake"] = float(initial)
 
         editor = ConfigTomlEditor(_runtime_config_path())
         editor.save_strategy_state_kv(kv)

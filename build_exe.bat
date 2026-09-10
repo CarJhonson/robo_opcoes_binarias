@@ -20,32 +20,19 @@ if exist "requirements.txt" (
 )
 if errorlevel 1 goto :fail
 
+echo [build] Installing iqoptionapi (no-deps; evita conflito com websocket-client)...
+"%PYTHON_EXE%" -m pip install --no-deps "git+https://github.com/iqoptionapi/iqoptionapi.git"
+if errorlevel 1 goto :fail
+"%PYTHON_EXE%" -c "from iqoptionapi.stable_api import IQ_Option; print('[build] iqoptionapi OK')"
+if errorlevel 1 goto :fail
+
 echo [build] Cleaning previous artifacts...
 if exist "build\%NAME%" rd /s /q "build\%NAME%"
 if exist "dist\%NAME%" rd /s /q "dist\%NAME%"
 if exist "dist\%NAME%.exe" del /f /q "dist\%NAME%.exe"
 
-echo [build] Running PyInstaller (onefile)...
-"%PYTHON_EXE%" -m PyInstaller --noconfirm --clean --windowed --onefile --name "%NAME%" ^
-  --icon "assets\robo_opcoes_binarias.ico" ^
-  --hidden-import websocket ^
-  --hidden-import pysher ^
-  --hidden-import mss ^
-  --hidden-import numpy ^
-  --hidden-import cv2 ^
-  --hidden-import pytesseract ^
-  --hidden-import requests ^
-  --hidden-import certifi ^
-  --hidden-import PySide6.QtCore ^
-  --hidden-import PySide6.QtGui ^
-  --hidden-import PySide6.QtWidgets ^
-  --collect-data certifi ^
-  --exclude-module PySide6.QtWebEngineCore ^
-  --exclude-module PySide6.QtWebEngineWidgets ^
-  --exclude-module PySide6.QtWebEngineQuick ^
-  --exclude-module PySide6.QtWebView ^
-  --add-data "config.toml;." ^
-  app_entry.py
+echo [build] Running PyInstaller (onefile via RoboOBManager.spec)...
+"%PYTHON_EXE%" -m PyInstaller --noconfirm --clean "RoboOBManager.spec"
 if errorlevel 1 goto :fail
 
 echo [build] Done. Output file: dist\%NAME%.exe

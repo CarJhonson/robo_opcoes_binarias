@@ -1,8 +1,36 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 datas = [('config.toml', '.')]
 datas += collect_data_files('certifi')
+
+hiddenimports = [
+    'websocket',
+    'pysher',
+    'mss',
+    'numpy',
+    'cv2',
+    'pytesseract',
+    'requests',
+    'certifi',
+    'PySide6.QtCore',
+    'PySide6.QtGui',
+    'PySide6.QtWidgets',
+    'iqoptionapi',
+    'iqoptionapi.stable_api',
+    'iqoptionapi.api',
+    'iqoptionapi.constants',
+    'iqoptionapi.ws',
+    'iqoptionapi.http',
+    'robo_opcoes_binarias.iqoptionapi_compat',
+    'robo_opcoes_binarias.iq_api_broker',
+    'robo_opcoes_binarias.iq_chart_analyzer',
+    'robo_opcoes_binarias.bollinger_engine',
+]
+try:
+    hiddenimports += collect_submodules('iqoptionapi')
+except Exception:
+    pass
 
 
 a = Analysis(
@@ -10,7 +38,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=datas,
-    hiddenimports=['websocket', 'pysher', 'mss', 'numpy', 'cv2', 'pytesseract', 'requests', 'certifi', 'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets'],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

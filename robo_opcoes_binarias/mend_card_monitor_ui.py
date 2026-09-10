@@ -180,6 +180,34 @@ class MendCardMonitorWindow(QtWidgets.QMainWindow):
             "Antecedencia do EXECUTE: envia o sinal N segundos antes do horario/countdown normal.\n"
             "Ex.: 20 = execute 20s antes do que enviaria sem antecedencia."
         )
+        self._recovery_enabled = QtWidgets.QCheckBox("Recuperacao de loss (ajusta lote automaticamente)")
+        self._recovery_base_stake = QtWidgets.QDoubleSpinBox()
+        self._recovery_base_stake.setRange(0.01, 100000.0)
+        self._recovery_base_stake.setDecimals(2)
+        self._recovery_base_stake.setSingleStep(0.5)
+        self._recovery_base_stake.setValue(2.0)
+        self._recovery_payout = QtWidgets.QDoubleSpinBox()
+        self._recovery_payout.setRange(0.0, 0.99)
+        self._recovery_payout.setDecimals(2)
+        self._recovery_payout.setSingleStep(0.01)
+        self._recovery_payout.setValue(0.0)
+        self._recovery_payout.setToolTip("0 = usa payout global do config.toml")
+        self._recovery_target_profit = QtWidgets.QDoubleSpinBox()
+        self._recovery_target_profit.setRange(0.0, 100000.0)
+        self._recovery_target_profit.setDecimals(2)
+        self._recovery_target_profit.setSingleStep(0.5)
+        self._recovery_target_profit.setValue(0.0)
+        self._recovery_target_profit.setToolTip(
+            "Lucro alvo da operacao atual (alem de cobrir o prejuizo). 0 = base * payout."
+        )
+        self._recovery_max_stake = QtWidgets.QDoubleSpinBox()
+        self._recovery_max_stake.setRange(0.01, 1000000.0)
+        self._recovery_max_stake.setDecimals(2)
+        self._recovery_max_stake.setSingleStep(10.0)
+        self._recovery_max_stake.setValue(500.0)
+        self._recovery_loss_label = QtWidgets.QLabel("Prejuizo a recuperar: $ 0.00")
+        self._recovery_loss_label.setStyleSheet("font-weight: bold; color: #c62828;")
+        self._btn_recovery_reset = QtWidgets.QPushButton("Zerar prejuizo acumulado")
         self._dry_run = QtWidgets.QCheckBox("Nao enviar para o painel (dry run)")
         self._beep_enabled = QtWidgets.QCheckBox("Apitar ao detectar sinal")
         self._beep_enabled.setChecked(True)
@@ -219,6 +247,32 @@ class MendCardMonitorWindow(QtWidgets.QMainWindow):
         poll_row.addWidget(self._btn_test)
         form.addRow("Intervalos", poll_row)
 
+        recovery_row1 = QtWidgets.QHBoxLayout()
+        recovery_row1.addWidget(self._recovery_enabled)
+        recovery_row1.addStretch(1)
+        recovery_row1.addWidget(self._recovery_loss_label)
+        recovery_row1.addWidget(self._btn_recovery_reset)
+        form.addRow("Recuperacao", recovery_row1)
+
+        recovery_row2 = QtWidgets.QHBoxLayout()
+        recovery_row2.addWidget(QtWidgets.QLabel("Mao base $"))
+        recovery_row2.addWidget(self._recovery_base_stake)
+        recovery_row2.addWidget(QtWidgets.QLabel("Payout"))
+        recovery_row2.addWidget(self._recovery_payout)
+        recovery_row2.addWidget(QtWidgets.QLabel("Alvo op. $"))
+        recovery_row2.addWidget(self._recovery_target_profit)
+        recovery_row2.addWidget(QtWidgets.QLabel("Max $"))
+        recovery_row2.addWidget(self._recovery_max_stake)
+        form.addRow("", recovery_row2)
+
+        recovery_tip = QtWidgets.QLabel(
+            "A cada LOSS soma o valor perdido. No proximo sinal calcula: "
+            "lote = (prejuizo + lucro alvo) / payout. WIN zera o prejuizo."
+        )
+        recovery_tip.setWordWrap(True)
+        recovery_tip.setStyleSheet("color: #666;")
+        form.addRow("", recovery_tip)
+
         form.addRow("", self._dry_run)
         form.addRow("", self._beep_enabled)
 
@@ -257,6 +311,7 @@ class MendCardMonitorWindow(QtWidgets.QMainWindow):
         self._btn_stop.clicked.connect(self._stop_worker)
         self._btn_test.clicked.connect(self._test_capture)
         self._execute_advance.valueChanged.connect(self._on_execute_advance_changed)
+        self._btn_recovery_reset.clicked.connect(self._reset_recovery_loss)
         self._load_settings()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
@@ -327,6 +382,46 @@ class MendCardMonitorWindow(QtWidgets.QMainWindow):
         if "execute_advance_seconds" in state:
             self._execute_advance.setValue(int(float(state.get("execute_advance_seconds") or 0.0)))
 
+        self._recovery_enabled.setChecked(bool(gui.get("mend_recovery_enabled", False)))
+        self._recovery_base_stake.setValue(float(gui.get("mend_recovery_base_stake") or 2.0))
+        self._recovery_payout.setValue(float(gui.get("mend_recovery_payout_rate") or 0.0))
+        self._recovery_target_profit.setValue(float(gui.get("mend_recovery_target_profit") or 0.0))
+        self._recovery_max_stake.setValue(float(gui.get("mend_recovery_max_stake") or 500.0))
+        self._refresh_recovery_loss_label()
+
+    def _recovery_state_path(self) -> Path:
+        return self._config_path.parent / "mend_card_monitor_state.json"
+
+    def _refresh_recovery_loss_label(self) -> None:
+        loss = 0.0
+        try:
+            from .mend_card_monitor import MendCardMonitorStateStore
+
+            store = MendCardMonitorStateStore(self._recovery_state_path())
+            loss = float(store.get_recovery().loss_to_recover or 0.0)
+        except Exception:
+            loss = 0.0
+        self._recovery_loss_label.setText(f"Prejuizo a recuperar: $ {loss:.2f}")
+
+    def _reset_recovery_loss(self) -> None:
+        try:
+            from .mend_card_monitor import MendCardMonitorStateStore, MendRecoveryState
+
+            store = MendCardMonitorStateStore(self._recovery_state_path())
+            state = store.get_recovery()
+            store.set_recovery(
+                MendRecoveryState(
+                    loss_to_recover=0.0,
+                    last_stake=state.last_stake,
+                    last_result=state.last_result,
+                    ops_count=state.ops_count,
+                )
+            )
+            self._refresh_recovery_loss_label()
+            self._append_log("[ui] MEND recovery: prejuizo acumulado zerado.")
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Erro", f"Falha ao zerar prejuizo: {e}")
+
     def _load_json_state(self) -> dict[str, object]:
         try:
             return json.loads(self._settings_path.read_text(encoding="utf-8"))
@@ -373,9 +468,15 @@ class MendCardMonitorWindow(QtWidgets.QMainWindow):
                 "mend_card_source_name": str(self._source_name.text() or "mend-web").strip(),
                 "mend_card_cdp_url": str(self._cdp_url.text() or "http://127.0.0.1:9222").strip(),
                 "mend_card_site_url_match": str(self._site_url_match.text() or "mendindicador.com").strip(),
+                "mend_recovery_enabled": bool(self._recovery_enabled.isChecked()),
+                "mend_recovery_base_stake": float(self._recovery_base_stake.value()),
+                "mend_recovery_payout_rate": float(self._recovery_payout.value()),
+                "mend_recovery_target_profit": float(self._recovery_target_profit.value()),
+                "mend_recovery_max_stake": float(self._recovery_max_stake.value()),
             }
         )
         self._save_json_state()
+        self._refresh_recovery_loss_label()
         self._append_log("Configuracoes salvas.")
 
     def _collect_params(self) -> dict[str, object]:
@@ -525,6 +626,7 @@ class MendCardMonitorWindow(QtWidgets.QMainWindow):
         self._last_result_value.setText(f"{outcome} | {direction} | {symbol}")
         if self._beep_enabled.isChecked():
             self._beep()
+        self._refresh_recovery_loss_label()
 
     def _on_signal_detected(self, signal: dict, card: dict) -> None:
         symbol = str(signal.get("symbol") or card.get("symbol") or "").strip().upper()

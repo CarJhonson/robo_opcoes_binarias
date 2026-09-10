@@ -705,8 +705,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._f8_hotkey_registered = False
 
         self.setWindowTitle("Robô Opções Binárias - Manager")
-        self.resize(1100, 720)
-        self.setMinimumSize(820, 520)
+        self.resize(1280, 820)
+        self.setMinimumSize(1024, 680)
 
         self._tabs = QtWidgets.QTabWidget()
         self._tabs.setUsesScrollButtons(True)
@@ -714,12 +714,14 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._tabs.tabBar().setElideMode(QtCore.Qt.TextElideMode.ElideRight)
         self._tabs.setDocumentMode(True)
         self.setCentralWidget(self._tabs)
+        self._apply_manager_theme()
 
         self._build_tab_control()
         self._build_tab_levels()
         self._build_tab_mt5()
         self._build_tab_strategies()
         self._build_tab_meta_dias()
+        self._build_tab_soros_n2()
         self._build_tab_strategy_credentials()
         self._build_tab_config()
         self._build_tab_puma_config()
@@ -750,11 +752,15 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strategy_timer.timeout.connect(self._refresh_strategy_state)
         self._strategy_timer.start(5000)
 
-        # Meta em dias: religamento automático na virada do dia (se o processo já parou)
+        # Meta em dias / Soros N2: religamento automático na virada do dia (se o processo já parou)
         self._meta_resume_timer = QtCore.QTimer(self)
         self._meta_resume_timer.timeout.connect(self._tick_meta_dias_auto_resume)
         self._meta_resume_timer.start(30000)
         self._meta_auto_resume_inflight = False
+        self._soros_n2_resume_timer = QtCore.QTimer(self)
+        self._soros_n2_resume_timer.timeout.connect(self._tick_soros_n2_auto_resume)
+        self._soros_n2_resume_timer.start(30000)
+        self._soros_n2_auto_resume_inflight = False
 
         self._init_ctrl_hook()
         self._register_hotkey_f8()
@@ -788,132 +794,409 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             pass
         return super().nativeEvent(eventType, message)
 
-    def _build_tab_control(self) -> None:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
+    def _apply_manager_theme(self) -> None:
+        self.setStyleSheet(
+            """
+            QWidget {
+                background-color: #12151c;
+                color: #e6e9f0;
+                font-size: 13px;
+            }
+            QTabWidget::pane {
+                border: 1px solid #2a3040;
+                background: #151922;
+                top: -1px;
+            }
+            QTabBar::tab {
+                background: #1a1f2b;
+                color: #9aa3b5;
+                padding: 9px 14px;
+                margin-right: 2px;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                min-width: 72px;
+            }
+            QTabBar::tab:selected {
+                background: #222938;
+                color: #ffffff;
+                border-bottom: 2px solid #4c8dff;
+            }
+            QTabBar::tab:hover:!selected {
+                background: #1f2533;
+                color: #d7dce8;
+            }
+            QGroupBox {
+                background: #171c27;
+                border: 1px solid #2d3446;
+                border-radius: 10px;
+                margin-top: 14px;
+                padding: 16px 12px 12px 12px;
+                font-weight: 600;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 12px;
+                padding: 0 8px;
+                color: #8eb6ff;
+            }
+            QLabel#pageTitle {
+                font-size: 18px;
+                font-weight: 700;
+                color: #f2f5fb;
+                padding: 2px 0 6px 0;
+            }
+            QLabel#sectionHint, QLabel#infoCard {
+                color: #a7b0c2;
+                background: #1a2130;
+                border: 1px solid #2d3446;
+                border-radius: 8px;
+                padding: 10px 12px;
+            }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {
+                background: #0f131a;
+                color: #e6e9f0;
+                border: 1px solid #343c50;
+                border-radius: 6px;
+                padding: 6px 8px;
+                min-height: 30px;
+                selection-background-color: #3d6fd8;
+            }
+            QComboBox {
+                padding-right: 28px;
+            }
+            QComboBox::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 28px;
+                border: none;
+                border-left: 1px solid #343c50;
+                background: #1c2331;
+                border-top-right-radius: 6px;
+                border-bottom-right-radius: 6px;
+            }
+            QComboBox::down-arrow {
+                width: 0px;
+                height: 0px;
+                border-left: 5px solid transparent;
+                border-right: 5px solid transparent;
+                border-top: 7px solid #cfd6e6;
+                margin-right: 8px;
+            }
+            QComboBox QAbstractItemView {
+                background: #0f131a;
+                color: #e6e9f0;
+                border: 1px solid #343c50;
+                selection-background-color: #3d6fd8;
+                outline: 0;
+            }
+            QCheckBox {
+                spacing: 8px;
+                min-height: 26px;
+            }
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+            }
+            QPushButton {
+                background: #273145;
+                color: #eef2ff;
+                border: 1px solid #3a4660;
+                border-radius: 7px;
+                padding: 8px 12px;
+                min-height: 32px;
+            }
+            QPushButton:hover { background: #31405a; }
+            QPushButton:pressed { background: #1f2838; }
+            QScrollArea { border: none; background: transparent; }
+            QScrollBar:vertical {
+                background: #151922;
+                width: 10px;
+                margin: 0;
+            }
+            QScrollBar::handle:vertical {
+                background: #3a445c;
+                border-radius: 5px;
+                min-height: 28px;
+            }
+            QHeaderView::section {
+                background: #1c2331;
+                color: #cfd6e6;
+                padding: 6px;
+                border: none;
+            }
+            QTableWidget, QTableView, QListWidget {
+                background: #10141c;
+                gridline-color: #2a3040;
+                border: 1px solid #2a3040;
+                border-radius: 6px;
+            }
+            """
+        )
 
-        row1 = QtWidgets.QHBoxLayout()
-        row1.addWidget(QtWidgets.QLabel("API (preço via API):"))
-        self._btn_start_api = QtWidgets.QPushButton("Iniciar")
-        self._btn_start_api_dry = QtWidgets.QPushButton("Iniciar (Dry-run)")
-        row1.addWidget(self._btn_start_api)
-        row1.addWidget(self._btn_start_api_dry)
-        row1.addSpacing(16)
-        row1.addWidget(QtWidgets.QLabel("Delay troca ativo:"))
+    def _ui_tab_shell(self) -> tuple[QtWidgets.QWidget, QtWidgets.QVBoxLayout, QtWidgets.QVBoxLayout]:
+        """Página com área rolável + rodapé fixo (botões/status)."""
+        page = QtWidgets.QWidget()
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(10)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+        inner = QtWidgets.QWidget()
+        body = QtWidgets.QVBoxLayout(inner)
+        body.setContentsMargins(4, 4, 8, 4)
+        body.setSpacing(12)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+
+        footer = QtWidgets.QVBoxLayout()
+        footer.setSpacing(8)
+        outer.addLayout(footer)
+        return page, body, footer
+
+    def _ui_tab_page(self) -> tuple[QtWidgets.QWidget, QtWidgets.QVBoxLayout, QtWidgets.QVBoxLayout]:
+        """Página sem scroll interno — ideal para tabelas, logs e splitters."""
+        page = QtWidgets.QWidget()
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(10)
+        body = QtWidgets.QVBoxLayout()
+        body.setSpacing(12)
+        outer.addLayout(body, 1)
+        footer = QtWidgets.QVBoxLayout()
+        footer.setSpacing(8)
+        outer.addLayout(footer)
+        return page, body, footer
+
+    def _ui_header(self, text: str) -> QtWidgets.QLabel:
+        lab = QtWidgets.QLabel(text)
+        lab.setObjectName("pageTitle")
+        return lab
+
+    def _ui_hint(self, text: str) -> QtWidgets.QLabel:
+        lab = QtWidgets.QLabel(text)
+        lab.setObjectName("sectionHint")
+        lab.setWordWrap(True)
+        return lab
+
+    def _ui_group(self, title: str) -> tuple[QtWidgets.QGroupBox, QtWidgets.QFormLayout]:
+        box = QtWidgets.QGroupBox(title)
+        form = QtWidgets.QFormLayout(box)
+        form.setLabelAlignment(
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+        form.setFormAlignment(
+            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop
+        )
+        form.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
+        )
+        form.setRowWrapPolicy(QtWidgets.QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(12)
+        form.setContentsMargins(12, 20, 12, 12)
+        return box, form
+
+    def _ui_action_button(self, text: str, bg: str) -> QtWidgets.QPushButton:
+        btn = QtWidgets.QPushButton(text)
+        btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        btn.setStyleSheet(
+            f"background-color: {bg}; color: white; font-weight: bold; padding: 10px 14px; border: none; border-radius: 8px;"
+        )
+        return btn
+
+    def _configure_searchable_combo(self, combo: QtWidgets.QComboBox) -> None:
+        """Torna o QComboBox pesquisável (digite para filtrar) e com popup usável."""
+        try:
+            combo.setEditable(True)
+            combo.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+            combo.setMaxVisibleItems(18)
+            items = [combo.itemText(i) for i in range(combo.count())]
+            model = QtCore.QStringListModel(items, combo)
+            completer = QtWidgets.QCompleter(model, combo)
+            completer.setCaseSensitivity(QtCore.Qt.CaseSensitivity.CaseInsensitive)
+            completer.setFilterMode(QtCore.Qt.MatchFlag.MatchContains)
+            completer.setCompletionMode(QtWidgets.QCompleter.CompletionMode.PopupCompletion)
+            try:
+                popup = completer.popup()
+                if popup is not None:
+                    popup.setStyleSheet(
+                        "background:#0f131a; color:#e6e9f0; selection-background-color:#3d6fd8;"
+                    )
+            except Exception:
+                pass
+            combo.setCompleter(completer)
+            combo._robo_completer = completer  # type: ignore[attr-defined]
+            combo._robo_completer_model = model  # type: ignore[attr-defined]
+        except Exception as e:
+            logger.debug("Falha ao configurar combo pesquisável: %s", e)
+
+    def _fill_searchable_combo(
+        self,
+        combo: QtWidgets.QComboBox,
+        items: list[str],
+        *,
+        preferred: str = "",
+    ) -> None:
+        preferred_n = str(preferred or "").strip()
+        combo.blockSignals(True)
+        combo.clear()
+        for it in items:
+            combo.addItem(it)
+        if preferred_n and preferred_n in items:
+            combo.setCurrentIndex(combo.findText(preferred_n))
+        elif items:
+            otc_idx = next((i for i, s in enumerate(items) if "OTC" in s.upper()), 0)
+            combo.setCurrentIndex(otc_idx)
+        elif preferred_n:
+            combo.addItem(preferred_n)
+            combo.setCurrentText(preferred_n)
+        combo.blockSignals(False)
+        self._configure_searchable_combo(combo)
+
+    def _open_iq_test_symbol_list(self) -> None:
+        try:
+            n = int(self._iq_test_symbol.count())
+            self._append_ui_log(f"[iq-api-teste] abrindo lista ({n} itens)…")
+            self._iq_test_symbol.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
+            self._iq_test_symbol.showPopup()
+        except Exception as e:
+            self._append_ui_log(f"[iq-api-teste] não foi possível abrir a lista: {e}")
+
+    def _build_tab_control(self) -> None:
+        w, body, footer = self._ui_tab_shell()
+        body.addWidget(self._ui_header("Controle do robô"))
+        body.addWidget(
+            self._ui_hint(
+                "Inicie os modos (API, visão, mosaico…), gerencie credenciais do painel "
+                "e use PARAR no rodapé. Role a página — os comandos críticos ficam fixos."
+            )
+        )
+
+        g_api, form = self._ui_group("1. Modo API (preço)")
+        row = QtWidgets.QHBoxLayout()
+        self._btn_start_api = self._ui_action_button("Iniciar", "#1976d2")
+        self._btn_start_api_dry = self._ui_action_button("Dry-run", "#42a5f5")
+        row.addWidget(self._btn_start_api)
+        row.addWidget(self._btn_start_api_dry)
+        row.addStretch(1)
+        form.addRow("Ações:", row)
+
         self._api_asset_step_delay = QtWidgets.QDoubleSpinBox()
         self._api_asset_step_delay.setRange(0.0, 10.0)
         self._api_asset_step_delay.setDecimals(3)
         self._api_asset_step_delay.setSingleStep(0.050)
         self._api_asset_step_delay.setSuffix(" s")
-        row1.addWidget(self._api_asset_step_delay)
-        row1.addWidget(QtWidgets.QLabel("Após abrir:"))
+        form.addRow("Delay troca ativo:", self._api_asset_step_delay)
+
         self._api_asset_after_open_delay = QtWidgets.QDoubleSpinBox()
         self._api_asset_after_open_delay.setRange(0.0, 10.0)
         self._api_asset_after_open_delay.setDecimals(3)
         self._api_asset_after_open_delay.setSingleStep(0.050)
         self._api_asset_after_open_delay.setSuffix(" s")
-        row1.addWidget(self._api_asset_after_open_delay)
-        self._btn_save_api_delays = QtWidgets.QPushButton("Salvar delay API")
-        row1.addWidget(self._btn_save_api_delays)
-        row1.addSpacing(16)
-        row1.addWidget(QtWidgets.QLabel("Visão (1 tela):"))
-        self._btn_start_gui = QtWidgets.QPushButton("Iniciar")
-        self._btn_start_gui_dry = QtWidgets.QPushButton("Iniciar (Dry-run)")
+        form.addRow("Após abrir:", self._api_asset_after_open_delay)
+
+        self._btn_save_api_delays = self._ui_action_button("Salvar delay API", "#455a64")
+        form.addRow("", self._btn_save_api_delays)
+        body.addWidget(g_api)
+
+        g_vision, form = self._ui_group("2. Modos visão / mosaico")
+        row = QtWidgets.QHBoxLayout()
+        self._btn_start_gui = self._ui_action_button("Iniciar", "#1976d2")
+        self._btn_start_gui_dry = self._ui_action_button("Dry-run", "#42a5f5")
         self._chk_gui_no_alerts = QtWidgets.QCheckBox("Ignorar alertas")
         self._chk_gui_no_alerts.setChecked(True)
-        row1.addWidget(self._btn_start_gui)
-        row1.addWidget(self._btn_start_gui_dry)
-        row1.addWidget(self._chk_gui_no_alerts)
-        row1.addStretch(1)
-        lay.addLayout(row1)
+        row.addWidget(self._btn_start_gui)
+        row.addWidget(self._btn_start_gui_dry)
+        row.addWidget(self._chk_gui_no_alerts)
+        row.addStretch(1)
+        form.addRow("Visão (1 tela):", row)
 
-        row2 = QtWidgets.QHBoxLayout()
-        row2.addWidget(QtWidgets.QLabel("Mosaico 4 telas:"))
-        self._btn_start_grid = QtWidgets.QPushButton("Iniciar")
-        self._btn_start_grid_dry = QtWidgets.QPushButton("Iniciar (Dry-run)")
-        self._chk_grid_auto_adjust = QtWidgets.QCheckBox("Auto-ajustar linhas (pode clicar)")
+        row = QtWidgets.QHBoxLayout()
+        self._btn_start_grid = self._ui_action_button("Iniciar", "#1976d2")
+        self._btn_start_grid_dry = self._ui_action_button("Dry-run", "#42a5f5")
+        self._chk_grid_auto_adjust = QtWidgets.QCheckBox("Auto-ajustar linhas")
         self._chk_grid_auto_adjust.setChecked(False)
-        row2.addWidget(self._btn_start_grid)
-        row2.addWidget(self._btn_start_grid_dry)
-        row2.addWidget(self._chk_grid_auto_adjust)
-        row2.addSpacing(16)
-        row2.addWidget(QtWidgets.QLabel("Multi ROIs:"))
-        self._btn_start_multi = QtWidgets.QPushButton("Iniciar")
-        self._btn_start_multi_dry = QtWidgets.QPushButton("Iniciar (Dry-run)")
-        row2.addWidget(self._btn_start_multi)
-        row2.addWidget(self._btn_start_multi_dry)
-        row2.addStretch(1)
-        lay.addLayout(row2)
+        row.addWidget(self._btn_start_grid)
+        row.addWidget(self._btn_start_grid_dry)
+        row.addWidget(self._chk_grid_auto_adjust)
+        row.addStretch(1)
+        form.addRow("Mosaico 4 telas:", row)
 
-        row3 = QtWidgets.QHBoxLayout()
-        row3.addWidget(QtWidgets.QLabel("Teste IQ:"))
-        self._btn_test_open_assets = QtWidgets.QPushButton("Abrir ativos (níveis)")
-        self._btn_test_open_assets_dry = QtWidgets.QPushButton("Abrir ativos (Dry-run)")
-        row3.addWidget(self._btn_test_open_assets)
-        row3.addWidget(self._btn_test_open_assets_dry)
-        row3.addSpacing(16)
+        row = QtWidgets.QHBoxLayout()
+        self._btn_start_multi = self._ui_action_button("Iniciar", "#1976d2")
+        self._btn_start_multi_dry = self._ui_action_button("Dry-run", "#42a5f5")
+        row.addWidget(self._btn_start_multi)
+        row.addWidget(self._btn_start_multi_dry)
+        row.addStretch(1)
+        form.addRow("Multi ROIs:", row)
+
+        row = QtWidgets.QHBoxLayout()
+        self._btn_test_open_assets = self._ui_action_button("Abrir ativos", "#6a1b9a")
+        self._btn_test_open_assets_dry = self._ui_action_button("Dry-run", "#8e24aa")
+        row.addWidget(self._btn_test_open_assets)
+        row.addWidget(self._btn_test_open_assets_dry)
+        row.addStretch(1)
+        form.addRow("Teste IQ (níveis):", row)
+        body.addWidget(g_vision)
+
+        g_opt, form = self._ui_group("3. Preferências gerais")
         self._chk_sound = QtWidgets.QCheckBox("Som ao tocar")
         self._chk_sound.setChecked(True)
+        form.addRow(self._chk_sound)
         self._chk_minimize_on_start = QtWidgets.QCheckBox("Minimizar manager ao iniciar")
         self._chk_minimize_on_start.setChecked(True)
+        form.addRow(self._chk_minimize_on_start)
+        row = QtWidgets.QHBoxLayout()
         self._btn_sound_test = QtWidgets.QPushButton("Testar som")
-        row3.addWidget(self._chk_sound)
-        row3.addWidget(self._chk_minimize_on_start)
-        row3.addWidget(self._btn_sound_test)
-        row3.addSpacing(16)
         self._btn_reset_levels = QtWidgets.QPushButton("Reset níveis")
-        self._btn_restart_iq = QtWidgets.QPushButton("Reiniciar IQ Option")
-        self._btn_restart_iq.setStyleSheet("background-color: #4a148c; color: white; font-weight: bold;")
-        self._btn_export_config = QtWidgets.QPushButton("Exportar Config")
-        self._btn_import_config = QtWidgets.QPushButton("Importar Config")
-        self._btn_export_config.setStyleSheet("background-color: #1b5e20; color: white; font-weight: bold;")
-        self._btn_import_config.setStyleSheet("background-color: #b71c1c; color: white; font-weight: bold;")
-        
-        row3.addWidget(self._btn_reset_levels)
-        row3.addWidget(self._btn_restart_iq)
-        row3.addWidget(self._btn_export_config)
-        row3.addWidget(self._btn_import_config)
-        row3.addStretch(1)
-        lay.addLayout(row3)
+        self._btn_restart_iq = self._ui_action_button("Reiniciar IQ Option", "#6a1b9a")
+        row.addWidget(self._btn_sound_test)
+        row.addWidget(self._btn_reset_levels)
+        row.addWidget(self._btn_restart_iq)
+        row.addStretch(1)
+        form.addRow("Ações rápidas:", row)
 
-        # Nova linha exclusiva para Credenciais para evitar cortes nos campos
-        row_env = QtWidgets.QHBoxLayout()
-        row_env.addWidget(QtWidgets.QLabel("Credenciais:"))
-        
+        row = QtWidgets.QHBoxLayout()
+        self._btn_export_config = self._ui_action_button("Exportar Config", "#2e7d32")
+        self._btn_import_config = self._ui_action_button("Importar Config", "#c62828")
+        row.addWidget(self._btn_export_config)
+        row.addWidget(self._btn_import_config)
+        row.addStretch(1)
+        form.addRow("Backup:", row)
+        body.addWidget(g_opt)
+
+        g_cred, form = self._ui_group("4. Painel / licença")
         self._env_panel_key = QtWidgets.QLineEdit()
         self._env_panel_key.setPlaceholderText("API Key Painel")
         self._env_panel_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self._env_panel_key.setMinimumWidth(300)
-        
-        self._btn_env_save = QtWidgets.QPushButton("Salvar API Key Painel (.env)")
-        self._btn_env_save.setStyleSheet("background-color: #388E3C; color: white; font-weight: bold;")
-        
-        row_env.addWidget(self._env_panel_key, 1)
-        row_env.addWidget(self._btn_env_save)
-        
-        row_env.addSpacing(20)
-        self._btn_stop = QtWidgets.QPushButton("PARAR ROBÔ")
-        self._btn_stop.setStyleSheet("background-color: #D32F2F; color: white; font-weight: bold; padding: 5px 15px;")
-        row_env.addWidget(self._btn_stop)
-        
-        row_env.addStretch(1)
-        lay.addLayout(row_env)
+        key_row = QtWidgets.QHBoxLayout()
+        key_row.addWidget(self._env_panel_key, 1)
+        self._btn_env_save = self._ui_action_button("Salvar API Key (.env)", "#2e7d32")
+        key_row.addWidget(self._btn_env_save)
+        form.addRow("API Key Painel:", key_row)
 
-        row_env2 = QtWidgets.QHBoxLayout()
-        row_env2.addWidget(QtWidgets.QLabel("Robot ID:"))
         self._panel_robot_id = QtWidgets.QLineEdit()
         self._panel_robot_id.setPlaceholderText("robot_id (licença)")
-        self._panel_robot_id.setMinimumWidth(240)
-        self._btn_panel_robot_id_save = QtWidgets.QPushButton("Salvar Robot ID")
-        self._btn_panel_robot_id_save.setStyleSheet("background-color: #1976D2; color: white; font-weight: bold;")
-        row_env2.addWidget(self._panel_robot_id, 1)
-        row_env2.addWidget(self._btn_panel_robot_id_save)
-        row_env2.addStretch(1)
-        lay.addLayout(row_env2)
+        id_row = QtWidgets.QHBoxLayout()
+        id_row.addWidget(self._panel_robot_id, 1)
+        self._btn_panel_robot_id_save = self._ui_action_button("Salvar Robot ID", "#1976d2")
+        id_row.addWidget(self._btn_panel_robot_id_save)
+        form.addRow("Robot ID:", id_row)
+        body.addWidget(g_cred)
+        body.addStretch(1)
 
         self._status = QtWidgets.QLabel("Status: parado")
-        self._status.setStyleSheet("font-size: 14px; font-weight: bold; color: #555; margin-top: 5px;")
-        lay.addWidget(self._status)
+        self._status.setStyleSheet("font-size: 14px; font-weight: bold; color: #9aa3b5;")
+        footer.addWidget(self._status)
+        self._btn_stop = self._ui_action_button("PARAR ROBÔ", "#c62828")
+        footer.addWidget(self._btn_stop)
+
+        self._tabs.addTab(w, "Controle")
 
         self._btn_start_api.clicked.connect(lambda: self._start_mode("api", dry_run=False))
         self._btn_start_api_dry.clicked.connect(lambda: self._start_mode("api", dry_run=True))
@@ -936,24 +1219,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_env_save.clicked.connect(self._save_env)
         self._btn_save_api_delays.clicked.connect(self._save_api_delays)
 
-        lay.addStretch(1)
-        self._tabs.addTab(w, "Controle")
+
 
     def _build_tab_levels(self) -> None:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
-
-        btns = QtWidgets.QHBoxLayout()
-        self._btn_levels_reload = QtWidgets.QPushButton("Recarregar")
-        self._btn_levels_add = QtWidgets.QPushButton("Adicionar")
-        self._btn_levels_del = QtWidgets.QPushButton("Remover selecionado")
-        self._btn_levels_save = QtWidgets.QPushButton("Salvar no config.toml")
-        btns.addWidget(self._btn_levels_reload)
-        btns.addWidget(self._btn_levels_add)
-        btns.addWidget(self._btn_levels_del)
-        btns.addWidget(self._btn_levels_save)
-        btns.addStretch(1)
-        lay.addLayout(btns)
+        w, body, footer = self._ui_tab_page()
+        body.addWidget(self._ui_header("Níveis de preço"))
+        body.addWidget(
+            self._ui_hint(
+                "Liste ativos e preços de compra/venda. A tabela usa toda a área; "
+                "salvar fica no rodapé."
+            )
+        )
 
         self._levels_tbl = QtWidgets.QTableWidget()
         self._levels_tbl.setColumnCount(9)
@@ -971,40 +1247,61 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             ]
         )
         self._levels_tbl.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
-        lay.addWidget(self._levels_tbl)
+        self._levels_tbl.setMinimumHeight(280)
+        body.addWidget(self._levels_tbl, 1)
+
+        row = QtWidgets.QHBoxLayout()
+        self._btn_levels_reload = QtWidgets.QPushButton("Recarregar")
+        self._btn_levels_add = QtWidgets.QPushButton("Adicionar")
+        self._btn_levels_del = QtWidgets.QPushButton("Remover selecionado")
+        self._btn_levels_save = self._ui_action_button("Salvar no config.toml", "#2e7d32")
+        row.addWidget(self._btn_levels_reload)
+        row.addWidget(self._btn_levels_add)
+        row.addWidget(self._btn_levels_del)
+        row.addStretch(1)
+        row.addWidget(self._btn_levels_save)
+        footer.addLayout(row)
+
+        self._tabs.addTab(w, "Níveis")
 
         self._btn_levels_reload.clicked.connect(self._reload_levels)
         self._btn_levels_add.clicked.connect(self._add_level_row)
         self._btn_levels_del.clicked.connect(self._del_level_row)
         self._btn_levels_save.clicked.connect(self._save_levels)
 
-        self._tabs.addTab(w, "Níveis")
 
     def _build_tab_strategies(self) -> None:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
-        
-        header = QtWidgets.QLabel("Gestão de Banca e Estratégias")
-        header.setStyleSheet("font-size: 16px; font-weight: bold; color: #E91E63; margin-bottom: 10px;")
-        lay.addWidget(header)
+        w, body, footer = self._ui_tab_shell()
+        body.addWidget(self._ui_header("Gestão de Banca e Estratégias"))
+        body.addWidget(
+            self._ui_hint(
+                "Configure a gestão aqui. Role a página para ver todos os grupos — "
+                "os botões ficam fixos embaixo."
+            )
+        )
 
-        form = QtWidgets.QFormLayout()
-        
+        g_bank, form = self._ui_group("1. Gestão e valores")
+
         self._strat_initial_stake = QtWidgets.QDoubleSpinBox()
         self._strat_initial_stake.setRange(1.0, 10000.0)
         self._strat_initial_stake.setValue(2.0)
         self._strat_initial_stake.setPrefix("$ ")
-        form.addRow("Valor Inicial da Entrada:", self._strat_initial_stake)
+        form.addRow("Valor inicial da entrada:", self._strat_initial_stake)
 
         self._strat_management_mode = QtWidgets.QComboBox()
         self._strat_management_mode.addItem("Clássica", "classic")
+        self._strat_management_mode.addItem("Mão fixa", "fixed_hand")
         self._strat_management_mode.addItem("Soros Gale", "soros_gale")
         self._strat_management_mode.addItem("Soros 100%", "soros_100")
         self._strat_management_mode.addItem("Meta em dias", "meta_dias")
+        self._strat_management_mode.addItem("Recuperação (próximo sinal)", "signal_recovery")
+        self._strat_management_mode.addItem("Soros Nível 2", "soros_n2")
         self._strat_management_mode.setToolTip(
-            "Seleciona qual gestão automática o robô vai usar sem apagar as regras já existentes."
+            "Seleciona qual gestão automática o robô vai usar sem apagar as regras já existentes.\n"
+            "Mão fixa: sempre opera com o valor da Entrada Inicial (Gale 1 opcional).\n"
+            "Soros Nível 2: configure Stop Win/Loss do dia na aba 'Soros Nível 2'."
         )
-        form.addRow("Tipo de Gestão:", self._strat_management_mode)
+        form.addRow("Tipo de gestão:", self._strat_management_mode)
 
         self._strat_soros_gale_enabled = QtWidgets.QCheckBox("Usar gestão Soros Gale automática")
         self._strat_soros_gale_enabled.setToolTip(
@@ -1028,39 +1325,77 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_payout_percent.setValue(85.0)
         self._strat_payout_percent.setSuffix(" %")
         self._strat_payout_percent.setToolTip(
-            "Payout usado nos cálculos da Soros Gale. Ex.: 85 = 85%."
+            "Payout usado nos cálculos da Soros Gale e da Recuperação (próximo sinal). Ex.: 85 = 85%."
         )
-        form.addRow("Payout Soros Gale:", self._strat_payout_percent)
-        
-        self._strat_status_label = QtWidgets.QLabel("Status: Estratégia Desativada")
-        self._strat_status_label.setStyleSheet("font-weight: bold; color: #666;")
-        form.addRow("Andamento:", self._strat_status_label)
+        form.addRow("Payout (gestão):", self._strat_payout_percent)
 
-        self._strat_next_val_label = QtWidgets.QLabel("Próxima Entrada: -")
-        form.addRow("Próximo Passo:", self._strat_next_val_label)
+        self._strat_signal_recovery_bonus = QtWidgets.QDoubleSpinBox()
+        self._strat_signal_recovery_bonus.setRange(0.0, 500.0)
+        self._strat_signal_recovery_bonus.setDecimals(2)
+        self._strat_signal_recovery_bonus.setSingleStep(1.0)
+        self._strat_signal_recovery_bonus.setValue(0.0)
+        self._strat_signal_recovery_bonus.setSuffix(" %")
+        self._strat_signal_recovery_bonus.setToolTip(
+            "Usado na gestão 'Recuperação (próximo sinal)'.\n"
+            "Após LOSS, a próxima entrada cobre o prejuízo e ainda busca\n"
+            "lucro líquido = valor da Entrada Inicial (ex.: $ 2).\n"
+            "Fórmula: (prejuízo + entrada_inicial) / payout.\n"
+            "Este % é margem EXTRA em cima dessa mão."
+        )
+        form.addRow("Bônus % recuperação:", self._strat_signal_recovery_bonus)
 
-        self._strat_restart_after = QtWidgets.QCheckBox("Reiniciar IQ Option após cada trade (Limpeza)")
-        self._strat_restart_after.setToolTip("Encerra e abre o IQ Option automaticamente após o clique para limpar o cache da plataforma.")
-        form.addRow("", self._strat_restart_after)
+        self._strat_tf_pref = QtWidgets.QComboBox()
+        self._strat_tf_pref.addItems(["Automático", "M1", "M5", "M15"])
+        form.addRow("Tempo da operação:", self._strat_tf_pref)
+
+        self._strat_signal_source_filter = QtWidgets.QComboBox()
+        self._strat_signal_source_filter.setEditable(True)
+        self._strat_signal_source_filter.addItems(["", "brabo", "suporte_resistencia", "samuel", "bollinger"])
+        if self._strat_signal_source_filter.lineEdit() is not None:
+            self._strat_signal_source_filter.lineEdit().setPlaceholderText("Ex.: bollinger")
+        form.addRow("Fonte dos sinais (opcional):", self._strat_signal_source_filter)
+
+        self._strat_stop_win = QtWidgets.QDoubleSpinBox()
+        self._strat_stop_win.setRange(0.0, 100000.0)
+        self._strat_stop_win.setValue(0.0)
+        self._strat_stop_win.setPrefix("$ ")
+        self._strat_stop_win.setSpecialValueText("Desativado")
+        form.addRow("Meta de win (sessão):", self._strat_stop_win)
+
+        self._strat_stop_loss = QtWidgets.QDoubleSpinBox()
+        self._strat_stop_loss.setRange(0.0, 100000.0)
+        self._strat_stop_loss.setValue(0.0)
+        self._strat_stop_loss.setPrefix("$ ")
+        self._strat_stop_loss.setSpecialValueText("Desativado")
+        form.addRow("Meta de loss (sessão):", self._strat_stop_loss)
+        body.addWidget(g_bank)
+
+        g_opts, form = self._ui_group("2. Opções do Copy Trader")
+        self._strat_restart_after = QtWidgets.QCheckBox("Reiniciar IQ Option após cada trade (limpeza)")
+        self._strat_restart_after.setToolTip(
+            "Encerra e abre o IQ Option automaticamente após o clique para limpar o cache da plataforma."
+        )
+        form.addRow(self._strat_restart_after)
 
         self._strat_allow_overlap_trades = QtWidgets.QCheckBox("Permitir sobreposição de operações")
         self._strat_allow_overlap_trades.setToolTip(
-            "Se ativado, o robô pode abrir uma nova operação antes do resultado da anterior. "
-            "Nesse modo, a apuração do resultado passa a priorizar o painel após o vencimento do trade."
+            "Se ativado com execução IQ API: permite várias ordens ao mesmo tempo "
+            "(aceita lote de sinais e não espera WIN/LOSS para a próxima).\n"
+            "Gale 1 automático fica desligado neste modo."
         )
-        form.addRow("", self._strat_allow_overlap_trades)
+        form.addRow(self._strat_allow_overlap_trades)
 
-        self._strat_gale1_enabled = QtWidgets.QCheckBox("Ativar Reentrada (Gale 1) no Copy Trader")
-        self._strat_gale1_enabled.setToolTip(
-            "Após LOSS, o robô clica CALL/PUT de novo no mesmo ativo (reentrada).\n"
-            "PUMA: não altera valor/tempo — decide FAVOR/CONTRA perto do fim e dá 2 cliques.\n"
-            "  • Cripto/híbrida (Próxima vela): antecipa N segundos (configurável).\n"
-            "  • Demais ativos: antecipa 1s (configurável).\n"
-            "Outros brokers: valor da reentrada = mão + bônus % (campo abaixo).\n"
-            "Com Soros Gale: use a opção de subida de nível para escolher se sobe a cada LOSS "
-            "ou somente no LOSS da reentrada."
+        self._strat_smart_entry = QtWidgets.QCheckBox("Entrada inteligente (ARM → taxa → EXECUTE)")
+        self._strat_smart_entry.setToolTip(
+            "Ligado: prepara no ARM e só executa após a taxa. Desligado: no ARM já clica na hora."
         )
-        form.addRow("", self._strat_gale1_enabled)
+        form.addRow(self._strat_smart_entry)
+
+        self._strat_gale1_enabled = QtWidgets.QCheckBox("Ativar reentrada (Gale 1)")
+        self._strat_gale1_enabled.setToolTip(
+            "Após LOSS, o robô faz reentrada no mesmo ativo (API ou cliques)."
+        )
+        form.addRow(self._strat_gale1_enabled)
 
         self._strat_soros_gale_level_up_on = QtWidgets.QComboBox()
         self._strat_soros_gale_level_up_on.addItem(
@@ -1071,12 +1406,6 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             "Aumentar nível somente no LOSS da reentrada (Gale 1)",
             "gale_loss_only",
         )
-        self._strat_soros_gale_level_up_on.setToolTip(
-            "Disponível com Soros Gale + Reentrada (Gale 1).\n"
-            "• A cada LOSS: sobe de nível já na entrada perdida (reentrada usa mão + bônus %).\n"
-            "• Somente na reentrada: LOSS na entrada mantém o nível; "
-            "só sobe se a reentrada também der LOSS."
-        )
         form.addRow("Subida de nível (Soros Gale):", self._strat_soros_gale_level_up_on)
 
         self._strat_gale1_bonus_percent = QtWidgets.QDoubleSpinBox()
@@ -1085,157 +1414,98 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_gale1_bonus_percent.setSingleStep(1.0)
         self._strat_gale1_bonus_percent.setValue(20.0)
         self._strat_gale1_bonus_percent.setSuffix(" %")
-        self._strat_gale1_bonus_percent.setToolTip(
-            "Valor da reentrada (Gale 1) = mão que deu LOSS + este percentual.\n"
-            "Ex.: mão $ 5,00 e 20% => reentrada $ 6,00.\n"
-            "No PUMA a reentrada antecipada não altera o valor na tela."
-        )
         form.addRow("Bônus da reentrada (Gale 1):", self._strat_gale1_bonus_percent)
 
         self._strat_gale1_puma_crypto_early = QtWidgets.QSpinBox()
         self._strat_gale1_puma_crypto_early.setRange(1, 30)
         self._strat_gale1_puma_crypto_early.setValue(4)
         self._strat_gale1_puma_crypto_early.setSuffix(" s")
-        self._strat_gale1_puma_crypto_early.setToolTip(
-            "PUMA + Gale 1: em cripto/híbrida (apareceu Próxima vela), quantos segundos "
-            "antes do fim usa FAVOR/CONTRA e reclica CALL/PUT (sem mudar valor/tempo)."
-        )
         form.addRow("PUMA Gale — antecipação cripto/híbrida:", self._strat_gale1_puma_crypto_early)
 
         self._strat_gale1_puma_normal_early = QtWidgets.QSpinBox()
         self._strat_gale1_puma_normal_early.setRange(1, 15)
         self._strat_gale1_puma_normal_early.setValue(1)
         self._strat_gale1_puma_normal_early.setSuffix(" s")
-        self._strat_gale1_puma_normal_early.setToolTip(
-            "PUMA + Gale 1: em ativos sem Próxima vela, quantos segundos antes do fim "
-            "usa FAVOR/CONTRA e reclica CALL/PUT (sem mudar valor/tempo)."
-        )
         form.addRow("PUMA Gale — antecipação normal:", self._strat_gale1_puma_normal_early)
 
         self._strat_recovery_enabled = QtWidgets.QCheckBox("Ativar mão de Recuperação (+50%)")
-        self._strat_recovery_enabled.setToolTip("Se desativado, após 4 LOSS seguidos o robô mantém o valor base e não entra em recuperação.")
-        form.addRow("", self._strat_recovery_enabled)
+        form.addRow(self._strat_recovery_enabled)
 
         self._strat_accept_otc = QtWidgets.QCheckBox("Aceitar OTC")
-        self._strat_accept_otc.setToolTip("Se ativado, o robô pode operar sinais OTC. Se desativado, tenta evitar OTC quando o sinal não pedir OTC.")
-        form.addRow("", self._strat_accept_otc)
+        form.addRow(self._strat_accept_otc)
 
         self._strat_asset_name_ocr_confirm = QtWidgets.QCheckBox("Confirmar ativo via OCR do ROI Nome Ativo")
-        self._strat_asset_name_ocr_confirm.setToolTip(
-            "Se ativado, após selecionar o ativo o robô valida o nome no topo via OCR. "
-            "Se desativado, prossegue mais rápido para o trade."
-        )
-        form.addRow("", self._strat_asset_name_ocr_confirm)
+        form.addRow(self._strat_asset_name_ocr_confirm)
 
         self._strat_first_half_hour_only = QtWidgets.QCheckBox("Operar apenas nos primeiros 30 min de cada hora")
-        self._strat_first_half_hour_only.setToolTip("Se ativado: minuto 00-29 opera, minuto 30-59 ignora todos os sinais.")
-        form.addRow("", self._strat_first_half_hour_only)
+        form.addRow(self._strat_first_half_hour_only)
+        body.addWidget(g_opts)
 
-        self._strat_single_active_mode = QtWidgets.QCheckBox("Modo ativo unico")
-        self._strat_single_active_mode.setToolTip(
-            "Otimiza a PUMA: no mesmo ativo, reaproveita ativo/tempo ja preparados e evita selecionar tudo de novo."
-        )
-        form.addRow("", self._strat_single_active_mode)
+        g_single, form = self._ui_group("3. Modo ativo único (PUMA)")
+        self._strat_single_active_mode = QtWidgets.QCheckBox("Modo ativo único")
+        form.addRow(self._strat_single_active_mode)
+        self._strat_single_active_skip_asset = QtWidgets.QCheckBox("Não selecionar ativo")
+        form.addRow(self._strat_single_active_skip_asset)
+        self._strat_single_active_skip_expiry = QtWidgets.QCheckBox("Não selecionar tempo")
+        form.addRow(self._strat_single_active_skip_expiry)
+        self._strat_single_active_value_only = QtWidgets.QCheckBox("Preparar somente valor")
+        form.addRow(self._strat_single_active_value_only)
+        self._strat_single_active_ignore_timer_ocr = QtWidgets.QCheckBox("Ignorar OCR do cronômetro")
+        form.addRow(self._strat_single_active_ignore_timer_ocr)
+        self._strat_single_active_internal_timer = QtWidgets.QCheckBox("Usar cronômetro interno (+30s)")
+        form.addRow(self._strat_single_active_internal_timer)
+        body.addWidget(g_single)
 
-        self._strat_single_active_skip_asset = QtWidgets.QCheckBox("Modo ativo unico: nao selecionar ativo")
-        self._strat_single_active_skip_asset.setToolTip(
-            "Se ativado, no modo ativo unico o robô nao abre/reseleciona o ativo na corretora."
-        )
-        form.addRow("", self._strat_single_active_skip_asset)
+        g_status, form = self._ui_group("4. Status do ciclo")
+        self._strat_status_label = QtWidgets.QLabel("Status: Estratégia Desativada")
+        self._strat_status_label.setStyleSheet("font-weight: bold; color: #9aa3b5;")
+        form.addRow("Andamento:", self._strat_status_label)
 
-        self._strat_single_active_skip_expiry = QtWidgets.QCheckBox("Modo ativo unico: nao selecionar tempo")
-        self._strat_single_active_skip_expiry.setToolTip(
-            "Se ativado, no modo ativo unico o robô nao altera a expiração/tempo na corretora."
-        )
-        form.addRow("", self._strat_single_active_skip_expiry)
-
-        self._strat_single_active_value_only = QtWidgets.QCheckBox("Modo ativo unico: preparar somente valor")
-        self._strat_single_active_value_only.setToolTip(
-            "Se ativado, no modo ativo unico o preparo da entrada mexe apenas no valor, sem reaplicar tempo."
-        )
-        form.addRow("", self._strat_single_active_value_only)
-
-        self._strat_single_active_ignore_timer_ocr = QtWidgets.QCheckBox("Modo ativo unico: ignorar OCR do cronometro")
-        self._strat_single_active_ignore_timer_ocr.setToolTip(
-            "Se ativado, no modo ativo unico o robô para de ler o cronômetro por OCR para iniciar a apuração do resultado."
-        )
-        form.addRow("", self._strat_single_active_ignore_timer_ocr)
-
-        self._strat_single_active_internal_timer = QtWidgets.QCheckBox("Modo ativo unico: usar cronometro interno (+30s)")
-        self._strat_single_active_internal_timer.setToolTip(
-            "Se ativado, no modo ativo unico o robô usa o tempo configurado + 30s para liberar a checagem do resultado."
-        )
-        form.addRow("", self._strat_single_active_internal_timer)
-
-        self._strat_tf_pref = QtWidgets.QComboBox()
-        self._strat_tf_pref.addItems(["Automático", "M1", "M5", "M15"])
-        form.addRow("Tempo da operação:", self._strat_tf_pref)
-
-        self._strat_signal_source_filter = QtWidgets.QComboBox()
-        self._strat_signal_source_filter.setEditable(True)
-        self._strat_signal_source_filter.addItems(["", "brabo", "suporte_resistencia", "samuel"])
-        if self._strat_signal_source_filter.lineEdit() is not None:
-            self._strat_signal_source_filter.lineEdit().setPlaceholderText("Ex.: brabo")
-        form.addRow("Fonte dos sinais (opcional):", self._strat_signal_source_filter)
-        
-        self._strat_stop_win = QtWidgets.QDoubleSpinBox()
-        self._strat_stop_win.setRange(0.0, 100000.0)
-        self._strat_stop_win.setValue(0.0)
-        self._strat_stop_win.setPrefix("$ ")
-        self._strat_stop_win.setSpecialValueText("Desativado")
-        form.addRow("Meta de Win (Sessão):", self._strat_stop_win)
-
-        self._strat_stop_loss = QtWidgets.QDoubleSpinBox()
-        self._strat_stop_loss.setRange(0.0, 100000.0)
-        self._strat_stop_loss.setValue(0.0)
-        self._strat_stop_loss.setPrefix("$ ")
-        self._strat_stop_loss.setSpecialValueText("Desativado")
-        form.addRow("Meta de Loss (Sessão):", self._strat_stop_loss)
+        self._strat_next_val_label = QtWidgets.QLabel("Próxima Entrada: -")
+        form.addRow("Próximo passo:", self._strat_next_val_label)
 
         self._strat_session_profit_label = QtWidgets.QLabel("Lucro Sessão: $ 0.00")
         self._strat_session_profit_label.setStyleSheet("font-weight: bold;")
-        form.addRow("Resultado Atual:", self._strat_session_profit_label)
+        form.addRow("Resultado atual:", self._strat_session_profit_label)
 
         self._strat_cycle_status_label = QtWidgets.QLabel("Ciclo Soros Gale: nível 1/1 | mão 1/2 | zerado")
         self._strat_cycle_status_label.setWordWrap(True)
-        self._strat_cycle_status_label.setStyleSheet("font-weight: bold; color: #666;")
-        form.addRow("Ciclo Atual:", self._strat_cycle_status_label)
+        self._strat_cycle_status_label.setStyleSheet("font-weight: bold; color: #9aa3b5;")
+        form.addRow("Ciclo atual:", self._strat_cycle_status_label)
 
         self._strat_cycle_table = QtWidgets.QPlainTextEdit()
         self._strat_cycle_table.setReadOnly(True)
-        self._strat_cycle_table.setMaximumHeight(150)
+        self._strat_cycle_table.setMinimumHeight(120)
+        self._strat_cycle_table.setMaximumHeight(180)
         self._strat_cycle_table.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
-        self._strat_cycle_table.setStyleSheet("font-family: Consolas, 'Courier New', monospace; color: #444;")
+        self._strat_cycle_table.setStyleSheet(
+            "font-family: Consolas, 'Courier New', monospace; color: #cfd6e6;"
+        )
         self._strat_cycle_table.setPlainText(">> = nível atual\nSoros Gale desativado")
-        form.addRow("Tabela Ciclo:", self._strat_cycle_table)
+        form.addRow("Tabela ciclo:", self._strat_cycle_table)
 
         self._strat_whatsapp_status_label = QtWidgets.QLabel("WhatsApp Soros Gale: nenhum envio ainda")
         self._strat_whatsapp_status_label.setWordWrap(True)
-        self._strat_whatsapp_status_label.setStyleSheet("color: #666;")
+        self._strat_whatsapp_status_label.setStyleSheet("color: #9aa3b5;")
         form.addRow("Último WhatsApp:", self._strat_whatsapp_status_label)
-
-        lay.addLayout(form)
-
-        row_btns = QtWidgets.QHBoxLayout()
-        self._btn_strat_toggle = QtWidgets.QPushButton("LIGAR ESTRATÉGIA")
-        self._btn_strat_reset = QtWidgets.QPushButton("Resetar Ciclo")
-        
-        self._btn_strat_toggle.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
-        self._btn_strat_reset.setStyleSheet("background-color: #FF9800; color: white; font-weight: bold; padding: 10px;")
-        
-        row_btns.addWidget(self._btn_strat_toggle)
-        row_btns.addWidget(self._btn_strat_reset)
-        lay.addLayout(row_btns)
+        body.addWidget(g_status)
 
         self._strat_rules_info = QtWidgets.QLabel()
+        self._strat_rules_info.setObjectName("infoCard")
         self._strat_rules_info.setWordWrap(True)
-        self._strat_rules_info.setStyleSheet("color: #555; background-color: #f5f5f5; padding: 10px; border-radius: 5px; margin-top: 10px;")
-        lay.addWidget(self._strat_rules_info)
+        body.addWidget(self._strat_rules_info)
         self._update_strategy_rules_text()
+        body.addStretch(1)
 
-        lay.addStretch(1)
+        row_btns = QtWidgets.QHBoxLayout()
+        self._btn_strat_toggle = self._ui_action_button("LIGAR ESTRATÉGIA", "#2e7d32")
+        self._btn_strat_reset = self._ui_action_button("Resetar Ciclo", "#ef6c00")
+        row_btns.addWidget(self._btn_strat_toggle, 2)
+        row_btns.addWidget(self._btn_strat_reset, 1)
+        footer.addLayout(row_btns)
+
         self._tabs.addTab(w, "Estratégias")
-        
+
         self._btn_strat_toggle.clicked.connect(self._toggle_strategy)
         self._btn_strat_reset.clicked.connect(self._reset_strategy_cycle)
         self._strat_initial_stake.valueChanged.connect(self._save_strategy_initial_stake)
@@ -1244,6 +1514,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_soros_gale_levels.valueChanged.connect(self._save_strategy_soros_gale_levels)
         self._strat_restart_after.toggled.connect(self._save_strategy_restart_after)
         self._strat_allow_overlap_trades.toggled.connect(self._save_strategy_allow_overlap_trades)
+        self._strat_smart_entry.toggled.connect(self._save_strategy_smart_entry)
         self._strat_gale1_enabled.toggled.connect(self._save_strategy_gale1_enabled)
         self._strat_soros_gale_level_up_on.currentIndexChanged.connect(self._save_strategy_soros_gale_level_up_on)
         self._strat_gale1_bonus_percent.valueChanged.connect(self._save_strategy_gale1_bonus_percent)
@@ -1266,25 +1537,20 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_stop_win.valueChanged.connect(self._save_strategy_targets)
         self._strat_stop_loss.valueChanged.connect(self._save_strategy_targets)
         self._strat_payout_percent.valueChanged.connect(self._save_strategy_payout_percent)
+        self._strat_signal_recovery_bonus.valueChanged.connect(self._save_strategy_signal_recovery_bonus)
+
+
 
     def _build_tab_strategy_credentials(self) -> None:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
-
-        header = QtWidgets.QLabel("Credenciais WhatsApp do Soros Gale")
-        header.setStyleSheet("font-size: 16px; font-weight: bold; color: #3F51B5; margin-bottom: 10px;")
-        lay.addWidget(header)
-
-        info = QtWidgets.QLabel(
-            "Estas credenciais ficam salvas no próprio robô e são usadas para enviar o status do ciclo "
-            "Soros Gale sem depender do MT5 Log Publisher."
+        w, body, footer = self._ui_tab_shell()
+        body.addWidget(self._ui_header("Credenciais WhatsApp"))
+        body.addWidget(
+            self._ui_hint(
+                "Usadas para enviar status do ciclo Soros Gale / sinais sem depender do MT5 Log Publisher."
+            )
         )
-        info.setWordWrap(True)
-        info.setStyleSheet("color: #555;")
-        lay.addWidget(info)
 
-        form = QtWidgets.QFormLayout()
-
+        g, form = self._ui_group("Z-API / números")
         self._strat_whatsapp_numbers = QtWidgets.QLineEdit()
         self._strat_whatsapp_numbers.setPlaceholderText("5599999999999,5511999999999")
         form.addRow("Números WhatsApp:", self._strat_whatsapp_numbers)
@@ -1294,7 +1560,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         form.addRow("ZAPI Base URL:", self._strat_zapi_base_url)
 
         self._strat_zapi_verify_ssl = QtWidgets.QCheckBox("Validar SSL no envio do WhatsApp")
-        form.addRow("", self._strat_zapi_verify_ssl)
+        form.addRow(self._strat_zapi_verify_ssl)
 
         self._strat_zapi_instance_id = QtWidgets.QLineEdit()
         form.addRow("ZAPI Instance ID:", self._strat_zapi_instance_id)
@@ -1306,16 +1572,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._strat_zapi_client_token = QtWidgets.QLineEdit()
         self._strat_zapi_client_token.setEchoMode(QtWidgets.QLineEdit.Password)
         form.addRow("ZAPI Client Token:", self._strat_zapi_client_token)
+        body.addWidget(g)
+        body.addStretch(1)
 
-        lay.addLayout(form)
-        credentials_buttons = QtWidgets.QHBoxLayout()
+        row = QtWidgets.QHBoxLayout()
         self._btn_import_strategy_credentials = QtWidgets.QPushButton("Importar Credenciais")
         self._btn_export_strategy_credentials = QtWidgets.QPushButton("Exportar Credenciais")
-        credentials_buttons.addWidget(self._btn_import_strategy_credentials)
-        credentials_buttons.addWidget(self._btn_export_strategy_credentials)
-        credentials_buttons.addStretch(1)
-        lay.addLayout(credentials_buttons)
-        lay.addStretch(1)
+        row.addWidget(self._btn_import_strategy_credentials)
+        row.addWidget(self._btn_export_strategy_credentials)
+        row.addStretch(1)
+        footer.addLayout(row)
+
         self._tabs.addTab(w, "Credenciais WhatsApp")
 
         self._strat_whatsapp_numbers.editingFinished.connect(self._save_strategy_whatsapp_settings)
@@ -1327,22 +1594,19 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._btn_import_strategy_credentials.clicked.connect(self._import_strategy_whatsapp_credentials)
         self._btn_export_strategy_credentials.clicked.connect(self._export_strategy_whatsapp_credentials)
 
-    def _build_tab_meta_dias(self) -> None:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
-        header = QtWidgets.QLabel("Gestão Meta em dias — de X até Y em N dias")
-        header.setStyleSheet("font-size: 14px; font-weight: bold;")
-        lay.addWidget(header)
-        tip = QtWidgets.QLabel(
-            "Informe banca inicial, meta final e dias. O robô calcula %/dia e valor da mão "
-            "(mão + soros; Gale 1 conta como 1 operação). Ops/dia = 0 → opera até bater a meta do dia. "
-            "Ao bater a meta do dia, desliga e no dia seguinte religa sozinho (WhatsApp incluso)."
-        )
-        tip.setWordWrap(True)
-        tip.setStyleSheet("color: #666;")
-        lay.addWidget(tip)
 
-        form = QtWidgets.QFormLayout()
+
+    def _build_tab_meta_dias(self) -> None:
+        w, body, footer = self._ui_tab_shell()
+        body.addWidget(self._ui_header("Gestão Meta em dias"))
+        body.addWidget(
+            self._ui_hint(
+                "De X até Y em N dias. O robô calcula %/dia e valor da mão "
+                "(mão + soros; Gale 1 = 1 operação). Ops/dia = 0 → opera até a meta do dia."
+            )
+        )
+
+        g, form = self._ui_group("Parâmetros do plano")
         self._meta_bank_initial = QtWidgets.QDoubleSpinBox()
         self._meta_bank_initial.setRange(1.0, 10_000_000.0)
         self._meta_bank_initial.setDecimals(2)
@@ -1369,26 +1633,176 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             "Se > 0, o valor da mão é calculado para essa quantidade de operações/dia."
         )
         form.addRow("Operações por dia:", self._meta_ops_per_day)
-        lay.addLayout(form)
-
-        btns = QtWidgets.QHBoxLayout()
-        self._btn_meta_calc = QtWidgets.QPushButton("Recalcular plano")
-        self._btn_meta_start = QtWidgets.QPushButton("Usar esta gestão e iniciar plano")
-        self._btn_meta_start.setStyleSheet("background-color: #1976D2; color: white; font-weight: bold;")
-        btns.addWidget(self._btn_meta_calc)
-        btns.addWidget(self._btn_meta_start)
-        btns.addStretch(1)
-        lay.addLayout(btns)
+        body.addWidget(g)
 
         self._meta_report = QtWidgets.QPlainTextEdit()
         self._meta_report.setReadOnly(True)
         self._meta_report.setMinimumHeight(220)
-        lay.addWidget(self._meta_report)
-        lay.addStretch(1)
+        self._meta_report.setPlaceholderText("Prévia do plano aparece aqui após recalcular…")
+        body.addWidget(self._meta_report, 1)
+
+        row = QtWidgets.QHBoxLayout()
+        self._btn_meta_calc = QtWidgets.QPushButton("Recalcular plano")
+        self._btn_meta_start = self._ui_action_button("Usar esta gestão e iniciar plano", "#1976d2")
+        row.addWidget(self._btn_meta_calc)
+        row.addWidget(self._btn_meta_start, 1)
+        footer.addLayout(row)
+
         self._tabs.addTab(w, "Gestão Meta Dias")
 
         self._btn_meta_calc.clicked.connect(self._recalc_meta_dias_plan)
         self._btn_meta_start.clicked.connect(self._start_meta_dias_plan)
+
+    def _build_tab_soros_n2(self) -> None:
+        w, body, footer = self._ui_tab_shell()
+        body.addWidget(self._ui_header("Gerenciamento Soros Nível 2 & SorosGale"))
+        body.addWidget(
+            self._ui_hint(
+                "Ciclo = Passo 1 + Passo 2 (Soros). SorosGale eleva a mão após N losses. "
+                "Você pode ligar/desligar Stop Win e Stop Loss do dia. "
+                "Com ambos desligados o robô não encerra a sessão por meta. "
+                "Vale para PUMA, IQ Option e Quotex."
+            )
+        )
+
+        g, form = self._ui_group("Parâmetros do dia")
+        self._soros_n2_initial = QtWidgets.QDoubleSpinBox()
+        self._soros_n2_initial.setRange(1.0, 10_000.0)
+        self._soros_n2_initial.setDecimals(2)
+        self._soros_n2_initial.setPrefix("$ ")
+        self._soros_n2_initial.setValue(2.0)
+        form.addRow("Entrada inicial (Passo 1):", self._soros_n2_initial)
+
+        self._soros_n2_stop_win_enabled = QtWidgets.QCheckBox("Usar Stop Win do dia")
+        self._soros_n2_stop_win_enabled.setChecked(True)
+        self._soros_n2_stop_win_enabled.setToolTip(
+            "Desmarque para NÃO encerrar o dia ao atingir os ciclos de Stop Win.\n"
+            "O robô continua operando normalmente."
+        )
+        form.addRow("", self._soros_n2_stop_win_enabled)
+
+        self._soros_n2_stop_win = QtWidgets.QSpinBox()
+        self._soros_n2_stop_win.setRange(1, 20)
+        self._soros_n2_stop_win.setValue(2)
+        self._soros_n2_stop_win.setToolTip(
+            "Quantidade de ciclos completos (Passo 1 + Passo 2 WIN) para Stop Win do dia.\n"
+            "Conservador=1 | Padrão=2 | Agressivo=3"
+        )
+        form.addRow("Stop Win (ciclos):", self._soros_n2_stop_win)
+
+        self._soros_n2_stop_loss_enabled = QtWidgets.QCheckBox("Usar Stop Loss do dia")
+        self._soros_n2_stop_loss_enabled.setChecked(True)
+        self._soros_n2_stop_loss_enabled.setToolTip(
+            "Desmarque para NÃO encerrar o dia por Stop Loss\n"
+            "(inclui loss no nível máximo elevado e os limites sem SorosGale)."
+        )
+        form.addRow("", self._soros_n2_stop_loss_enabled)
+
+        self._soros_n2_gale_enabled = QtWidgets.QCheckBox("Ativar SorosGale (recuperação por nível)")
+        self._soros_n2_gale_enabled.setChecked(True)
+        self._soros_n2_gale_enabled.setToolTip(
+            "Após N losses no Passo 1 (nível base), eleva a mão base (ex.: $20 → $40).\n"
+            "Ciclo vitorioso no nível elevado volta imediatamente à mão base."
+        )
+        form.addRow("", self._soros_n2_gale_enabled)
+
+        self._soros_n2_gale_trigger = QtWidgets.QSpinBox()
+        self._soros_n2_gale_trigger.setRange(1, 50)
+        self._soros_n2_gale_trigger.setValue(4)
+        self._soros_n2_gale_trigger.setToolTip(
+            "Losses no Passo 1 (mão base) para ativar SorosGale. Padrão do manual: 4 (= -$80 com mão $20)."
+        )
+        form.addRow("Gatilho SorosGale (losses Passo 1):", self._soros_n2_gale_trigger)
+
+        self._soros_n2_gale_mult = QtWidgets.QDoubleSpinBox()
+        self._soros_n2_gale_mult.setRange(1.0, 10.0)
+        self._soros_n2_gale_mult.setDecimals(2)
+        self._soros_n2_gale_mult.setSingleStep(0.5)
+        self._soros_n2_gale_mult.setValue(2.0)
+        self._soros_n2_gale_mult.setPrefix("x ")
+        self._soros_n2_gale_mult.setToolTip("Multiplicador da mão base no nível de recuperação (padrão x2).")
+        form.addRow("Multiplicador SorosGale:", self._soros_n2_gale_mult)
+
+        self._soros_n2_gale_max_level = QtWidgets.QSpinBox()
+        self._soros_n2_gale_max_level.setRange(2, 10)
+        self._soros_n2_gale_max_level.setValue(2)
+        self._soros_n2_gale_max_level.setToolTip(
+            "Máximo de níveis (2 = um nível elevado, como no manual).\n"
+            "Ex.: 3 permite subir mais uma vez antes do limite."
+        )
+        form.addRow("Níveis máximos SorosGale:", self._soros_n2_gale_max_level)
+
+        self._soros_n2_gale_stop_on_loss = QtWidgets.QCheckBox(
+            "Encerrar o dia se der LOSS no nível máximo elevado"
+        )
+        self._soros_n2_gale_stop_on_loss.setChecked(True)
+        self._soros_n2_gale_stop_on_loss.setToolTip(
+            "Só vale com Stop Loss do dia ligado.\n"
+            "Ligado: loss no nível máximo = Stop Loss do dia.\n"
+            "Desligado: volta à mão base e continua."
+        )
+        form.addRow("", self._soros_n2_gale_stop_on_loss)
+
+        self._soros_n2_stop_loss_consec = QtWidgets.QSpinBox()
+        self._soros_n2_stop_loss_consec.setRange(1, 20)
+        self._soros_n2_stop_loss_consec.setValue(2)
+        self._soros_n2_stop_loss_consec.setToolTip(
+            "Usado só com SorosGale DESLIGADO e Stop Loss do dia LIGADO.\n"
+            "Stop Loss: losses seguidos no Passo 1."
+        )
+        form.addRow("Stop Loss (seguidos Passo 1):", self._soros_n2_stop_loss_consec)
+
+        self._soros_n2_stop_loss_day = QtWidgets.QSpinBox()
+        self._soros_n2_stop_loss_day.setRange(1, 50)
+        self._soros_n2_stop_loss_day.setValue(3)
+        self._soros_n2_stop_loss_day.setToolTip(
+            "Usado só com SorosGale DESLIGADO e Stop Loss do dia LIGADO.\n"
+            "Stop Loss: máximo de losses no Passo 1 no dia."
+        )
+        form.addRow("Stop Loss (Passo 1 no dia):", self._soros_n2_stop_loss_day)
+        body.addWidget(g)
+
+        self._soros_n2_report = QtWidgets.QPlainTextEdit()
+        self._soros_n2_report.setReadOnly(True)
+        self._soros_n2_report.setMinimumHeight(220)
+        self._soros_n2_report.setPlaceholderText("Status do dia aparece aqui…")
+        body.addWidget(self._soros_n2_report, 1)
+
+        row = QtWidgets.QHBoxLayout()
+        self._btn_soros_n2_start = self._ui_action_button(
+            "Usar Soros Nível 2 e iniciar o dia", "#1976d2"
+        )
+        self._btn_soros_n2_resume = QtWidgets.QPushButton("Forçar novo dia (agora)")
+        self._btn_soros_n2_resume.setToolTip(
+            "Zera contadores e libera operação como se fosse após 00:00 BRT."
+        )
+        row.addWidget(self._btn_soros_n2_start, 1)
+        row.addWidget(self._btn_soros_n2_resume)
+        footer.addLayout(row)
+
+        self._tabs.addTab(w, "Soros Nível 2")
+
+        self._btn_soros_n2_start.clicked.connect(self._start_soros_n2_plan)
+        self._btn_soros_n2_resume.clicked.connect(self._force_resume_soros_n2)
+        self._soros_n2_gale_enabled.toggled.connect(self._sync_soros_n2_gale_widgets)
+        self._soros_n2_stop_win_enabled.toggled.connect(self._sync_soros_n2_gale_widgets)
+        self._soros_n2_stop_loss_enabled.toggled.connect(self._sync_soros_n2_gale_widgets)
+        self._sync_soros_n2_gale_widgets()
+
+    def _sync_soros_n2_gale_widgets(self) -> None:
+        try:
+            gale_on = bool(self._soros_n2_gale_enabled.isChecked())
+            sw_on = bool(self._soros_n2_stop_win_enabled.isChecked())
+            sl_on = bool(self._soros_n2_stop_loss_enabled.isChecked())
+            self._soros_n2_stop_win.setEnabled(sw_on)
+            self._soros_n2_gale_trigger.setEnabled(gale_on)
+            self._soros_n2_gale_mult.setEnabled(gale_on)
+            self._soros_n2_gale_max_level.setEnabled(gale_on)
+            self._soros_n2_gale_stop_on_loss.setEnabled(gale_on and sl_on)
+            self._soros_n2_stop_loss_consec.setEnabled((not gale_on) and sl_on)
+            self._soros_n2_stop_loss_day.setEnabled((not gale_on) and sl_on)
+        except Exception:
+            pass
 
     def _meta_dias_inputs(self) -> tuple[float, float, int, int]:
         bank0 = max(1.0, float(self._meta_bank_initial.value()))
@@ -1452,7 +1866,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             kv["enabled"] = bool(getattr(cfg.strategy_state, "enabled", False))
             self._editor.save_strategy_state_kv(kv)
             self._strat_management_mode.blockSignals(True)
-            self._strat_management_mode.setCurrentIndex(3)
+            idx_meta = self._strat_management_mode.findData("meta_dias")
+            if idx_meta >= 0:
+                self._strat_management_mode.setCurrentIndex(idx_meta)
             self._strat_management_mode.blockSignals(False)
             self._update_strategy_rules_text()
             self._refresh_strategy_state()
@@ -1464,7 +1880,309 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             logger.error("Erro ao iniciar Meta Dias: %s", e)
             self._append_ui_log(f"[ui] erro ao iniciar Meta Dias: {e}")
 
-    def _refresh_meta_dias_tab(self) -> None:
+    def _start_soros_n2_plan(self) -> None:
+        try:
+            from .gui_bot import build_soros_n2_start_kv, clear_emergency_stop
+
+            stake = max(1.0, float(self._soros_n2_initial.value()))
+            sw = max(1, int(self._soros_n2_stop_win.value()))
+            slc = max(1, int(self._soros_n2_stop_loss_consec.value()))
+            sld = max(1, int(self._soros_n2_stop_loss_day.value()))
+            sw_on = bool(self._soros_n2_stop_win_enabled.isChecked())
+            sl_on = bool(self._soros_n2_stop_loss_enabled.isChecked())
+            gale_on = bool(self._soros_n2_gale_enabled.isChecked())
+            gale_trigger = max(1, int(self._soros_n2_gale_trigger.value()))
+            gale_mult = max(1.0, float(self._soros_n2_gale_mult.value()))
+            gale_max = max(2, int(self._soros_n2_gale_max_level.value()))
+            gale_stop = bool(self._soros_n2_gale_stop_on_loss.isChecked())
+            kv = build_soros_n2_start_kv(
+                initial_stake=stake,
+                stop_win_cycles=sw,
+                stop_loss_consec=slc,
+                stop_loss_day=sld,
+                stop_win_enabled=sw_on,
+                stop_loss_enabled=sl_on,
+                gale_enabled=gale_on,
+                gale_trigger_losses=gale_trigger,
+                gale_multiplier=gale_mult,
+                gale_max_level=gale_max,
+                gale_stop_on_elevated_loss=gale_stop,
+                enabled=True,
+            )
+            kv["gale1_enabled"] = False
+            kv["session_profit"] = 0.0
+            try:
+                clear_emergency_stop()
+            except Exception:
+                pass
+            self._editor.save_strategy_state_kv(kv)
+            self._strat_initial_stake.blockSignals(True)
+            self._strat_initial_stake.setValue(stake)
+            self._strat_initial_stake.blockSignals(False)
+            self._strat_management_mode.blockSignals(True)
+            idx = self._strat_management_mode.findData("soros_n2")
+            if idx >= 0:
+                self._strat_management_mode.setCurrentIndex(idx)
+            self._strat_management_mode.blockSignals(False)
+            self._update_strategy_rules_text()
+            self._refresh_strategy_state()
+            try:
+                self._refresh_soros_n2_tab(sync_inputs=True)
+            except Exception:
+                pass
+            gale_txt = (
+                f"SorosGale ON (gatilho {gale_trigger}, x{gale_mult:.1f}, máx Nv{gale_max})"
+                if gale_on
+                else "SorosGale OFF"
+            )
+            self._append_ui_log(
+                f"[ui] Soros N2 iniciado: entrada $ {stake:.2f} | "
+                f"SW={'ON '+str(sw) if sw_on else 'OFF'} | "
+                f"SL={'ON' if sl_on else 'OFF'} | {gale_txt}"
+            )
+        except Exception as e:
+            logger.error("Erro ao iniciar Soros N2: %s", e)
+            self._append_ui_log(f"[ui] erro ao iniciar Soros N2: {e}")
+
+    def _force_resume_soros_n2(self) -> None:
+        try:
+            from .config import load_config
+            from .gui_bot import build_soros_n2_resume_kv, clear_emergency_stop
+
+            cfg = load_config(self._config_path)
+            st = cfg.strategy_state
+            if str(getattr(st, "strategy_mode", "") or "").strip().lower() != "soros_n2":
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "Soros Nível 2",
+                    "Ative o Soros Nível 2 antes de forçar um novo dia.",
+                )
+                return
+            try:
+                clear_emergency_stop()
+            except Exception:
+                pass
+            kv = build_soros_n2_resume_kv(st)
+            # Usa os valores da aba se o usuário ajustou.
+            kv["initial_stake"] = max(1.0, float(self._soros_n2_initial.value()))
+            kv["current_stake"] = float(kv["initial_stake"])
+            kv["soros_n2_stop_win_cycles"] = max(1, int(self._soros_n2_stop_win.value()))
+            kv["soros_n2_stop_loss_consec"] = max(1, int(self._soros_n2_stop_loss_consec.value()))
+            kv["soros_n2_stop_loss_day"] = max(1, int(self._soros_n2_stop_loss_day.value()))
+            kv["soros_n2_stop_win_enabled"] = bool(self._soros_n2_stop_win_enabled.isChecked())
+            kv["soros_n2_stop_loss_enabled"] = bool(self._soros_n2_stop_loss_enabled.isChecked())
+            kv["soros_n2_gale_enabled"] = bool(self._soros_n2_gale_enabled.isChecked())
+            kv["soros_n2_gale_trigger_losses"] = max(1, int(self._soros_n2_gale_trigger.value()))
+            kv["soros_n2_gale_multiplier"] = max(1.0, float(self._soros_n2_gale_mult.value()))
+            kv["soros_n2_gale_max_level"] = max(2, int(self._soros_n2_gale_max_level.value()))
+            kv["soros_n2_gale_stop_on_elevated_loss"] = bool(
+                self._soros_n2_gale_stop_on_loss.isChecked()
+            )
+            kv["soros_n2_gale_level"] = 1
+            self._editor.save_strategy_state_kv(kv)
+            self._refresh_strategy_state()
+            try:
+                self._refresh_soros_n2_tab(sync_inputs=True)
+            except Exception:
+                pass
+            self._append_ui_log("[ui] Soros N2: novo dia forçado — contadores zerados")
+        except Exception as e:
+            logger.error("Erro ao forçar novo dia Soros N2: %s", e)
+            self._append_ui_log(f"[ui] erro ao forçar novo dia Soros N2: {e}")
+
+    def _soros_n2_any_input_focused(self) -> bool:
+        widgets = [
+            getattr(self, "_soros_n2_initial", None),
+            getattr(self, "_soros_n2_stop_win_enabled", None),
+            getattr(self, "_soros_n2_stop_win", None),
+            getattr(self, "_soros_n2_stop_loss_enabled", None),
+            getattr(self, "_soros_n2_gale_enabled", None),
+            getattr(self, "_soros_n2_gale_trigger", None),
+            getattr(self, "_soros_n2_gale_mult", None),
+            getattr(self, "_soros_n2_gale_max_level", None),
+            getattr(self, "_soros_n2_gale_stop_on_loss", None),
+            getattr(self, "_soros_n2_stop_loss_consec", None),
+            getattr(self, "_soros_n2_stop_loss_day", None),
+        ]
+        for w in widgets:
+            try:
+                if w is not None and bool(w.hasFocus()):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _refresh_soros_n2_tab(self, *, sync_inputs: bool | None = None) -> None:
+        """Atualiza o relatório da aba. Só regrava os campos de edição se sync_inputs=True.
+
+        Por padrão o timer periódico NÃO sobrescreve os campos (evita o valor
+        voltar sozinho enquanto o usuário edita). Na 1ª carga, sincroniza uma vez.
+        """
+        if not hasattr(self, "_soros_n2_report"):
+            return
+        try:
+            from .config import load_config
+            from .gui_bot import _brt_today, _soros_n2_level_base
+
+            cfg = load_config(self._config_path)
+            st = cfg.strategy_state
+
+            if sync_inputs is None:
+                do_sync = not bool(getattr(self, "_soros_n2_inputs_synced", False))
+            else:
+                do_sync = bool(sync_inputs)
+            if do_sync and not self._soros_n2_any_input_focused():
+                self._soros_n2_initial.blockSignals(True)
+                self._soros_n2_initial.setValue(float(getattr(st, "initial_stake", 2.0) or 2.0))
+                self._soros_n2_initial.blockSignals(False)
+                self._soros_n2_stop_win_enabled.blockSignals(True)
+                self._soros_n2_stop_win_enabled.setChecked(
+                    bool(getattr(st, "soros_n2_stop_win_enabled", True))
+                )
+                self._soros_n2_stop_win_enabled.blockSignals(False)
+                self._soros_n2_stop_win.blockSignals(True)
+                self._soros_n2_stop_win.setValue(
+                    int(getattr(st, "soros_n2_stop_win_cycles", 2) or 2)
+                )
+                self._soros_n2_stop_win.blockSignals(False)
+                self._soros_n2_stop_loss_enabled.blockSignals(True)
+                self._soros_n2_stop_loss_enabled.setChecked(
+                    bool(getattr(st, "soros_n2_stop_loss_enabled", True))
+                )
+                self._soros_n2_stop_loss_enabled.blockSignals(False)
+                self._soros_n2_gale_enabled.blockSignals(True)
+                self._soros_n2_gale_enabled.setChecked(
+                    bool(getattr(st, "soros_n2_gale_enabled", True))
+                )
+                self._soros_n2_gale_enabled.blockSignals(False)
+                self._soros_n2_gale_trigger.blockSignals(True)
+                self._soros_n2_gale_trigger.setValue(
+                    int(getattr(st, "soros_n2_gale_trigger_losses", 4) or 4)
+                )
+                self._soros_n2_gale_trigger.blockSignals(False)
+                self._soros_n2_gale_mult.blockSignals(True)
+                self._soros_n2_gale_mult.setValue(
+                    float(getattr(st, "soros_n2_gale_multiplier", 2.0) or 2.0)
+                )
+                self._soros_n2_gale_mult.blockSignals(False)
+                self._soros_n2_gale_max_level.blockSignals(True)
+                self._soros_n2_gale_max_level.setValue(
+                    max(2, int(getattr(st, "soros_n2_gale_max_level", 2) or 2))
+                )
+                self._soros_n2_gale_max_level.blockSignals(False)
+                self._soros_n2_gale_stop_on_loss.blockSignals(True)
+                self._soros_n2_gale_stop_on_loss.setChecked(
+                    bool(getattr(st, "soros_n2_gale_stop_on_elevated_loss", True))
+                )
+                self._soros_n2_gale_stop_on_loss.blockSignals(False)
+                self._soros_n2_stop_loss_consec.blockSignals(True)
+                self._soros_n2_stop_loss_consec.setValue(
+                    int(getattr(st, "soros_n2_stop_loss_consec", 2) or 2)
+                )
+                self._soros_n2_stop_loss_consec.blockSignals(False)
+                self._soros_n2_stop_loss_day.blockSignals(True)
+                self._soros_n2_stop_loss_day.setValue(
+                    int(getattr(st, "soros_n2_stop_loss_day", 3) or 3)
+                )
+                self._soros_n2_stop_loss_day.blockSignals(False)
+                self._sync_soros_n2_gale_widgets()
+                self._soros_n2_inputs_synced = True
+
+            if str(getattr(st, "strategy_mode", "") or "").strip().lower() != "soros_n2":
+                self._soros_n2_report.setPlainText(
+                    "Modo atual não é 'Soros Nível 2'.\n"
+                    "Ajuste os parâmetros e clique em 'Usar Soros Nível 2 e iniciar o dia',\n"
+                    "ou selecione 'Soros Nível 2' na aba Estratégias.\n\n"
+                    "Obs.: alterações nos campos só são gravadas ao clicar em "
+                    "'Usar Soros Nível 2 e iniciar o dia'."
+                )
+                return
+
+            sw = int(getattr(st, "soros_n2_stop_win_cycles", 2) or 2)
+            slc = int(getattr(st, "soros_n2_stop_loss_consec", 2) or 2)
+            sld = int(getattr(st, "soros_n2_stop_loss_day", 3) or 3)
+            sw_on = bool(getattr(st, "soros_n2_stop_win_enabled", True))
+            sl_on = bool(getattr(st, "soros_n2_stop_loss_enabled", True))
+            cycles = int(getattr(st, "soros_n2_cycles_today", 0) or 0)
+            step1_day = int(getattr(st, "soros_n2_step1_losses_today", 0) or 0)
+            step1_consec = int(getattr(st, "soros_n2_step1_consec", 0) or 0)
+            hand = int(getattr(st, "soros_n2_hand", 1) or 1)
+            day_profit = float(getattr(st, "soros_n2_day_profit", 0.0) or 0.0)
+            day_date = str(getattr(st, "soros_n2_day_date", "") or "")
+            daily_done = bool(getattr(st, "soros_n2_daily_done", False))
+            reason = str(getattr(st, "soros_n2_daily_done_reason", "") or "")
+            enabled = bool(getattr(st, "enabled", False))
+            gale_on = bool(getattr(st, "soros_n2_gale_enabled", True))
+            gale_level = int(getattr(st, "soros_n2_gale_level", 1) or 1)
+            gale_trigger = int(getattr(st, "soros_n2_gale_trigger_losses", 4) or 4)
+            gale_mult = float(getattr(st, "soros_n2_gale_multiplier", 2.0) or 2.0)
+            gale_max = max(2, int(getattr(st, "soros_n2_gale_max_level", 2) or 2))
+            gale_stop = bool(getattr(st, "soros_n2_gale_stop_on_elevated_loss", True))
+            level_base = _soros_n2_level_base(
+                float(st.initial_stake),
+                gale_level=gale_level,
+                gale_multiplier=gale_mult,
+            )
+            today = _brt_today()
+            phase = "Passo 2 (Soros)" if hand >= 2 else "Passo 1 (entrada base)"
+            nivel = (
+                f"SorosGale Nv{gale_level}/{gale_max}"
+                if gale_level >= 2
+                else "mão base (Nível 1)"
+            )
+            if daily_done:
+                status = f"DIA ENCERRADO — {reason or 'stop'}. Retoma após 00:00 BRT"
+            elif enabled:
+                status = "operando"
+            else:
+                status = "estratégia desligada"
+            if gale_on:
+                stop_txt = (
+                    f"LOSS no Nv{gale_max} = Stop Loss do dia"
+                    if (gale_stop and sl_on)
+                    else f"LOSS no Nv{gale_max} = volta à mão base (sem encerrar)"
+                )
+                risk_lines = (
+                    f"SorosGale: LIGADO | nível atual: {nivel}\n"
+                    f"Gatilho: {step1_day}/{gale_trigger} losses Passo1 | "
+                    f"multiplicador x{gale_mult:.1f} | máx Nv{gale_max}\n"
+                    f"Mão base do nível: $ {level_base:.2f}\n"
+                    f"Regra no nível máximo: {stop_txt}\n"
+                )
+            else:
+                risk_lines = (
+                    "SorosGale: DESLIGADO\n"
+                    + (
+                        f"Losses Passo 1 seguidos: {step1_consec}/{slc}\n"
+                        f"Losses Passo 1 no dia: {step1_day}/{sld}\n"
+                        if sl_on
+                        else "Stop Loss do dia: DESLIGADO\n"
+                    )
+                )
+            sw_line = (
+                f"Ciclos completos: {cycles}/{sw} (Stop Win LIGADO)\n"
+                if sw_on
+                else f"Ciclos completos: {cycles} (Stop Win DESLIGADO — não encerra)\n"
+            )
+            self._soros_n2_report.setPlainText(
+                "RELATÓRIO — Soros Nível 2 & SorosGale\n"
+                f"Status: {status}\n"
+                f"Hoje (BRT): {today} | dia da gestão: {day_date or '-'}\n"
+                f"Fase atual: {phase}\n"
+                f"Stop Win: {'ON' if sw_on else 'OFF'} | Stop Loss: {'ON' if sl_on else 'OFF'}\n"
+                f"{risk_lines}"
+                f"{sw_line}"
+                f"Lucro/prejuízo do dia: $ {day_profit:.2f}\n"
+                f"Entrada inicial: $ {float(st.initial_stake):.2f}\n"
+                f"Próxima entrada: $ {float(st.current_stake):.2f}\n"
+                f"Descrição: {st.next_step_description}\n\n"
+                "Dica: edite os campos acima e clique em "
+                "'Usar Soros Nível 2 e iniciar o dia' para gravar."
+            )
+        except Exception as e:
+            logger.error("Erro ao atualizar aba Soros N2: %s", e)
+
+    def _refresh_meta_dias_tab(self, *, sync_inputs: bool | None = None) -> None:
         if not hasattr(self, "_meta_report"):
             return
         try:
@@ -1737,8 +2455,148 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             elif broker == "quotex":
                 broker_label = "QUOTEX"
             self._append_ui_log(f"[ui] corretora do copy trader salva: {broker_label}")
+            self._update_iq_api_controls_enabled()
         except Exception as e:
             logger.error("Erro ao salvar copy_trader_broker via UI: %s", e)
+
+    def _update_iq_api_controls_enabled(self) -> None:
+        try:
+            broker = str(self._copy_trader_broker.currentData() or "iq_option").strip().lower()
+            exec_mode = str(self._copy_trader_execution.currentData() or "vision").strip().lower()
+            analysis = str(self._signal_analysis_source.currentData() or "ea").strip().lower()
+            iq = broker == "iq_option"
+            api = iq and exec_mode == "api"
+            chart = iq and analysis == "iq_api_chart"
+            self._copy_trader_execution.setEnabled(iq)
+            self._iq_api_account_type.setEnabled(api or chart)
+            self._iq_api_instrument_mode.setEnabled(api or chart)
+            self._signal_analysis_source.setEnabled(iq)
+            # Se Origem = IQ Chart, a fonte da análise fica travada nesse modo.
+            try:
+                if self._signal_origin_mode() == "iq_api_chart":
+                    self._signal_analysis_source.setEnabled(False)
+            except Exception:
+                pass
+            self._iq_email.setEnabled(iq)
+            self._iq_password.setEnabled(iq)
+            self._btn_iq_creds_save.setEnabled(iq)
+            self._bb_timeframe.setEnabled(chart)
+            self._bb_assets_scope.setEnabled(chart)
+            self._bb_assets_csv.setEnabled(chart)
+            self._bb_signal_mode.setEnabled(chart)
+            self._bb_near_tolerance.setEnabled(chart)
+            self._bb_min_penetration.setEnabled(chart)
+            self._bb_use_ema.setEnabled(chart)
+            test_busy = bool(getattr(self, "_iq_api_test_running", False)) or bool(
+                getattr(self, "_iq_api_assets_loading", False)
+            )
+            test_on = iq and not test_busy
+            for w in (
+                getattr(self, "_iq_test_symbol", None),
+                getattr(self, "_iq_test_assets_filter", None),
+                getattr(self, "_iq_test_timeframe", None),
+                getattr(self, "_iq_test_direction", None),
+                getattr(self, "_iq_test_amount", None),
+                getattr(self, "_iq_test_wait_result", None),
+                getattr(self, "_btn_iq_api_test", None),
+                getattr(self, "_btn_iq_test_refresh_assets", None),
+                getattr(self, "_btn_iq_test_open_list", None),
+            ):
+                if w is not None:
+                    w.setEnabled(test_on)
+        except Exception:
+            pass
+
+    def _save_iq_chart_analysis_settings(self) -> None:
+        try:
+            source = str(self._signal_analysis_source.currentData() or "ea").strip().lower()
+            if source not in {"ea", "iq_api_chart"}:
+                source = "ea"
+            tf = str(self._bb_timeframe.currentData() or "M5").strip().upper() or "M5"
+            mode = str(self._bb_signal_mode.currentData() or "touch_pattern").strip().lower()
+            scope = str(self._bb_assets_scope.currentData() or "all").strip().lower()
+            if scope not in {"all", "otc", "non_otc", "selected"}:
+                scope = "all"
+            assets_csv = self._bb_assets_csv.text().strip()
+            if scope == "selected" and not assets_csv:
+                self._append_ui_log(
+                    "[ui] aviso: modo 'Somente lista abaixo' exige ativos no CSV (ex.: EURUSD-OTC,GBPUSD-OTC)."
+                )
+            self._editor.save_gui_kv(
+                {
+                    "signal_analysis_source": source,
+                    "bb_timeframe": tf,
+                    "bb_assets_auto_otc": scope != "selected",
+                    "bb_assets_scope": scope,
+                    "bb_assets_csv": assets_csv,
+                    "bb_signal_mode": mode,
+                    "bb_near_tolerance_points": int(self._bb_near_tolerance.value()),
+                    "bb_min_penetration_points": int(self._bb_min_penetration.value()),
+                    "bb_use_ema": bool(self._bb_use_ema.isChecked()),
+                }
+            )
+            self._update_bb_assets_csv_hint()
+            # Mantém Origem dos sinais alinhada com a fonte da análise.
+            if source == "iq_api_chart":
+                self._set_signal_origin_mode("iq_api_chart", sync_analysis=False)
+                self._editor.save_pusher_kv({"enabled": False})
+            elif self._signal_origin_mode() == "iq_api_chart":
+                self._set_signal_origin_mode("local", sync_analysis=False)
+            self._append_ui_log(
+                f"[ui] análise={source} | tf={tf} | modo={mode} | ativos={scope} | "
+                f"csv={assets_csv or '-'} | "
+                f"quase={self._bb_near_tolerance.value()} | penetr={self._bb_min_penetration.value()} | "
+                f"ema={self._bb_use_ema.isChecked()}"
+            )
+            self._update_iq_api_controls_enabled()
+        except Exception as e:
+            logger.error("Erro ao salvar análise IQ Chart via UI: %s", e)
+
+    def _update_bb_assets_csv_hint(self) -> None:
+        try:
+            scope = str(self._bb_assets_scope.currentData() or "all").strip().lower()
+            selected = scope == "selected"
+            if hasattr(self, "_bb_assets_csv_row_label"):
+                self._bb_assets_csv_row_label.setText(
+                    "Ativos da lista (CSV):" if selected else "Ativos (CSV):"
+                )
+            if hasattr(self, "_bb_assets_csv"):
+                self._bb_assets_csv.setPlaceholderText(
+                    "Obrigatório: EURUSD-OTC,GBPUSD-OTC"
+                    if selected
+                    else "Opcional extra: EURUSD,EURUSD-OTC,GBPUSD-OTC"
+                )
+                if selected:
+                    self._bb_assets_csv.setStyleSheet("border: 1px solid #42a5f5;")
+                else:
+                    self._bb_assets_csv.setStyleSheet("")
+        except Exception:
+            pass
+
+    def _save_copy_trader_execution_settings(self) -> None:
+        try:
+            exec_mode = str(self._copy_trader_execution.currentData() or "vision").strip().lower()
+            if exec_mode not in {"vision", "api"}:
+                exec_mode = "vision"
+            account = str(self._iq_api_account_type.currentData() or "PRACTICE").strip().upper()
+            if account not in {"PRACTICE", "REAL"}:
+                account = "PRACTICE"
+            instrument = str(self._iq_api_instrument_mode.currentData() or "auto").strip().lower()
+            if instrument not in {"auto", "digital", "binary"}:
+                instrument = "auto"
+            self._editor.save_gui_kv(
+                {
+                    "copy_trader_execution": exec_mode,
+                    "iq_api_account_type": account,
+                    "iq_api_instrument_mode": instrument,
+                }
+            )
+            self._append_ui_log(
+                f"[ui] execução IQ={exec_mode} | conta={account} | instrumento={instrument}"
+            )
+            self._update_iq_api_controls_enabled()
+        except Exception as e:
+            logger.error("Erro ao salvar execução IQ API via UI: %s", e)
 
     def _save_asset_use_options_flow_toggle(self) -> None:
         try:
@@ -1773,8 +2631,19 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             if strategy_mode is None
             else str(strategy_mode or "").strip().lower()
         )
-        if mode not in {"classic", "soros_gale", "soros_100", "meta_dias"}:
+        if mode not in {
+            "classic",
+            "fixed_hand",
+            "mao_fixa",
+            "soros_gale",
+            "soros_100",
+            "meta_dias",
+            "signal_recovery",
+            "soros_n2",
+        }:
             mode = "soros_gale" if bool(soros_gale_enabled) else "classic"
+        if mode == "mao_fixa":
+            mode = "fixed_hand"
         sg_enabled = mode == "soros_gale"
         sg_levels = max(
             1,
@@ -1810,6 +2679,31 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             kv["next_step_description"] = "Soros 100%: aguardando mão base"
         elif mode == "meta_dias":
             kv["next_step_description"] = "Meta em dias: configure e inicie o plano na aba Gestão Meta Dias"
+        elif mode == "soros_n2":
+            kv["gale1_enabled"] = False
+            kv["soros_n2_hand"] = 1
+            kv["soros_n2_cycles_today"] = 0
+            kv["soros_n2_step1_losses_today"] = 0
+            kv["soros_n2_step1_consec"] = 0
+            kv["soros_n2_day_profit"] = 0.0
+            kv["soros_n2_daily_done"] = False
+            kv["soros_n2_daily_done_reason"] = ""
+            kv["soros_n2_auto_resume_pending"] = False
+            kv["soros_n2_gale_level"] = 1
+            kv["next_step_description"] = (
+                f"Soros N2: Passo 1 ($ {float(initial_val):.2f}). "
+                "Configure SW/SL/SorosGale na aba Soros Nível 2."
+            )
+        elif mode == "signal_recovery":
+            kv["gale1_enabled"] = False
+            kv["next_step_description"] = (
+                "Recuperação (próximo sinal): aguardando mão normal "
+                "(após LOSS recupera no próximo sinal)"
+            )
+        elif mode == "fixed_hand":
+            kv["next_step_description"] = (
+                f"Mão fixa: próxima entrada = mão base $ {float(initial_val):.2f}"
+            )
         else:
             kv["next_step_description"] = "Ciclo resetado - Primeira entrada"
         return kv
@@ -1819,7 +2713,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             value = str(self._strat_management_mode.currentData() or "").strip().lower()
         except Exception:
             value = ""
-        if value not in {"classic", "soros_gale", "soros_100", "meta_dias"}:
+        if value == "mao_fixa":
+            value = "fixed_hand"
+        if value not in {
+            "classic",
+            "fixed_hand",
+            "soros_gale",
+            "soros_100",
+            "meta_dias",
+            "signal_recovery",
+            "soros_n2",
+        }:
             value = "classic"
         return value
 
@@ -1840,6 +2744,46 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     soros_gale_levels=levels_val,
                 )
             )
+            if mode == "signal_recovery":
+                try:
+                    bonus_pct = max(0.0, float(self._strat_signal_recovery_bonus.value()))
+                except Exception:
+                    bonus_pct = 0.0
+                kv["signal_recovery_bonus_percent"] = bonus_pct
+                kv["gale1_enabled"] = False
+            if mode == "soros_n2":
+                kv["gale1_enabled"] = False
+                try:
+                    if hasattr(self, "_soros_n2_stop_win"):
+                        kv["soros_n2_stop_win_cycles"] = max(1, int(self._soros_n2_stop_win.value()))
+                        kv["soros_n2_stop_loss_consec"] = max(
+                            1, int(self._soros_n2_stop_loss_consec.value())
+                        )
+                        kv["soros_n2_stop_loss_day"] = max(
+                            1, int(self._soros_n2_stop_loss_day.value())
+                        )
+                        kv["soros_n2_stop_win_enabled"] = bool(
+                            self._soros_n2_stop_win_enabled.isChecked()
+                        )
+                        kv["soros_n2_stop_loss_enabled"] = bool(
+                            self._soros_n2_stop_loss_enabled.isChecked()
+                        )
+                        kv["soros_n2_gale_enabled"] = bool(self._soros_n2_gale_enabled.isChecked())
+                        kv["soros_n2_gale_trigger_losses"] = max(
+                            1, int(self._soros_n2_gale_trigger.value())
+                        )
+                        kv["soros_n2_gale_multiplier"] = max(
+                            1.0, float(self._soros_n2_gale_mult.value())
+                        )
+                        kv["soros_n2_gale_max_level"] = max(
+                            2, int(self._soros_n2_gale_max_level.value())
+                        )
+                        kv["soros_n2_gale_stop_on_elevated_loss"] = bool(
+                            self._soros_n2_gale_stop_on_loss.isChecked()
+                        )
+                        kv["soros_n2_gale_level"] = 1
+                except Exception:
+                    pass
             self._editor.save_strategy_state_kv(kv)
             self._update_strategy_rules_text()
             self._refresh_strategy_state()
@@ -1847,13 +2791,23 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 self._refresh_meta_dias_tab()
             except Exception:
                 pass
+            try:
+                self._refresh_soros_n2_tab(sync_inputs=True)
+            except Exception:
+                pass
             mode_label = "Clássica"
-            if mode == "soros_gale":
+            if mode == "fixed_hand":
+                mode_label = "Mão fixa"
+            elif mode == "soros_gale":
                 mode_label = "Soros Gale"
             elif mode == "soros_100":
                 mode_label = "Soros 100%"
             elif mode == "meta_dias":
                 mode_label = "Meta em dias"
+            elif mode == "signal_recovery":
+                mode_label = "Recuperação (próximo sinal)"
+            elif mode == "soros_n2":
+                mode_label = "Soros Nível 2"
             self._append_ui_log(f"[ui] gestão selecionada: {mode_label}")
         except Exception as e:
             logger.error("Erro ao salvar strategy_mode via UI: %s", e)
@@ -1910,13 +2864,76 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             payout_percent = max(0.0, float(self._strat_payout_percent.value()))
             payout_rate = float(payout_percent / 100.0)
             self._editor.save_bot_kv({"payout": payout_rate})
+            try:
+                from .config import load_config
+                from .gui_bot import _signal_recovery_next_stake
+
+                cfg = load_config(self._config_path)
+                state = cfg.strategy_state
+                if str(getattr(state, "strategy_mode", "") or "").strip().lower() == "signal_recovery":
+                    initial = float(getattr(state, "initial_stake", self._strat_initial_stake.value()) or 2.0)
+                    loss = max(0.0, float(getattr(state, "total_loss_sum", 0.0) or 0.0))
+                    bonus_pct = max(0.0, float(self._strat_signal_recovery_bonus.value()))
+                    legacy_money = max(0.0, float(getattr(state, "signal_recovery_bonus", 0.0) or 0.0))
+                    next_stake = _signal_recovery_next_stake(
+                        initial,
+                        loss,
+                        payout_rate=payout_rate,
+                        bonus_percent=bonus_pct,
+                        bonus_money=legacy_money,
+                    )
+                    self._editor.save_strategy_state_kv({"current_stake": float(next_stake)})
+            except Exception:
+                pass
             self._update_strategy_rules_text()
             self._refresh_strategy_state()
             self._append_ui_log(
-                f"[ui] payout da Soros Gale atualizado para {payout_percent:.2f}%"
+                f"[ui] payout da gestão atualizado para {payout_percent:.2f}%"
             )
         except Exception as e:
-            logger.error("Erro ao salvar payout da Soros Gale via UI: %s", e)
+            logger.error("Erro ao salvar payout da gestão via UI: %s", e)
+
+    def _save_strategy_signal_recovery_bonus(self) -> None:
+        try:
+            bonus_pct = max(0.0, float(self._strat_signal_recovery_bonus.value()))
+            from .config import load_config
+            from .gui_bot import _signal_recovery_next_stake
+
+            cfg = load_config(self._config_path)
+            state = cfg.strategy_state
+            kv: dict[str, Any] = {"signal_recovery_bonus_percent": bonus_pct}
+            if str(getattr(state, "strategy_mode", "") or "").strip().lower() == "signal_recovery":
+                initial = float(getattr(state, "initial_stake", self._strat_initial_stake.value()) or 2.0)
+                loss = max(0.0, float(getattr(state, "total_loss_sum", 0.0) or 0.0))
+                payout_rate = float(getattr(cfg, "payout", 0.85) or 0.85)
+                legacy_money = max(0.0, float(getattr(state, "signal_recovery_bonus", 0.0) or 0.0))
+                next_stake = _signal_recovery_next_stake(
+                    initial,
+                    loss,
+                    payout_rate=payout_rate,
+                    bonus_percent=bonus_pct,
+                    bonus_money=legacy_money,
+                )
+                kv["current_stake"] = float(next_stake)
+                if loss > 0:
+                    kv["next_step_description"] = (
+                        f"Recuperação (próximo sinal): prejuízo $ {loss:.2f}. "
+                        f"Próxima (mão + prejuízo/payout"
+                        + (f" + {bonus_pct:.0f}%" if bonus_pct > 0 else "")
+                        + f") = $ {next_stake:.2f}"
+                    )
+                else:
+                    kv["next_step_description"] = (
+                        f"Recuperação (próximo sinal): mão normal $ {next_stake:.2f}"
+                    )
+            self._editor.save_strategy_state_kv(kv)
+            self._update_strategy_rules_text()
+            self._refresh_strategy_state()
+            self._append_ui_log(
+                f"[ui] bônus % recuperação (próximo sinal): {bonus_pct:.2f}%"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar signal_recovery_bonus_percent via UI: %s", e)
 
     def _update_strategy_rules_text(self) -> None:
         strategy_mode = self._get_strategy_management_mode()
@@ -1935,6 +2952,33 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             payout_percent = float(self._strat_payout_percent.value())
         except Exception:
             payout_percent = 85.0
+
+        if strategy_mode == "fixed_hand":
+            gale1_on = False
+            gale1_bonus = 20.0
+            try:
+                gale1_on = bool(self._strat_gale1_enabled.isChecked())
+            except Exception:
+                gale1_on = False
+            try:
+                gale1_bonus = max(0.0, float(self._strat_gale1_bonus_percent.value()))
+            except Exception:
+                gale1_bonus = 20.0
+            gale_txt = (
+                f"3. Com Gale 1 ligado: após LOSS reentra na hora com mão + {gale1_bonus:.0f}% "
+                "no mesmo ativo; depois volta à mão base.\n"
+                if gale1_on
+                else "3. Gale 1 desligado: após LOSS a próxima entrada continua na mão base.\n"
+            )
+            self._strat_rules_info.setText(
+                "Regras da Estratégia (Mão fixa):\n"
+                "1. Toda entrada de sinal usa o Valor inicial da entrada (mão base).\n"
+                "2. WIN ou LOSS: a próxima entrada do ciclo volta sempre para a mão base.\n"
+                f"{gale_txt}"
+                "4. Não há Soros (+80%) nem progressão de níveis.\n"
+                "5. O robô só para se atingir Meta de Win/Loss da sessão, quando configuradas."
+            )
+            return
 
         if strategy_mode == "soros_gale":
             level_up_on = "every_loss"
@@ -2036,6 +3080,88 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             )
             return
 
+        if strategy_mode == "soros_n2":
+            sw = 2
+            slc = 2
+            sld = 3
+            gale_on = True
+            gale_trigger = 4
+            gale_mult = 2.0
+            gale_max = 2
+            gale_stop = True
+            try:
+                sw = max(1, int(self._soros_n2_stop_win.value()))
+                slc = max(1, int(self._soros_n2_stop_loss_consec.value()))
+                sld = max(1, int(self._soros_n2_stop_loss_day.value()))
+                gale_on = bool(self._soros_n2_gale_enabled.isChecked())
+                gale_trigger = max(1, int(self._soros_n2_gale_trigger.value()))
+                gale_mult = max(1.0, float(self._soros_n2_gale_mult.value()))
+                gale_max = max(2, int(self._soros_n2_gale_max_level.value()))
+                gale_stop = bool(self._soros_n2_gale_stop_on_loss.isChecked())
+            except Exception:
+                pass
+            if gale_on:
+                stop_txt = (
+                    f"LOSS no Nv{gale_max} = Stop Loss do dia"
+                    if gale_stop
+                    else f"LOSS no Nv{gale_max} = volta à mão base (continua o dia)"
+                )
+                risk_txt = (
+                    f"5. SorosGale LIGADO: após {gale_trigger} losses no Passo 1 eleva a mão "
+                    f"(x{gale_mult:.1f}, máx Nv{gale_max}).\n"
+                    "6. Ciclo vitorioso no nível elevado → volta IMEDIATAMENTE à mão base.\n"
+                    f"7. {stop_txt}.\n"
+                )
+            else:
+                risk_txt = (
+                    f"5. SorosGale DESLIGADO.\n"
+                    f"6. Stop Loss: {slc} losses seguidos no Passo 1 e/ou {sld} losses no Passo 1 no dia.\n"
+                    "7. Ao atingir Stop Loss o robô PARA até 00:00 (Brasília).\n"
+                )
+            self._strat_rules_info.setText(
+                "Regras do Gerenciamento Soros Nível 2 & SorosGale:\n"
+                "1. Configure entrada, Stop Win e SorosGale na aba 'Soros Nível 2'.\n"
+                "2. Ciclo = Passo 1 (entrada base) + Passo 2 (Soros = base + lucro do Passo 1).\n"
+                "3. WIN no Passo 1 → vai para Passo 2. WIN no Passo 2 → ciclo completo, volta ao Passo 1.\n"
+                "4. LOSS no Passo 2 (nível base) → prejuízo real ≈ entrada base; reinicia no Passo 1.\n"
+                f"{risk_txt}"
+                f"8. Stop Win do dia: {sw} ciclo(s) completo(s).\n"
+                "9. Ao bater Stop Win ou Stop Loss o robô PARA e só retoma após 00:00 (Brasília).\n"
+                "10. Funciona no Copy Trader para PUMA, IQ Option e Quotex (mesma gestão).\n"
+                "11. Gale 1 (reentrada imediata) fica desligado neste modo.\n"
+                "12. Ajuste o payout na aba Estratégias para o cálculo correto da mão de Soros."
+            )
+            return
+
+        if strategy_mode == "signal_recovery":
+            bonus_pct = 0.0
+            payout_percent = 85.0
+            try:
+                bonus_pct = max(0.0, float(self._strat_signal_recovery_bonus.value()))
+            except Exception:
+                bonus_pct = 0.0
+            try:
+                payout_percent = float(self._strat_payout_percent.value())
+            except Exception:
+                payout_percent = 85.0
+            self._strat_rules_info.setText(
+                "Regras da Recuperação (próximo sinal):\n"
+                "1. Começa com a mão normal (Valor Inicial da Entrada).\n"
+                "2. Se LOSS: guarda o prejuízo acumulado (soma das mãos perdidas).\n"
+                "3. No PRÓXIMO sinal (não reentra na hora), a entrada vira:\n"
+                f"   (prejuízo + valor_inicial) / payout {payout_percent:.0f}%.\n"
+                "4. No WIN da recuperação, o lucro líquido fica igual ao valor\n"
+                "   da Entrada Inicial (ex.: entrada $ 2 => lucro líquido $ 2).\n"
+                f"5. Bônus % extra (opcional): {bonus_pct:.2f}% em cima da mão de recuperação.\n"
+                "6. Se LOSS de novo: atualiza o prejuízo acumulado e recalcula a próxima mão.\n"
+                "7. Se WIN: zera o prejuízo e volta à mão normal.\n"
+                "8. A reentrada imediata (Gale 1) fica desligada neste modo.\n"
+                "9. Ajuste o payout no campo 'Payout (gestão)' para bater com a corretora.\n"
+                "10. A cada resultado o robô envia status via WhatsApp.\n"
+                "11. O robô só para se atingir Meta de Win/Loss da sessão, quando configuradas."
+            )
+            return
+
         if recovery_enabled:
             item4 = "4. Se a Recuperação estiver ativada e houver 4 LOSS seguidos: Entra em Recuperação."
             item5 = "5. Recuperação: Valor base = Valor original + 50%."
@@ -2130,6 +3256,21 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         except Exception as e:
             logger.error("Erro ao salvar prevent_overlapping_trades via UI: %s", e)
 
+    def _save_strategy_smart_entry(self) -> None:
+        try:
+            enabled = bool(self._strat_smart_entry.isChecked())
+            self._editor.save_gui_kv(
+                {
+                    "smart_entry_enabled": bool(enabled),
+                    "smart_entry_source": ("ea" if enabled else "off"),
+                }
+            )
+            self._append_ui_log(
+                f"[ui] entrada inteligente {'ativada (EA ARM/EXECUTE)' if enabled else 'desativada'}"
+            )
+        except Exception as e:
+            logger.error("Erro ao salvar smart_entry via UI: %s", e)
+
     def _save_strategy_initial_stake(self) -> None:
         """Salva o valor inicial da entrada no config.toml sempre que for alterado."""
         try:
@@ -2143,7 +3284,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             # o robô use o valor que ele está vendo na tela.
             kv_strat = {"initial_stake": val}
             strategy_mode = str(getattr(state, "strategy_mode", "") or "").strip().lower()
-            if strategy_mode not in {"classic", "soros_gale", "soros_100"}:
+            if strategy_mode not in {
+                "classic",
+                "soros_gale",
+                "soros_100",
+                "meta_dias",
+                "signal_recovery",
+            }:
                 strategy_mode = "soros_gale" if bool(getattr(state, "soros_gale_enabled", False)) else "classic"
 
             if strategy_mode == "soros_gale":
@@ -2170,6 +3317,35 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 else:
                     kv_strat["current_stake"] = self._round_money(current_base)
                     kv_strat["next_step_description"] = "Soros 100%: valor base atualizado"
+            elif strategy_mode == "signal_recovery":
+                from .gui_bot import _signal_recovery_next_stake
+
+                loss = max(0.0, float(getattr(state, "total_loss_sum", 0.0) or 0.0))
+                bonus_pct = max(0.0, float(getattr(state, "signal_recovery_bonus_percent", 0.0) or 0.0))
+                legacy_money = max(0.0, float(getattr(state, "signal_recovery_bonus", 0.0) or 0.0))
+                try:
+                    bonus_pct = max(0.0, float(self._strat_signal_recovery_bonus.value()))
+                    kv_strat["signal_recovery_bonus_percent"] = bonus_pct
+                except Exception:
+                    pass
+                payout_rate = float(getattr(cfg, "payout", 0.85) or 0.85)
+                next_stake = _signal_recovery_next_stake(
+                    val,
+                    loss,
+                    payout_rate=payout_rate,
+                    bonus_percent=bonus_pct,
+                    bonus_money=legacy_money,
+                )
+                kv_strat["current_stake"] = float(next_stake)
+                if loss > 0:
+                    kv_strat["next_step_description"] = (
+                        f"Recuperação (próximo sinal): mão atualizada. "
+                        f"Prejuízo $ {loss:.2f} => próxima $ {next_stake:.2f}"
+                    )
+                else:
+                    kv_strat["next_step_description"] = (
+                        f"Recuperação (próximo sinal): mão normal $ {next_stake:.2f}"
+                    )
             elif float(state.current_stake) == float(state.initial_stake) or state.current_stake <= 0:
                 kv_strat["current_stake"] = val
                 kv_strat["next_step_description"] = "Primeira entrada (Valor atualizado)"
@@ -2179,7 +3355,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             
             # Atualiza a label do próximo passo se houver mudança no current_stake
             if "current_stake" in kv_strat:
-                self._strat_next_val_label.setText(f"Próxima Entrada: $ {val:.2f} (Valor atualizado)")
+                self._strat_next_val_label.setText(
+                    f"Próxima Entrada: $ {float(kv_strat['current_stake']):.2f} (Valor atualizado)"
+                )
             
             self._append_ui_log(f"[ui] valor de entrada atualizado para $ {val:.2f} (Sincronizado)")
         except Exception as e:
@@ -2289,7 +3467,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             cfg = load_config(self._config_path)
             state = cfg.strategy_state
             strategy_mode = str(getattr(state, "strategy_mode", "") or "").strip().lower()
-            if strategy_mode not in {"classic", "soros_gale", "soros_100", "meta_dias"}:
+            if strategy_mode == "mao_fixa":
+                strategy_mode = "fixed_hand"
+            if strategy_mode not in {
+                "classic",
+                "fixed_hand",
+                "soros_gale",
+                "soros_100",
+                "meta_dias",
+                "signal_recovery",
+                "soros_n2",
+            }:
                 strategy_mode = "soros_gale" if bool(getattr(state, "soros_gale_enabled", False)) else "classic"
             
             # Bloqueia sinais para evitar loop ao carregar do arquivo
@@ -2298,7 +3486,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._strat_initial_stake.blockSignals(False)
 
             self._strat_management_mode.blockSignals(True)
-            idx = {"classic": 0, "soros_gale": 1, "soros_100": 2, "meta_dias": 3}.get(strategy_mode, 0)
+            idx = self._strat_management_mode.findData(strategy_mode)
+            if idx < 0:
+                idx = 0
             self._strat_management_mode.setCurrentIndex(int(idx))
             self._strat_management_mode.blockSignals(False)
 
@@ -2313,6 +3503,24 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._strat_payout_percent.blockSignals(True)
             self._strat_payout_percent.setValue(float(getattr(cfg, "payout", 0.85) or 0.85) * 100.0)
             self._strat_payout_percent.blockSignals(False)
+
+            try:
+                self._strat_signal_recovery_bonus.blockSignals(True)
+                self._strat_signal_recovery_bonus.setValue(
+                    max(0.0, float(getattr(state, "signal_recovery_bonus_percent", 0.0) or 0.0))
+                )
+                self._strat_signal_recovery_bonus.setEnabled(strategy_mode == "signal_recovery")
+                self._strat_signal_recovery_bonus.blockSignals(False)
+            except Exception:
+                pass
+
+            try:
+                # Payout importa para Soros Gale e Recuperação (próximo sinal).
+                self._strat_payout_percent.setEnabled(
+                    strategy_mode in {"soros_gale", "soros_100", "meta_dias", "signal_recovery", "soros_n2"}
+                )
+            except Exception:
+                pass
 
             self._strat_stop_win.blockSignals(True)
             self._strat_stop_win.setValue(float(state.stop_win_target or 0.0))
@@ -2410,6 +3618,109 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     f"- Meta do dia: $ {day_goal:.2f} ({float(getattr(state, 'meta_day_pct', 0) or 0) * 100:.2f}%/dia)\n"
                     "- Detalhes e relatório: aba Gestão Meta Dias"
                 )
+            elif strategy_mode == "soros_n2":
+                cycles = int(getattr(state, "soros_n2_cycles_today", 0) or 0)
+                sw = int(getattr(state, "soros_n2_stop_win_cycles", 2) or 2)
+                step1_day = int(getattr(state, "soros_n2_step1_losses_today", 0) or 0)
+                sld = int(getattr(state, "soros_n2_stop_loss_day", 3) or 3)
+                step1_consec = int(getattr(state, "soros_n2_step1_consec", 0) or 0)
+                slc = int(getattr(state, "soros_n2_stop_loss_consec", 2) or 2)
+                day_profit = float(getattr(state, "soros_n2_day_profit", 0.0) or 0.0)
+                hand = int(getattr(state, "soros_n2_hand", 1) or 1)
+                daily_done = bool(getattr(state, "soros_n2_daily_done", False))
+                reason = str(getattr(state, "soros_n2_daily_done_reason", "") or "")
+                gale_on = bool(getattr(state, "soros_n2_gale_enabled", True))
+                gale_level = int(getattr(state, "soros_n2_gale_level", 1) or 1)
+                gale_trigger = int(getattr(state, "soros_n2_gale_trigger_losses", 4) or 4)
+                gale_mult = float(getattr(state, "soros_n2_gale_multiplier", 2.0) or 2.0)
+                gale_max = max(2, int(getattr(state, "soros_n2_gale_max_level", 2) or 2))
+                gale_stop = bool(getattr(state, "soros_n2_gale_stop_on_elevated_loss", True))
+                if daily_done:
+                    color = "#f44336"
+                    status = f"parado ({reason or 'stop dia'})"
+                elif gale_level >= 2:
+                    color = "#FF9800"
+                    status = f"SorosGale Nv{gale_level}/{gale_max}"
+                elif day_profit > 0:
+                    color = "#4CAF50"
+                    status = "operando"
+                elif day_profit < 0:
+                    color = "#f44336"
+                    status = "operando"
+                else:
+                    color = "#666"
+                    status = "operando"
+                phase = "Passo 2" if hand >= 2 else "Passo 1"
+                if gale_on:
+                    progress = f"P1 {step1_day}/{gale_trigger}→Gale | Nv{gale_level}/{gale_max}"
+                else:
+                    progress = f"P1 loss {step1_consec}/{slc} seg · {step1_day}/{sld} dia"
+                self._strat_cycle_status_label.setText(
+                    f"Soros N2: {status} | {phase} | ciclos {cycles}/{sw} | "
+                    f"{progress} | $ {day_profit:.2f}"
+                )
+                self._strat_cycle_status_label.setStyleSheet(f"font-weight: bold; color: {color};")
+                if gale_on:
+                    stop_txt = (
+                        f"LOSS Nv{gale_max} = SL do dia"
+                        if gale_stop
+                        else f"LOSS Nv{gale_max} = volta à base"
+                    )
+                    detail = (
+                        "Gerenciamento Soros Nível 2 + SorosGale\n"
+                        f"- Nível: {'recuperação Nv' + str(gale_level) if gale_level >= 2 else 'mão base'} "
+                        f"(máx {gale_max}, x{gale_mult:.1f})\n"
+                        f"- Fase: {phase}\n"
+                        f"- Ciclos (Stop Win): {cycles}/{sw}\n"
+                        f"- Gatilho Gale: {step1_day}/{gale_trigger} losses Passo1\n"
+                        f"- Regra elevada: {stop_txt}\n"
+                        f"- Lucro do dia: $ {day_profit:.2f}\n"
+                        f"- Próxima entrada: $ {float(state.current_stake):.2f}\n"
+                        "- Detalhes: aba Soros Nível 2"
+                    )
+                else:
+                    detail = (
+                        "Gerenciamento Soros Nível 2\n"
+                        f"- Fase: {phase}\n"
+                        f"- Ciclos (Stop Win): {cycles}/{sw}\n"
+                        f"- Losses Passo 1 seguidos: {step1_consec}/{slc}\n"
+                        f"- Losses Passo 1 no dia: {step1_day}/{sld}\n"
+                        f"- Lucro do dia: $ {day_profit:.2f}\n"
+                        f"- Próxima entrada: $ {float(state.current_stake):.2f}\n"
+                        "- Detalhes: aba Soros Nível 2"
+                    )
+                self._strat_cycle_table.setPlainText(detail)
+            elif strategy_mode == "signal_recovery":
+                loss = max(0.0, float(getattr(state, "total_loss_sum", 0.0) or 0.0))
+                bonus_pct = max(0.0, float(getattr(state, "signal_recovery_bonus_percent", 0.0) or 0.0))
+                payout_rate = float(getattr(cfg, "payout", 0.85) or 0.85)
+                initial = float(state.initial_stake)
+                next_stake = float(state.current_stake)
+                if profit > 0:
+                    cycle_color = "#4CAF50"
+                elif profit < 0 or loss > 0:
+                    cycle_color = "#f44336"
+                else:
+                    cycle_color = "#666"
+                if loss > 0:
+                    status = f"recuperando $ {loss:.2f}"
+                else:
+                    status = "mão normal"
+                self._strat_cycle_status_label.setText(
+                    f"Recuperação (próximo sinal): {status} | próxima $ {next_stake:.2f}"
+                )
+                self._strat_cycle_status_label.setStyleSheet(f"font-weight: bold; color: {cycle_color};")
+                self._strat_cycle_table.setPlainText(
+                    "Recuperação no próximo sinal\n"
+                    f"- Mão normal: $ {initial:.2f}\n"
+                    f"- Prejuízo acumulado: $ {loss:.2f}\n"
+                    f"- Payout: {payout_rate * 100:.0f}%\n"
+                    f"- Lucro alvo no WIN: $ {initial:.2f} (entrada inicial)\n"
+                    f"- Bônus % extra: {bonus_pct:.2f}%\n"
+                    f"- Fórmula: (prejuízo + entrada_inicial) / payout\n"
+                    f"- Próxima entrada: $ {next_stake:.2f}\n"
+                    "- WIN zera o prejuízo; LOSS atualiza e espera o próximo sinal"
+                )
             else:
                 self._strat_cycle_status_label.setText("Ciclo Clássico: sem progressão especial")
                 self._strat_cycle_status_label.setStyleSheet("font-weight: bold; color: #666;")
@@ -2417,6 +3728,10 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
             try:
                 self._refresh_meta_dias_tab()
+            except Exception:
+                pass
+            try:
+                self._refresh_soros_n2_tab()
             except Exception:
                 pass
 
@@ -2481,7 +3796,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             
             if state.enabled:
                 self._btn_strat_toggle.setText("DESLIGAR ESTRATÉGIA")
-                self._btn_strat_toggle.setStyleSheet("background-color: #f44336; color: white; font-weight: bold; padding: 10px;")
+                self._btn_strat_toggle.setStyleSheet(
+                    "background-color: #c62828; color: white; font-weight: bold; padding: 10px 14px; border: none; border-radius: 8px;"
+                )
                 mode_label = "Clássica"
                 if strategy_mode == "soros_gale":
                     mode_label = "Soros Gale"
@@ -2489,11 +3806,15 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     mode_label = "Soros 100%"
                 elif strategy_mode == "meta_dias":
                     mode_label = "Meta em dias"
+                elif strategy_mode == "signal_recovery":
+                    mode_label = "Recuperação (próximo sinal)"
                 self._strat_status_label.setText(f"Status: EM EXECUÇÃO ({mode_label})")
                 self._strat_status_label.setStyleSheet("font-weight: bold; color: #4CAF50;")
             else:
                 self._btn_strat_toggle.setText("LIGAR ESTRATÉGIA")
-                self._btn_strat_toggle.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
+                self._btn_strat_toggle.setStyleSheet(
+                    "background-color: #2e7d32; color: white; font-weight: bold; padding: 10px 14px; border: none; border-radius: 8px;"
+                )
                 if strategy_mode == "soros_gale":
                     self._strat_status_label.setText("Status: Soros Gale configurado, mas a estratégia está desligada")
                     self._strat_status_label.setStyleSheet("font-weight: bold; color: #FF9800;")
@@ -2502,6 +3823,11 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     self._strat_status_label.setStyleSheet("font-weight: bold; color: #FF9800;")
                 elif strategy_mode == "meta_dias":
                     self._strat_status_label.setText("Status: Meta em dias configurada, mas a estratégia está desligada")
+                    self._strat_status_label.setStyleSheet("font-weight: bold; color: #FF9800;")
+                elif strategy_mode == "signal_recovery":
+                    self._strat_status_label.setText(
+                        "Status: Recuperação (próximo sinal) configurada, mas a estratégia está desligada"
+                    )
                     self._strat_status_label.setStyleSheet("font-weight: bold; color: #FF9800;")
                 else:
                     self._strat_status_label.setText("Status: Estratégia Desativada")
@@ -2516,9 +3842,27 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._strat_allow_overlap_trades.blockSignals(False)
 
             try:
+                self._strat_smart_entry.blockSignals(True)
+                smart_src = str(getattr(cfg.gui, "smart_entry_source", "") or "").strip().lower()
+                if smart_src in {"ea", "api"}:
+                    smart_on = True
+                elif smart_src == "off":
+                    smart_on = False
+                else:
+                    smart_on = bool(getattr(cfg.gui, "smart_entry_enabled", False))
+                self._strat_smart_entry.setChecked(bool(smart_on))
+                self._strat_smart_entry.blockSignals(False)
+            except Exception:
+                pass
+
+            try:
                 self._strat_gale1_enabled.blockSignals(True)
-                self._strat_gale1_enabled.setChecked(bool(getattr(state, "gale1_enabled", True)))
-                self._strat_gale1_enabled.setEnabled(True)
+                if strategy_mode == "signal_recovery":
+                    self._strat_gale1_enabled.setChecked(False)
+                    self._strat_gale1_enabled.setEnabled(False)
+                else:
+                    self._strat_gale1_enabled.setChecked(bool(getattr(state, "gale1_enabled", True)))
+                    self._strat_gale1_enabled.setEnabled(True)
                 self._strat_gale1_enabled.blockSignals(False)
             except Exception:
                 pass
@@ -2678,6 +4022,7 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 "gale1_stake_bonus_percent": max(0.0, float(self._strat_gale1_bonus_percent.value())),
                 "gale1_puma_early_crypto_seconds": max(1, min(30, int(self._strat_gale1_puma_crypto_early.value()))),
                 "gale1_puma_early_normal_seconds": max(1, min(15, int(self._strat_gale1_puma_normal_early.value()))),
+                "signal_recovery_bonus_percent": max(0.0, float(self._strat_signal_recovery_bonus.value())),
             }
             
             meta_resume_wa = None
@@ -2802,6 +4147,57 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         finally:
             self._meta_auto_resume_inflight = False
 
+    def _tick_soros_n2_auto_resume(self) -> None:
+        """Se o robô já parou, religa Soros N2 após 00:00 BRT e reinicia o modo."""
+        if bool(getattr(self, "_soros_n2_auto_resume_inflight", False)):
+            return
+        try:
+            proc = getattr(self, "_proc", None)
+            if proc is not None and proc.poll() is None:
+                return
+        except Exception:
+            pass
+        self._soros_n2_auto_resume_inflight = True
+        try:
+            from .gui_bot import try_auto_resume_soros_n2
+
+            resumed = bool(try_auto_resume_soros_n2(self._config_path))
+            if not resumed:
+                return
+            self._append_ui_log(
+                "[ui] Soros N2: religamento automático após 00:00 BRT — estratégia ligada"
+            )
+            try:
+                self._refresh_strategy_state()
+            except Exception:
+                pass
+            mode = str(getattr(self, "_last_mode", None) or "").strip().lower()
+            if not mode:
+                try:
+                    from .config import load_config
+
+                    gui = getattr(load_config(self._config_path), "gui", None)
+                    mode = str(getattr(gui, "last_robot_mode", "") or "").strip().lower()
+                    self._last_dry_run = bool(getattr(gui, "last_robot_dry_run", False))
+                except Exception:
+                    mode = ""
+            if mode == "mt5-monitor":
+                dry = bool(getattr(self, "_last_dry_run", False))
+                self._append_ui_log("[ui] Soros N2: reiniciando Copy Trader (mt5-monitor) após religamento")
+                self._start_mt5_monitor(dry_run=dry)
+            elif mode in {"api", "gui", "grid", "multi"}:
+                dry = bool(getattr(self, "_last_dry_run", False))
+                self._append_ui_log(f"[ui] Soros N2: reiniciando modo '{mode}' após religamento")
+                self._start_mode(mode, dry_run=dry)
+            else:
+                self._append_ui_log(
+                    "[ui] Soros N2: estratégia religada; inicie o robô manualmente se necessário"
+                )
+        except Exception as exc:
+            self._append_ui_log(f"[ui] Soros N2 auto-religar: {exc}")
+        finally:
+            self._soros_n2_auto_resume_inflight = False
+
     def _reset_strategy_cycle(self) -> None:
         try:
             initial_val = float(self._strat_initial_stake.value())
@@ -2812,6 +4208,10 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 soros_gale_levels=int(self._strat_soros_gale_levels.value()),
             )
             kv["session_profit"] = 0.0
+            try:
+                kv["signal_recovery_bonus_percent"] = max(0.0, float(self._strat_signal_recovery_bonus.value()))
+            except Exception:
+                pass
             self._editor.save_strategy_state_kv(kv)
             self._refresh_strategy_state()
             self._append_ui_log("[ui] ciclo e lucro da sessão resetados")
@@ -2819,15 +4219,15 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._append_ui_log(f"[ui] erro ao resetar estratégia: {e}")
 
     def _build_tab_config(self) -> None:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        content = QtWidgets.QWidget()
-        scroll.setWidget(content)
-        lay.addWidget(scroll)
-        content_lay = QtWidgets.QVBoxLayout(content)
-        form = QtWidgets.QFormLayout()
+        w, body, footer = self._ui_tab_shell()
+        body.addWidget(self._ui_header("Configuração IQ Option (visão)"))
+        body.addWidget(
+            self._ui_hint(
+                "ROIs e cliques da IQ Option. Role a página — os campos mantêm altura legível."
+            )
+        )
+        g, form = self._ui_group("ROIs, cliques e parâmetros")
+        _ = footer  # rodapé reservado; saves ficam nos próprios grupos
 
         self._lbl_cursor = QtWidgets.QLabel("Cursor: x=0 y=0")
         form.addRow("Mouse", self._lbl_cursor)
@@ -3446,8 +4846,8 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._grid_cells_preview.setMinimumHeight(110)
         form.addRow("ROIs das 4 telas", self._grid_cells_preview)
 
-        content_lay.addLayout(form)
-        content_lay.addStretch(1)
+        body.addWidget(g)
+        body.addStretch(1)
         self._tabs.addTab(w, "Config IQ")
 
         self._btn_roi_save.clicked.connect(self._save_roi)
@@ -3582,28 +4982,37 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             lambda: self._test_click_from_edit(self._notification_close_click_edit, "IQ botao X notificacao", broker="iq_option")
         )
 
-    def _build_tab_mt5(self) -> None:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
-        
-        header = QtWidgets.QLabel("Monitoramento de Sinais MetaTrader 5")
-        header.setStyleSheet("font-size: 16px; font-weight: bold; color: #2196F3; margin-bottom: 10px;")
-        lay.addWidget(header)
 
-        form = QtWidgets.QFormLayout()
-        
+    def _build_tab_mt5(self) -> None:
+        w, body, footer = self._ui_tab_shell()
+        body.addWidget(self._ui_header("Copy Trader — Sinais e execução"))
+        body.addWidget(
+            self._ui_hint(
+                "Agrupado por correção/execução, login IQ e análise Bollinger. "
+                "Role a página; os botões principais ficam fixos embaixo."
+            )
+        )
+
+        g_src, form = self._ui_group("1. Origem e corretora")
         self._mt5_port = QtWidgets.QSpinBox()
         self._mt5_port.setRange(1024, 65535)
         self._mt5_port.setValue(8080)
-        form.addRow("Porta do Servidor Local:", self._mt5_port)
-        
+        form.addRow("Porta do servidor local:", self._mt5_port)
+
         self._mt5_action = QtWidgets.QComboBox()
         self._mt5_action.addItems(["Executar Direto", "Apenas Armar (Aguardar Toque)"])
         form.addRow("Ação ao receber sinal:", self._mt5_action)
 
         self._signal_source = QtWidgets.QComboBox()
-        self._signal_source.addItems(["MetaTrader (Arquivos Locais)", "WebSockets (Painel/Nuvem)"])
-        form.addRow("Origem dos Sinais:", self._signal_source)
+        self._signal_source.addItem("MetaTrader (Arquivos Locais)", "local")
+        self._signal_source.addItem("WebSockets (Painel/Nuvem)", "websocket")
+        self._signal_source.addItem("Análise candles IQ (API) — sem MT", "iq_api_chart")
+        self._signal_source.setToolTip(
+            "Local: lê arquivos do MetaTrader.\n"
+            "WebSockets: sinais da nuvem (EA/MT publicando no painel).\n"
+            "IQ API: o próprio robô analisa candles Bollinger na IQ — sem MT e sem websocket."
+        )
+        form.addRow("Origem dos sinais:", self._signal_source)
 
         self._copy_trader_broker = QtWidgets.QComboBox()
         self._copy_trader_broker.addItem("IQ OPTION", "iq_option")
@@ -3611,6 +5020,210 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._copy_trader_broker.addItem("QUOTEX", "quotex")
         form.addRow("Corretora:", self._copy_trader_broker)
 
+        self._copy_trader_execution = QtWidgets.QComboBox()
+        self._copy_trader_execution.addItem("Visão/OCR (cliques na tela)", "vision")
+        self._copy_trader_execution.addItem("IQ API (sem OCR/cliques)", "api")
+        self._copy_trader_execution.setToolTip(
+            "Só vale para IQ OPTION. API usa iqoptionapi para CALL/PUT e resultado."
+        )
+        form.addRow("Execução IQ:", self._copy_trader_execution)
+
+        self._signal_analysis_source = QtWidgets.QComboBox()
+        self._signal_analysis_source.addItem("EA + MetaTrader (sinais do MT4/MT5)", "ea")
+        self._signal_analysis_source.addItem("Gráfico IQ via API (Bollinger, sem MT)", "iq_api_chart")
+        form.addRow("Fonte da análise:", self._signal_analysis_source)
+        body.addWidget(g_src)
+
+        g_iq, form = self._ui_group("2. Login e conta IQ API")
+        self._iq_api_account_type = QtWidgets.QComboBox()
+        self._iq_api_account_type.addItem("PRACTICE (demo)", "PRACTICE")
+        self._iq_api_account_type.addItem("REAL", "REAL")
+        form.addRow("Conta IQ API:", self._iq_api_account_type)
+
+        self._iq_email = QtWidgets.QLineEdit()
+        self._iq_email.setPlaceholderText("seuemail@exemplo.com")
+        form.addRow("E-mail IQ:", self._iq_email)
+
+        self._iq_password = QtWidgets.QLineEdit()
+        self._iq_password.setPlaceholderText("senha da IQ")
+        self._iq_password.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        pw_row = QtWidgets.QHBoxLayout()
+        pw_row.setSpacing(8)
+        pw_row.addWidget(self._iq_password, 1)
+        self._btn_iq_creds_save = self._ui_action_button("Salvar login IQ (.env)", "#2e7d32")
+        self._btn_iq_creds_save.setToolTip("Grava IQ_EMAIL e IQ_PASSWORD no .env da pasta do projeto.")
+        pw_row.addWidget(self._btn_iq_creds_save)
+        form.addRow("Senha IQ:", pw_row)
+
+        self._iq_api_instrument_mode = QtWidgets.QComboBox()
+        self._iq_api_instrument_mode.addItem("Automático (digital → binária)", "auto")
+        self._iq_api_instrument_mode.addItem("Só digitais", "digital")
+        self._iq_api_instrument_mode.addItem("Só binárias", "binary")
+        self._iq_api_instrument_mode.setToolTip(
+            "Em OTC o modo Automático agora tenta binária/turbo primeiro "
+            "(a lista digital da IQ costuma atrasar e travar o envio)."
+        )
+        form.addRow("Instrumento IQ API:", self._iq_api_instrument_mode)
+        body.addWidget(g_iq)
+
+        g_test, form = self._ui_group("3. Teste de ordem IQ API")
+        self._iq_test_symbol = QtWidgets.QComboBox()
+        self._iq_test_symbol.setObjectName("searchableSelect")
+        self._iq_test_symbol.setEditable(True)
+        self._iq_test_symbol.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        self._iq_test_symbol.setMaxVisibleItems(18)
+        self._iq_test_symbol.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._iq_test_symbol.setMinimumContentsLength(18)
+        for sym in (
+            "EURUSD-OTC",
+            "GBPUSD-OTC",
+            "USDJPY-OTC",
+            "EURGBP-OTC",
+            "EURUSD",
+            "GBPUSD",
+            "AUDUSD",
+            "AUDUSD-OTC",
+        ):
+            self._iq_test_symbol.addItem(sym)
+        self._iq_test_symbol.setCurrentText("EURUSD-OTC")
+        self._configure_searchable_combo(self._iq_test_symbol)
+        self._iq_test_symbol.setToolTip(
+            "Selecione na seta ▼ ou digite para pesquisar (ex.: AUD, OTC). "
+            "Use 'Atualizar ativos' para carregar a lista ao vivo da IQ."
+        )
+        sym_row = QtWidgets.QHBoxLayout()
+        sym_row.setSpacing(8)
+        sym_row.addWidget(self._iq_test_symbol, 1)
+        self._btn_iq_test_open_list = QtWidgets.QPushButton("▼ Lista")
+        self._btn_iq_test_open_list.setToolTip("Abre a lista de ativos para selecionar.")
+        self._btn_iq_test_open_list.setFixedWidth(78)
+        self._btn_iq_test_refresh_assets = self._ui_action_button("Atualizar ativos", "#455a64")
+        self._btn_iq_test_refresh_assets.setToolTip(
+            "Conecta na IQ com o login desta aba e preenche o seletor com os ativos abertos (mercado + OTC)."
+        )
+        sym_row.addWidget(self._btn_iq_test_open_list)
+        sym_row.addWidget(self._btn_iq_test_refresh_assets)
+        form.addRow("Ativo (pesquise/selecione):", sym_row)
+
+        self._iq_test_assets_filter = QtWidgets.QComboBox()
+        self._iq_test_assets_filter.addItem("Todos os abertos (mercado + OTC)", "all")
+        self._iq_test_assets_filter.addItem("Somente OTC", "otc")
+        self._iq_test_assets_filter.addItem("Somente sem OTC", "non_otc")
+        form.addRow("Filtro da lista:", self._iq_test_assets_filter)
+
+        self._iq_test_timeframe = QtWidgets.QComboBox()
+        for tf, mins in (("M1", 1), ("M2", 2), ("M5", 5), ("M15", 15)):
+            self._iq_test_timeframe.addItem(f"{tf} ({mins} min)", tf)
+        idx_m1 = self._iq_test_timeframe.findData("M1")
+        if idx_m1 >= 0:
+            self._iq_test_timeframe.setCurrentIndex(idx_m1)
+        form.addRow("Tempo / expiração:", self._iq_test_timeframe)
+
+        self._iq_test_direction = QtWidgets.QComboBox()
+        self._iq_test_direction.addItem("CALL (alta)", "call")
+        self._iq_test_direction.addItem("PUT (baixa)", "put")
+        form.addRow("Direção:", self._iq_test_direction)
+
+        self._iq_test_amount = QtWidgets.QDoubleSpinBox()
+        self._iq_test_amount.setRange(1.0, 10000.0)
+        self._iq_test_amount.setDecimals(2)
+        self._iq_test_amount.setSingleStep(1.0)
+        self._iq_test_amount.setPrefix("$ ")
+        self._iq_test_amount.setValue(2.0)
+        self._iq_test_amount.setToolTip(
+            "Na conta REAL a IQ costuma exigir mínimo maior que $1 em forex turbo/binary "
+            "(muitas vezes $2). Se aparecer 'smaller than the allowed minimum', aumente este valor."
+        )
+        form.addRow("Valor da ordem:", self._iq_test_amount)
+
+        self._iq_test_wait_result = QtWidgets.QCheckBox("Aguardar resultado (WIN/LOSS)")
+        self._iq_test_wait_result.setChecked(True)
+        self._iq_test_wait_result.setToolTip(
+            "Ligado: espera o vencimento e mostra lucro/prejuízo. "
+            "Desligado: só confirma se a ordem entrou."
+        )
+        form.addRow(self._iq_test_wait_result)
+
+        test_row = QtWidgets.QHBoxLayout()
+        self._btn_iq_api_test = self._ui_action_button("Enviar ordem teste (API)", "#6a1b9a")
+        self._btn_iq_api_test.setToolTip(
+            "Conecta com o login desta aba, envia CALL/PUT via iqoptionapi e opcionalmente espera o resultado."
+        )
+        test_row.addWidget(self._btn_iq_api_test)
+        test_row.addStretch(1)
+        form.addRow("", test_row)
+
+        self._iq_test_status = QtWidgets.QLabel("Teste: ocioso")
+        self._iq_test_status.setWordWrap(True)
+        self._iq_test_status.setStyleSheet("color: #9aa3b5; font-weight: bold;")
+        form.addRow("Status do teste:", self._iq_test_status)
+        body.addWidget(g_test)
+
+        g_bb, form = self._ui_group("4. Análise Bollinger (modo gráfico IQ)")
+        self._bb_timeframe = QtWidgets.QComboBox()
+        for tf in ("M1", "M5", "M15", "M30"):
+            self._bb_timeframe.addItem(tf, tf)
+        idx_m5 = self._bb_timeframe.findData("M5")
+        if idx_m5 >= 0:
+            self._bb_timeframe.setCurrentIndex(idx_m5)
+        form.addRow("TF gráfico IQ:", self._bb_timeframe)
+
+        self._bb_assets_scope = QtWidgets.QComboBox()
+        self._bb_assets_scope.addItem("Todos os abertos (mercado + OTC)", "all")
+        self._bb_assets_scope.addItem("Somente OTC", "otc")
+        self._bb_assets_scope.addItem("Somente sem OTC", "non_otc")
+        self._bb_assets_scope.addItem("Somente lista abaixo (1–N ativos)", "selected")
+        self._bb_assets_scope.setToolTip(
+            "Escolha o universo da varredura.\n"
+            "• Todos / OTC / sem OTC: descobre ativos abertos na IQ.\n"
+            "• Somente lista abaixo: analisa só os ativos digitados no campo CSV."
+        )
+        form.addRow("Ativos a monitorar:", self._bb_assets_scope)
+
+        self._bb_assets_csv = QtWidgets.QLineEdit()
+        self._bb_assets_csv.setPlaceholderText("Ex.: EURUSD-OTC,GBPUSD-OTC")
+        self._bb_assets_csv.setToolTip(
+            "Lista separada por vírgula.\n"
+            "No modo “Somente lista abaixo”, este campo é obrigatório e define exatamente o que será analisado.\n"
+            "Nos outros modos, esses ativos são somados aos abertos na IQ."
+        )
+        self._bb_assets_csv_row_label = QtWidgets.QLabel("Ativos (CSV):")
+        form.addRow(self._bb_assets_csv_row_label, self._bb_assets_csv)
+
+        self._bb_signal_mode = QtWidgets.QComboBox()
+        self._bb_signal_mode.addItem("Toque + Padrão", "touch_pattern")
+        self._bb_signal_mode.addItem("Toque + RSI + Padrão", "touch_rsi_pattern")
+        self._bb_signal_mode.addItem("Toque + RSI", "touch_rsi")
+        self._bb_signal_mode.addItem("Só toque", "touch")
+        form.addRow("Modo Bollinger IQ:", self._bb_signal_mode)
+
+        self._bb_near_tolerance = QtWidgets.QSpinBox()
+        self._bb_near_tolerance.setRange(0, 200)
+        self._bb_near_tolerance.setValue(5)
+        form.addRow("Quase toque (pts):", self._bb_near_tolerance)
+
+        self._bb_min_penetration = QtWidgets.QSpinBox()
+        self._bb_min_penetration.setRange(0, 200)
+        self._bb_min_penetration.setValue(20)
+        form.addRow("Penetr. mínima (pts):", self._bb_min_penetration)
+
+        self._bb_use_ema = QtWidgets.QCheckBox("Filtro EMA de tendência")
+        self._bb_use_ema.setChecked(True)
+        form.addRow(self._bb_use_ema)
+
+        status_row = QtWidgets.QHBoxLayout()
+        self._btn_iq_chart_status = self._ui_action_button("Abrir status da análise IQ", "#1565c0")
+        self._btn_iq_chart_status.setToolTip(
+            "Mostra o ativo atual da varredura, progresso do ciclo e acertividade (paper + real) por ativo."
+        )
+        status_row.addWidget(self._btn_iq_chart_status)
+        status_row.addStretch(1)
+        form.addRow("", status_row)
+        body.addWidget(g_bb)
+
+        g_ocr, form = self._ui_group("5. OCR / MetaTrader (modo visão)")
         self._mt5_bridge_path = QtWidgets.QLineEdit()
         self._mt5_bridge_path.setPlaceholderText("Cole aqui o caminho da 'Pasta de Dados' do MT4")
         form.addRow("Pasta do MetaTrader:", self._mt5_bridge_path)
@@ -3619,118 +5232,274 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._tesseract_path.setPlaceholderText(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
         form.addRow("Caminho Tesseract:", self._tesseract_path)
 
-        self._mt5_ignore_pings = QtWidgets.QCheckBox("Ignorar Pings (Melhora Performance)")
-        form.addRow("", self._mt5_ignore_pings)
+        self._mt5_ignore_pings = QtWidgets.QCheckBox("Ignorar pings (melhora performance)")
+        form.addRow(self._mt5_ignore_pings)
 
         self._signal_max_age = QtWidgets.QSpinBox()
         self._signal_max_age.setRange(1, 300)
         self._signal_max_age.setValue(50)
-        self._signal_max_age.setToolTip("Idade maxima do sinal recebida pelo mt5-monitor antes de ignorar o trade. Vale para IQ/Bullex e PUMA.")
         form.addRow("Atraso máx do sinal IQ/PUMA (s):", self._signal_max_age)
 
         self._mt5_history_result_read_mode = self._create_history_result_read_mode_combo()
         form.addRow("Leitura resultado histórico:", self._mt5_history_result_read_mode)
 
-        self._asset_avoid_otc = QtWidgets.QCheckBox("Evitar OTC (Detectar via OCR)")
-        self._asset_avoid_otc.setToolTip("Se o sinal não for OTC e o robô abrir um OTC por engano, ele tentará corrigir.")
-        form.addRow("", self._asset_avoid_otc)
+        self._asset_avoid_otc = QtWidgets.QCheckBox("Evitar OTC (detectar via OCR)")
+        form.addRow(self._asset_avoid_otc)
 
         self._btn_panel_result_first = QtWidgets.QPushButton()
         self._btn_panel_result_first.setCheckable(True)
-        self._btn_panel_result_first.setToolTip(
-            "Quando ligado, ao apurar o resultado o robô consulta primeiro o painel pelo signal_key/signal_id antes da leitura local."
-        )
         self._update_panel_result_first_button(False)
         form.addRow("Resultado painel 1º:", self._btn_panel_result_first)
-        
-        lay.addLayout(form)
-
-        row_btns = QtWidgets.QHBoxLayout()
-        self._btn_mt5_start = QtWidgets.QPushButton("Ligar Monitoramento Sinais")
-        self._btn_mt5_start_dry = QtWidgets.QPushButton("Ligar Sinais (Dry-run)")
-        self._btn_mt5_stop = QtWidgets.QPushButton("Parar")
-        self._btn_mt5_save = QtWidgets.QPushButton("Salvar Config Sinais/OCR")
-        
-        self._btn_mt5_start.setStyleSheet("background-color: #2196F3; color: white; font-weight: bold; padding: 8px;")
-        self._btn_mt5_start_dry.setStyleSheet("background-color: #64B5F6; color: white; font-weight: bold; padding: 8px;")
-        self._btn_mt5_stop.setStyleSheet("background-color: #f44336; color: white; font-weight: bold; padding: 8px;")
-        self._btn_mt5_save.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 8px;")
-        
-        row_btns.addWidget(self._btn_mt5_start)
-        row_btns.addWidget(self._btn_mt5_start_dry)
-        row_btns.addWidget(self._btn_mt5_stop)
-        row_btns.addWidget(self._btn_mt5_save)
-        lay.addLayout(row_btns)
-
-        self._mt5_status_label = QtWidgets.QLabel("Status: Desconectado")
-        self._mt5_status_label.setStyleSheet("font-weight: bold; color: #f44336; margin-top: 5px;")
-        lay.addWidget(self._mt5_status_label)
+        body.addWidget(g_ocr)
 
         self._mt5_info_label = QtWidgets.QLabel("")
-        self._mt5_info_label.setStyleSheet("color: #666; font-style: italic; margin-top: 10px;")
+        self._mt5_info_label.setObjectName("infoCard")
         self._mt5_info_label.setWordWrap(True)
-        lay.addWidget(self._mt5_info_label)
-        
-        # Inicializa o texto informativo baseado na seleção atual
+        body.addWidget(self._mt5_info_label)
         self._update_how_it_works_text()
+        body.addStretch(1)
 
-        lay.addStretch(1)
+        self._mt5_status_label = QtWidgets.QLabel("Status: Desconectado")
+        self._mt5_status_label.setStyleSheet("font-weight: bold; color: #ef5350;")
+        footer.addWidget(self._mt5_status_label)
+
+        row_btns = QtWidgets.QHBoxLayout()
+        self._btn_mt5_start = self._ui_action_button("Ligar monitoramento", "#1976d2")
+        self._btn_mt5_start_dry = self._ui_action_button("Dry-run", "#42a5f5")
+        self._btn_mt5_stop = self._ui_action_button("Parar", "#c62828")
+        self._btn_mt5_save = self._ui_action_button("Salvar config", "#2e7d32")
+        row_btns.addWidget(self._btn_mt5_start, 2)
+        row_btns.addWidget(self._btn_mt5_start_dry, 1)
+        row_btns.addWidget(self._btn_mt5_stop, 1)
+        row_btns.addWidget(self._btn_mt5_save, 1)
+        footer.addLayout(row_btns)
+
         self._tabs.addTab(w, "Copy Trader Sinais")
-        
+
         self._btn_mt5_start.clicked.connect(lambda: self._start_mt5_monitor(dry_run=False))
         self._btn_mt5_start_dry.clicked.connect(lambda: self._start_mt5_monitor(dry_run=True))
+        self._btn_iq_creds_save.clicked.connect(self._save_iq_credentials)
         self._btn_mt5_stop.clicked.connect(self._stop_robot)
         self._btn_mt5_save.clicked.connect(self._save_mt5_config)
         self._signal_source.currentIndexChanged.connect(self._on_signal_source_changed)
         self._copy_trader_broker.currentIndexChanged.connect(lambda _i: self._update_how_it_works_text())
         self._copy_trader_broker.currentIndexChanged.connect(lambda _i: self._save_copy_trader_broker())
+        self._copy_trader_execution.currentIndexChanged.connect(lambda _i: self._update_how_it_works_text())
+        self._copy_trader_execution.currentIndexChanged.connect(lambda _i: self._save_copy_trader_execution_settings())
+        self._iq_api_account_type.currentIndexChanged.connect(lambda _i: self._save_copy_trader_execution_settings())
+        self._iq_api_instrument_mode.currentIndexChanged.connect(lambda _i: self._save_copy_trader_execution_settings())
+        self._signal_analysis_source.currentIndexChanged.connect(lambda _i: self._update_how_it_works_text())
+        self._signal_analysis_source.currentIndexChanged.connect(lambda _i: self._save_iq_chart_analysis_settings())
+        self._bb_timeframe.currentIndexChanged.connect(lambda _i: self._save_iq_chart_analysis_settings())
+        self._bb_signal_mode.currentIndexChanged.connect(lambda _i: self._save_iq_chart_analysis_settings())
+        self._bb_assets_scope.currentIndexChanged.connect(lambda _i: self._update_bb_assets_csv_hint())
+        self._bb_assets_scope.currentIndexChanged.connect(lambda _i: self._save_iq_chart_analysis_settings())
+        self._bb_near_tolerance.valueChanged.connect(lambda _v: self._save_iq_chart_analysis_settings())
+        self._bb_min_penetration.valueChanged.connect(lambda _v: self._save_iq_chart_analysis_settings())
+        self._bb_use_ema.toggled.connect(lambda _v: self._save_iq_chart_analysis_settings())
+        self._bb_assets_csv.editingFinished.connect(self._save_iq_chart_analysis_settings)
+        self._update_bb_assets_csv_hint()
+        self._copy_trader_broker.currentIndexChanged.connect(lambda _i: self._update_iq_api_controls_enabled())
+        self._copy_trader_execution.currentIndexChanged.connect(lambda _i: self._update_iq_api_controls_enabled())
+        self._signal_analysis_source.currentIndexChanged.connect(lambda _i: self._update_iq_api_controls_enabled())
+        self._btn_iq_api_test.clicked.connect(self._run_iq_api_order_test)
+        self._btn_iq_test_refresh_assets.clicked.connect(self._refresh_iq_test_open_assets)
+        self._btn_iq_test_open_list.clicked.connect(self._open_iq_test_symbol_list)
+        self._btn_iq_chart_status.clicked.connect(self._open_iq_chart_status_window)
+        self._iq_api_test_running = False
+        self._iq_api_assets_loading = False
+        self._iq_chart_status_window = None
+        self._update_iq_api_controls_enabled()
         self._btn_panel_result_first.toggled.connect(self._save_panel_result_first_toggle)
 
+
+    def _open_iq_chart_status_window(self) -> None:
+        try:
+            from .iq_chart_status import set_status_base_dir
+            from .iq_chart_status_ui import IqChartStatusWindow
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Status IQ Chart", f"Falha ao abrir janela: {e}")
+            return
+        try:
+            # Mesma pasta do config/cwd do processo do robô
+            set_status_base_dir(Path(self._config_path).parent)
+        except Exception:
+            pass
+        win = getattr(self, "_iq_chart_status_window", None)
+        if win is None:
+            win = IqChartStatusWindow(self)
+            self._iq_chart_status_window = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
     def _update_how_it_works_text(self) -> None:
-        """Atualiza o texto explicativo baseado no modo selecionado (Local vs WebSocket)."""
-        is_pusher = (self._signal_source.currentIndex() == 1)
+        """Atualiza o texto explicativo baseado no modo selecionado."""
+        origin = self._signal_origin_mode()
         broker = str(self._copy_trader_broker.currentData() or "iq_option").strip().lower()
         broker_label = "IQ Option"
         if broker == "puma":
             broker_label = "PUMA"
         elif broker == "quotex":
             broker_label = "QUOTEX"
-        if is_pusher:
+        if origin == "iq_api_chart":
+            text = (
+                "Como funciona (Análise candles IQ via API — sem MT):\n"
+                "1. O robô NÃO usa MetaTrader nem WebSocket de sinais.\n"
+                "2. Lê candles abertos da IQ (mercado + OTC) e aplica Bollinger em Python.\n"
+                "3. Gera ARM → EXECUTE e opera com Execução IQ = API.\n"
+                "4. Confira no log: 'MODO IQ CHART ATIVO' e 'IQ Chart: varrendo…'."
+            )
+        elif origin == "websocket":
             text = (
                 f"Como funciona ({broker_label} / Modo Nuvem/WebSocket):\n"
                 "1. O robô conecta-se ao servidor de sinais via WebSockets (Pusher).\n"
-                f"2. Ao receber um sinal da nuvem, ele valida sua licença e executa na {broker_label}.\n"
-                "3. Este modo ignora arquivos locais e garante execução em tempo real."
+                f"2. Ao receber um sinal da nuvem (ex.: EA no MT), executa na {broker_label}.\n"
+                "3. Este modo NÃO analisa candles da IQ — só recebe sinais prontos."
             )
         elif broker == "puma":
             text = (
                 "Como funciona (PUMA / Modo Local-MetaTrader):\n"
-                "1. O robô monitora sinais locais ou da nuvem e executa na plataforma PUMA.\n"
-                "2. O fluxo usa o botão '+', OCR no menu de tempo, cronômetro total do trade e leitura de histórico.\n"
-                "3. Configure a aba 'Config PUMA' antes de iniciar o copy trader."
+                "1. O robô monitora arquivos .signal na pasta do MetaTrader.\n"
+                "2. Executa na PUMA por visão/OCR.\n"
+                "3. Configure a aba 'Config PUMA' antes de iniciar."
             )
         elif broker == "quotex":
             text = (
                 "Como funciona (QUOTEX / Modo Local-MetaTrader):\n"
-                "1. O robô monitora sinais locais ou da nuvem e executa na plataforma Quotex.\n"
-                "2. O fluxo usa a busca simples do ativo, valida nome e payout do 1o resultado e digita o tempo no input.\n"
-                "3. Configure a aba 'Config Quotex' antes de iniciar o copy trader."
+                "1. O robô monitora arquivos .signal na pasta do MetaTrader.\n"
+                "2. Executa na Quotex por visão/OCR.\n"
+                "3. Configure a aba 'Config Quotex' antes de iniciar."
             )
         else:
-            text = (
-                "Como funciona (Modo Local/MetaTrader):\n"
-                "1. O robô monitora arquivos .signal na pasta do MetaTrader configurada acima.\n"
-                "2. Ao detectar um novo arquivo, ele lê os dados e troca o ativo no IQ Option.\n"
-                "3. O robô executa a operação direto ou aguarda o toque visual (Armar)."
-            )
+            exec_mode = str(self._copy_trader_execution.currentData() or "vision").strip().lower()
+            if exec_mode == "api":
+                text = (
+                    "Como funciona (MetaTrader local + IQ API):\n"
+                    "1. O EA no MT4/MT5 grava .signal na pasta configurada.\n"
+                    "2. Call/Put e resultado vão pela IQ Option API.\n"
+                    "3. Não é análise de candles da IQ — o setup vem do MetaTrader."
+                )
+            else:
+                text = (
+                    "Como funciona (MetaTrader local + visão/OCR):\n"
+                    "1. O robô monitora arquivos .signal na pasta do MetaTrader.\n"
+                    "2. Executa CALL/PUT na IQ por cliques na tela.\n"
+                    "3. Para candles da IQ sem MT, escolha Origem = Análise candles IQ (API)."
+                )
         self._mt5_info_label.setText(text)
 
-    def _on_signal_source_changed(self, index: int) -> None:
-        """Mostra/esconde campos baseados na origem do sinal."""
-        is_pusher = (index == 1)
-        self._mt5_bridge_path.setEnabled(not is_pusher)
-        self._mt5_port.setEnabled(not is_pusher)
+    def _signal_origin_mode(self) -> str:
+        try:
+            mode = str(self._signal_source.currentData() or "").strip().lower()
+        except Exception:
+            mode = ""
+        if mode in {"local", "websocket", "iq_api_chart"}:
+            return mode
+        # legado por índice
+        try:
+            idx = int(self._signal_source.currentIndex())
+        except Exception:
+            idx = 0
+        if idx == 2:
+            return "iq_api_chart"
+        if idx == 1:
+            return "websocket"
+        return "local"
+
+    def _set_signal_origin_mode(self, mode: str, *, sync_analysis: bool = True) -> None:
+        mode_n = str(mode or "local").strip().lower()
+        if mode_n not in {"local", "websocket", "iq_api_chart"}:
+            mode_n = "local"
+        idx = self._signal_source.findData(mode_n)
+        if idx < 0:
+            idx = 0
+        self._signal_source.blockSignals(True)
+        self._signal_source.setCurrentIndex(idx)
+        self._signal_source.blockSignals(False)
+        self._apply_signal_origin_ui(sync_analysis=sync_analysis)
+
+    def _apply_signal_origin_ui(self, *, sync_analysis: bool = True) -> None:
+        origin = self._signal_origin_mode()
+        is_iq_chart = origin == "iq_api_chart"
+        is_pusher = origin == "websocket"
+        try:
+            self._mt5_bridge_path.setEnabled(origin == "local")
+            self._mt5_port.setEnabled(origin == "local")
+        except Exception:
+            pass
+
+        if sync_analysis:
+            try:
+                want_analysis = "iq_api_chart" if is_iq_chart else "ea"
+                idx_an = self._signal_analysis_source.findData(want_analysis)
+                if idx_an >= 0 and self._signal_analysis_source.currentIndex() != idx_an:
+                    self._signal_analysis_source.blockSignals(True)
+                    self._signal_analysis_source.setCurrentIndex(idx_an)
+                    self._signal_analysis_source.blockSignals(False)
+            except Exception:
+                pass
+
+        if is_iq_chart:
+            try:
+                # IQ Chart exige IQ + API
+                idx_br = self._copy_trader_broker.findData("iq_option")
+                if idx_br >= 0:
+                    self._copy_trader_broker.blockSignals(True)
+                    self._copy_trader_broker.setCurrentIndex(idx_br)
+                    self._copy_trader_broker.blockSignals(False)
+                idx_ex = self._copy_trader_execution.findData("api")
+                if idx_ex >= 0:
+                    self._copy_trader_execution.blockSignals(True)
+                    self._copy_trader_execution.setCurrentIndex(idx_ex)
+                    self._copy_trader_execution.blockSignals(False)
+            except Exception:
+                pass
+
+        try:
+            # Fonte da análise fica amarrada à origem IQ Chart
+            broker = str(self._copy_trader_broker.currentData() or "iq_option").strip().lower()
+            self._signal_analysis_source.setEnabled(broker == "iq_option" and not is_iq_chart)
+        except Exception:
+            pass
+
         self._update_how_it_works_text()
+        self._update_iq_api_controls_enabled()
+        _ = is_pusher  # reservado / clareza
+
+    def _on_signal_source_changed(self, index: int) -> None:
+        """Sincroniza origem (local / websocket / IQ Chart) com análise e Pusher."""
+        _ = index
+        self._apply_signal_origin_ui(sync_analysis=True)
+        # Persiste imediatamente para o próximo start já usar o modo certo
+        try:
+            origin = self._signal_origin_mode()
+            self._editor.save_gui_kv(
+                {
+                    "signal_analysis_source": (
+                        "iq_api_chart" if origin == "iq_api_chart" else "ea"
+                    ),
+                    "copy_trader_execution": (
+                        "api"
+                        if origin == "iq_api_chart"
+                        else str(self._copy_trader_execution.currentData() or "vision")
+                    ),
+                    "copy_trader_broker": (
+                        "iq_option"
+                        if origin == "iq_api_chart"
+                        else str(self._copy_trader_broker.currentData() or "iq_option")
+                    ),
+                }
+            )
+            self._editor.save_pusher_kv({"enabled": origin == "websocket"})
+            labels = {
+                "local": "MetaTrader (arquivos locais)",
+                "websocket": "WebSockets (nuvem)",
+                "iq_api_chart": "Análise candles IQ (API)",
+            }
+            self._append_ui_log(f"[ui] origem dos sinais: {labels.get(origin, origin)}")
+        except Exception as e:
+            logger.error("Erro ao salvar origem dos sinais: %s", e)
 
     def _update_panel_result_first_button(self, enabled: bool) -> None:
         self._btn_panel_result_first.setText(
@@ -4416,15 +6185,14 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             self._append_ui_log(f"[ui] Erro no teste clique {label}: {e}")
 
     def _build_tab_puma_config(self) -> None:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        content = QtWidgets.QWidget()
-        scroll.setWidget(content)
-        lay.addWidget(scroll)
-        content_lay = QtWidgets.QVBoxLayout(content)
-        form = QtWidgets.QFormLayout()
+        w, body, footer = self._ui_tab_shell()
+        body.addWidget(self._ui_header("Configuração PUMA"))
+        body.addWidget(
+            self._ui_hint(
+                "ROIs e pontos de clique da corretora PUMA. Role a página; salvar fica no rodapé."
+            )
+        )
+        g, form = self._ui_group("Janela, ROIs e cliques")
 
         self._puma_window_title_edit = QtWidgets.QLineEdit()
         self._puma_window_title_edit.setPlaceholderText("Puma Broker")
@@ -4600,11 +6368,10 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         row.addWidget(self._btn_puma_operations_click_test)
         form.addRow("Clique Operações:", row)
 
-        self._btn_puma_save = QtWidgets.QPushButton("Salvar Config PUMA")
-        form.addRow("", self._btn_puma_save)
-
-        content_lay.addLayout(form)
-        content_lay.addStretch(1)
+        body.addWidget(g)
+        body.addStretch(1)
+        self._btn_puma_save = self._ui_action_button("Salvar Config PUMA", "#2e7d32")
+        footer.addWidget(self._btn_puma_save)
         self._tabs.addTab(w, "Config PUMA")
 
         self._btn_puma_chart_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._puma_chart_x1, self._puma_chart_y1, "PUMA ROI gráfico P1"))
@@ -4722,15 +6489,14 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             ed.installEventFilter(self)
 
     def _build_tab_quotex_config(self) -> None:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        content = QtWidgets.QWidget()
-        scroll.setWidget(content)
-        lay.addWidget(scroll)
-        content_lay = QtWidgets.QVBoxLayout(content)
-        form = QtWidgets.QFormLayout()
+        w, body, footer = self._ui_tab_shell()
+        body.addWidget(self._ui_header("Configuração Quotex"))
+        body.addWidget(
+            self._ui_hint(
+                "ROIs e pontos de clique da Quotex. Role a página; salvar fica no rodapé."
+            )
+        )
+        g, form = self._ui_group("Janela, ROIs e cliques")
 
         self._quotex_window_title_edit = QtWidgets.QLineEdit()
         self._quotex_window_title_edit.setPlaceholderText("Quotex")
@@ -4815,11 +6581,10 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._quotex_min_payout_spin.setValue(85.0)
         form.addRow("Payout mínimo aceito:", self._quotex_min_payout_spin)
 
-        self._btn_quotex_save = QtWidgets.QPushButton("Salvar Config Quotex")
-        form.addRow("", self._btn_quotex_save)
-
-        content_lay.addLayout(form)
-        content_lay.addStretch(1)
+        body.addWidget(g)
+        body.addStretch(1)
+        self._btn_quotex_save = self._ui_action_button("Salvar Config Quotex", "#2e7d32")
+        footer.addWidget(self._btn_quotex_save)
         self._tabs.addTab(w, "Config Quotex")
 
         self._btn_quotex_name_p1.clicked.connect(lambda: self._capture_roi_corner_into(self._quotex_name_x1, self._quotex_name_y1, "QUOTEX ROI nome P1", broker="quotex"))
@@ -6654,6 +8419,31 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             asset_name_ocr_confirm_enabled = self._asset_name_ocr_confirm_enabled.isChecked()
             asset_require_symbol_match = self._asset_require_symbol_match.isChecked()
             broker = str(self._copy_trader_broker.currentData() or "iq_option").strip().lower()
+            copy_trader_execution = str(self._copy_trader_execution.currentData() or "vision").strip().lower()
+            if copy_trader_execution not in {"vision", "api"}:
+                copy_trader_execution = "vision"
+            iq_api_account_type = str(self._iq_api_account_type.currentData() or "PRACTICE").strip().upper()
+            if iq_api_account_type not in {"PRACTICE", "REAL"}:
+                iq_api_account_type = "PRACTICE"
+            iq_api_instrument_mode = str(self._iq_api_instrument_mode.currentData() or "auto").strip().lower()
+            if iq_api_instrument_mode not in {"auto", "digital", "binary"}:
+                iq_api_instrument_mode = "auto"
+            signal_analysis_source = str(self._signal_analysis_source.currentData() or "ea").strip().lower()
+            if signal_analysis_source not in {"ea", "iq_api_chart"}:
+                signal_analysis_source = "ea"
+            bb_timeframe = str(self._bb_timeframe.currentData() or "M5").strip().upper() or "M5"
+            bb_signal_mode = str(self._bb_signal_mode.currentData() or "touch_pattern").strip().lower()
+            bb_near = int(self._bb_near_tolerance.value())
+            bb_pen = int(self._bb_min_penetration.value())
+            bb_use_ema = bool(self._bb_use_ema.isChecked())
+            bb_assets_scope = str(self._bb_assets_scope.currentData() or "all").strip().lower()
+            if bb_assets_scope not in {"all", "otc", "non_otc", "selected"}:
+                bb_assets_scope = "all"
+            bb_assets_csv = self._bb_assets_csv.text().strip()
+            if bb_assets_scope == "selected" and not bb_assets_csv:
+                self._append_ui_log(
+                    "[ui] aviso: 'Somente lista abaixo' sem CSV — a análise IQ Chart não terá ativos."
+                )
             iq_asset_mode = str(self._iq_asset_mode.currentData() or "digital").strip().lower()
             roi_str = self._asset_name_roi_edit.text().strip()
             first_result_roi_str = self._asset_first_result_roi_edit.text().strip()
@@ -6664,8 +8454,13 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
             input_pt_str = self._asset_input_click_edit.text().strip()
             trends_pt_str = self._pt_fields.get("asset_trends_click").text().strip() if self._pt_fields.get("asset_trends_click") else ""
             
-            # Pusher Config
-            pusher_enabled = (self._signal_source.currentIndex() == 1)
+            # Origem: local | websocket | iq_api_chart
+            origin = self._signal_origin_mode()
+            pusher_enabled = origin == "websocket"
+            if origin == "iq_api_chart":
+                signal_analysis_source = "iq_api_chart"
+                copy_trader_execution = "api"
+                broker = "iq_option"
 
             gui_kv = {
                 "mt5_bridge_path": mt5_path,
@@ -6678,6 +8473,18 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 "asset_name_ocr_confirm_enabled": asset_name_ocr_confirm_enabled,
                 "asset_require_symbol_match": asset_require_symbol_match,
                 "copy_trader_broker": broker,
+                "copy_trader_execution": copy_trader_execution,
+                "iq_api_account_type": iq_api_account_type,
+                "iq_api_instrument_mode": iq_api_instrument_mode,
+                "signal_analysis_source": signal_analysis_source,
+                "bb_timeframe": bb_timeframe,
+                "bb_signal_mode": bb_signal_mode,
+                "bb_near_tolerance_points": bb_near,
+                "bb_min_penetration_points": bb_pen,
+                "bb_use_ema": bb_use_ema,
+                "bb_assets_auto_otc": bb_assets_scope != "selected",
+                "bb_assets_scope": bb_assets_scope,
+                "bb_assets_csv": bb_assets_csv,
                 "iq_asset_mode": iq_asset_mode,
                 "history_result_read_mode": self._history_result_read_mode_from_ui(),
             }
@@ -6786,6 +8593,37 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 self._copy_trader_broker.blockSignals(True)
                 self._copy_trader_broker.setCurrentIndex(idx)
                 self._copy_trader_broker.blockSignals(False)
+            exec_mode = str(getattr(cfg.gui, "copy_trader_execution", "vision") or "vision").strip().lower()
+            if exec_mode not in {"vision", "api"}:
+                exec_mode = "vision"
+            idx_exec = self._copy_trader_execution.findData(exec_mode)
+            if idx_exec < 0:
+                idx_exec = self._copy_trader_execution.findData("vision")
+            if idx_exec >= 0:
+                self._copy_trader_execution.blockSignals(True)
+                self._copy_trader_execution.setCurrentIndex(idx_exec)
+                self._copy_trader_execution.blockSignals(False)
+            acc = str(getattr(cfg.gui, "iq_api_account_type", "PRACTICE") or "PRACTICE").strip().upper()
+            if acc not in {"PRACTICE", "REAL"}:
+                acc = "PRACTICE"
+            idx_acc = self._iq_api_account_type.findData(acc)
+            if idx_acc < 0:
+                idx_acc = self._iq_api_account_type.findData("PRACTICE")
+            if idx_acc >= 0:
+                self._iq_api_account_type.blockSignals(True)
+                self._iq_api_account_type.setCurrentIndex(idx_acc)
+                self._iq_api_account_type.blockSignals(False)
+            instr = str(getattr(cfg.gui, "iq_api_instrument_mode", "auto") or "auto").strip().lower()
+            if instr not in {"auto", "digital", "binary"}:
+                instr = "auto"
+            idx_instr = self._iq_api_instrument_mode.findData(instr)
+            if idx_instr < 0:
+                idx_instr = self._iq_api_instrument_mode.findData("auto")
+            if idx_instr >= 0:
+                self._iq_api_instrument_mode.blockSignals(True)
+                self._iq_api_instrument_mode.setCurrentIndex(idx_instr)
+                self._iq_api_instrument_mode.blockSignals(False)
+            self._update_iq_api_controls_enabled()
             iq_mode = str(getattr(cfg.gui, "iq_asset_mode", "digital") or "digital").strip().lower()
             idx_mode = self._iq_asset_mode.findData(iq_mode)
             if idx_mode < 0:
@@ -6794,6 +8632,60 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                 self._iq_asset_mode.blockSignals(True)
                 self._iq_asset_mode.setCurrentIndex(idx_mode)
                 self._iq_asset_mode.blockSignals(False)
+            analysis = str(getattr(cfg.gui, "signal_analysis_source", "ea") or "ea").strip().lower()
+            if analysis not in {"ea", "iq_api_chart"}:
+                analysis = "ea"
+            idx_an = self._signal_analysis_source.findData(analysis)
+            if idx_an < 0:
+                idx_an = self._signal_analysis_source.findData("ea")
+            if idx_an >= 0:
+                self._signal_analysis_source.blockSignals(True)
+                self._signal_analysis_source.setCurrentIndex(idx_an)
+                self._signal_analysis_source.blockSignals(False)
+            tf = str(getattr(cfg.gui, "bb_timeframe", "M5") or "M5").strip().upper()
+            idx_tf = self._bb_timeframe.findData(tf)
+            if idx_tf < 0:
+                idx_tf = self._bb_timeframe.findData("M5")
+            if idx_tf >= 0:
+                self._bb_timeframe.blockSignals(True)
+                self._bb_timeframe.setCurrentIndex(idx_tf)
+                self._bb_timeframe.blockSignals(False)
+            bb_mode = str(getattr(cfg.gui, "bb_signal_mode", "touch_pattern") or "touch_pattern").strip().lower()
+            idx_bb = self._bb_signal_mode.findData(bb_mode)
+            if idx_bb < 0:
+                idx_bb = self._bb_signal_mode.findData("touch_pattern")
+            if idx_bb >= 0:
+                self._bb_signal_mode.blockSignals(True)
+                self._bb_signal_mode.setCurrentIndex(idx_bb)
+                self._bb_signal_mode.blockSignals(False)
+            try:
+                self._bb_near_tolerance.blockSignals(True)
+                self._bb_near_tolerance.setValue(int(getattr(cfg.gui, "bb_near_tolerance_points", 5) or 5))
+                self._bb_near_tolerance.blockSignals(False)
+                self._bb_min_penetration.blockSignals(True)
+                self._bb_min_penetration.setValue(int(getattr(cfg.gui, "bb_min_penetration_points", 20) or 20))
+                self._bb_min_penetration.blockSignals(False)
+                self._bb_use_ema.blockSignals(True)
+                self._bb_use_ema.setChecked(bool(getattr(cfg.gui, "bb_use_ema", True)))
+                self._bb_use_ema.blockSignals(False)
+            except Exception:
+                pass
+            self._bb_assets_scope.blockSignals(True)
+            scope = str(getattr(cfg.gui, "bb_assets_scope", "all") or "all").strip().lower()
+            if scope not in {"all", "otc", "non_otc", "selected"}:
+                # legado: se auto_otc=false, trata como lista manual
+                scope = "selected" if not bool(getattr(cfg.gui, "bb_assets_auto_otc", True)) else "all"
+            idx_scope = self._bb_assets_scope.findData(scope)
+            if idx_scope < 0:
+                idx_scope = self._bb_assets_scope.findData("all")
+            if idx_scope >= 0:
+                self._bb_assets_scope.setCurrentIndex(idx_scope)
+            self._bb_assets_scope.blockSignals(False)
+            self._bb_assets_csv.blockSignals(True)
+            self._bb_assets_csv.setText(str(getattr(cfg.gui, "bb_assets_csv", "") or ""))
+            self._bb_assets_csv.blockSignals(False)
+            self._update_bb_assets_csv_hint()
+            self._update_iq_api_controls_enabled()
             try:
                 self._signal_max_age.setValue(int(getattr(cfg.gui, "signal_max_age_seconds", 50.0) or 50.0))
             except Exception:
@@ -6835,23 +8727,34 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
                     f"{cfg.gui.asset_trends_click.x},{cfg.gui.asset_trends_click.y}"
                 )
             
-            # Recarrega a origem de sinais conforme o estado salvo.
-            pusher_enabled = bool(getattr(getattr(cfg, "api", None), "pusher", None) and getattr(cfg.api.pusher, "enabled", False))
-            self._signal_source.setCurrentIndex(1 if pusher_enabled else 0)
-            self._on_signal_source_changed(self._signal_source.currentIndex())
+            # Origem dos sinais: IQ Chart tem prioridade sobre Pusher.
+            analysis = str(getattr(cfg.gui, "signal_analysis_source", "ea") or "ea").strip().lower()
+            pusher_enabled = bool(
+                getattr(getattr(cfg, "api", None), "pusher", None)
+                and getattr(cfg.api.pusher, "enabled", False)
+            )
+            if analysis == "iq_api_chart":
+                origin = "iq_api_chart"
+            elif pusher_enabled:
+                origin = "websocket"
+            else:
+                origin = "local"
+            self._set_signal_origin_mode(origin, sync_analysis=True)
             self._update_how_it_works_text()
 
         except Exception as e:
             logger.error("Erro ao atualizar MT5 config na UI: %s", e)
 
+
     def _build_tab_logs(self) -> None:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
+        w, body, footer = self._ui_tab_page()
+        body.addWidget(self._ui_header("Logs em tempo real"))
+        body.addWidget(self._ui_hint("Acompanhe pings de preço e eventos do robô."))
+
         self._logs_tabs = QtWidgets.QTabWidget()
         self._logs_tabs.setUsesScrollButtons(True)
         self._logs_tabs.tabBar().setExpanding(False)
         self._logs_tabs.tabBar().setElideMode(QtCore.Qt.TextElideMode.ElideRight)
-        lay.addWidget(self._logs_tabs)
 
         self._log_prices = QtWidgets.QPlainTextEdit()
         self._log_prices.setReadOnly(True)
@@ -6861,11 +8764,31 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         self._log_events.setReadOnly(True)
         self._logs_tabs.addTab(self._log_events, "Eventos")
 
+        body.addWidget(self._logs_tabs, 1)
         self._tabs.addTab(w, "Logs")
+
+
     def _build_tab_tests(self) -> None:
         w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
-        form = QtWidgets.QFormLayout()
+        outer = QtWidgets.QVBoxLayout(w)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(10)
+        outer.addWidget(self._ui_header("Testes e visão"))
+        outer.addWidget(
+            self._ui_hint(
+                "Simule abertura de ativo e visualize o ROI. Role os parâmetros se necessário; "
+                "a prévia e o log ocupam a área principal."
+            )
+        )
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setMaximumHeight(300)
+        inner = QtWidgets.QWidget()
+        body = QtWidgets.QVBoxLayout(inner)
+        body.setContentsMargins(0, 0, 4, 0)
+        g, form = self._ui_group("Parâmetros do teste")
         self._test_symbol = QtWidgets.QLineEdit()
         self._test_symbol.setPlaceholderText("Ex.: USD/CAD ou USDCAD")
         self._test_panel_price = QtWidgets.QLineEdit()
@@ -6932,14 +8855,9 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         row.addWidget(self._test_dry_run)
         row.addStretch(1)
         form.addRow("Opções", row)
-        lay.addLayout(form)
-        test_btn_row = QtWidgets.QHBoxLayout()
-        self._btn_test_run = QtWidgets.QPushButton("Executar teste (arm-vision)")
-        self._btn_test_asset_select = QtWidgets.QPushButton("Testar Seleção Completa do Ativo")
-        test_btn_row.addWidget(self._btn_test_run)
-        test_btn_row.addWidget(self._btn_test_asset_select)
-        test_btn_row.addStretch(1)
-        lay.addLayout(test_btn_row)
+        body.addWidget(g)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
 
         vis_row = QtWidgets.QHBoxLayout()
         self._btn_vision_snap = QtWidgets.QPushButton("Ver ROI (snapshot)")
@@ -6956,11 +8874,12 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         vis_row.addWidget(self._chk_vision_live)
         vis_row.addWidget(self._vision_fps)
         vis_row.addStretch(1)
-        lay.addLayout(vis_row)
+        outer.addLayout(vis_row)
+
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         self._vision_img = QtWidgets.QLabel("Sem imagem")
         self._vision_img.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self._vision_img.setMinimumHeight(260)
+        self._vision_img.setMinimumHeight(220)
         self._vision_img.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
         self._vision_img.installEventFilter(self)
         split.addWidget(self._vision_img)
@@ -6970,10 +8889,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         split.addWidget(self._test_log)
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 1)
-        lay.addWidget(split, 1)
+        outer.addWidget(split, 1)
 
-        lay.addStretch(1)
+        test_btn_row = QtWidgets.QHBoxLayout()
+        self._btn_test_run = self._ui_action_button("Executar teste (arm-vision)", "#1976d2")
+        self._btn_test_asset_select = self._ui_action_button("Testar seleção completa do ativo", "#455a64")
+        test_btn_row.addWidget(self._btn_test_run, 1)
+        test_btn_row.addWidget(self._btn_test_asset_select, 1)
+        outer.addLayout(test_btn_row)
+
         self._tabs.addTab(w, "Testes")
+
         try:
             self._test_step_delay.setValue(float(self._api_asset_step_delay.value()))
             self._test_stage_delay.setValue(float(self._api_asset_after_open_delay.value()))
@@ -7271,11 +9197,425 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         txt = "\n".join(lines) + "\n"
         p.write_text(txt, encoding="utf-8")
 
+    def _save_iq_credentials(self) -> None:
+        try:
+            email = self._iq_email.text().strip()
+            password = self._iq_password.text()
+            if not email or not str(password).strip():
+                self._append_ui_log("[ui] informe e-mail e senha da IQ antes de salvar.")
+                return
+            existing = self._read_env_file()
+            existing["IQ_EMAIL"] = email
+            existing["IQ_PASSWORD"] = str(password)
+            lines = [f"{k}={existing[k]}" for k in existing]
+            self._env_path().write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.environ["IQ_EMAIL"] = email
+            os.environ["IQ_PASSWORD"] = str(password)
+            self._append_ui_log(f"[ui] login IQ salvo no .env (e-mail: {email})")
+        except Exception as e:
+            self._append_ui_log(f"[ui] falha ao salvar login IQ: {e}")
+            logger.error("Erro ao salvar IQ_EMAIL/IQ_PASSWORD: %s", e)
+
+    def _set_iq_api_test_status(self, text: str, *, color: str = "#9aa3b5") -> None:
+        try:
+            self._iq_test_status.setText(str(text))
+            self._iq_test_status.setStyleSheet(f"color: {color}; font-weight: bold;")
+        except Exception:
+            pass
+
+    @QtCore.Slot(str, str)
+    def _on_iq_api_test_status(self, text: str, color: str = "#9aa3b5") -> None:
+        self._set_iq_api_test_status(text, color=color or "#9aa3b5")
+        try:
+            self._append_ui_log(f"[iq-api-teste] {text}")
+        except Exception:
+            pass
+
+    @QtCore.Slot()
+    def _on_iq_api_test_finished(self) -> None:
+        self._iq_api_test_running = False
+        self._update_iq_api_controls_enabled()
+
+    @QtCore.Slot()
+    def _on_iq_test_assets_loaded(self) -> None:
+        self._iq_api_assets_loading = False
+        assets: list[str] = []
+        try:
+            raw = getattr(self, "_iq_test_assets_pending", None)
+            if isinstance(raw, (list, tuple)):
+                assets = [str(a).strip() for a in raw if str(a).strip()]
+        except Exception:
+            assets = []
+        self._iq_test_assets_pending = None
+        try:
+            prev = str(self._iq_test_symbol.currentText() or "").strip()
+            self._fill_searchable_combo(self._iq_test_symbol, assets, preferred=prev)
+            # Abre a lista já preenchida para o usuário perceber o select.
+            if assets:
+                QtCore.QTimer.singleShot(120, self._open_iq_test_symbol_list)
+        except Exception as e:
+            logger.error("Erro ao preencher combo de ativos do teste: %s", e)
+        self._update_iq_api_controls_enabled()
+        if assets:
+            self._set_iq_api_test_status(
+                f"Lista atualizada: {len(assets)} ativos. Use ▼ Lista ou digite para pesquisar.",
+                color="#66bb6a",
+            )
+            self._append_ui_log(
+                f"[iq-api-teste] {len(assets)} ativos abertos carregados no seletor "
+                f"(count={self._iq_test_symbol.count()})."
+            )
+        else:
+            self._set_iq_api_test_status(
+                "Nenhum ativo aberto retornado. Você ainda pode digitar o símbolo.",
+                color="#ffb74d",
+            )
+
+    @QtCore.Slot()
+    def _on_iq_test_assets_finished(self) -> None:
+        self._iq_api_assets_loading = False
+        self._update_iq_api_controls_enabled()
+
+    def _refresh_iq_test_open_assets(self) -> None:
+        if bool(getattr(self, "_iq_api_assets_loading", False)) or bool(
+            getattr(self, "_iq_api_test_running", False)
+        ):
+            self._append_ui_log("[iq-api-teste] aguarde o processo atual terminar.")
+            return
+
+        broker = str(self._copy_trader_broker.currentData() or "iq_option").strip().lower()
+        if broker != "iq_option":
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Ativos IQ",
+                "Selecione a corretora IQ OPTION nesta aba.",
+            )
+            return
+
+        email = str(self._iq_email.text() or "").strip()
+        password = str(self._iq_password.text() or "")
+        if not email or not password.strip():
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Ativos IQ",
+                "Preencha e-mail e senha IQ nesta aba antes de atualizar a lista.",
+            )
+            return
+
+        account = str(self._iq_api_account_type.currentData() or "PRACTICE").strip().upper() or "PRACTICE"
+        scope = str(self._iq_test_assets_filter.currentData() or "all").strip().lower() or "all"
+
+        proc = getattr(self, "_proc", None)
+        if proc is not None and proc.poll() is None:
+            confirm = QtWidgets.QMessageBox.question(
+                self,
+                "Monitoramento ligado",
+                (
+                    "O Copy Trader está ligado. Isso deixa a listagem lenta ou travada.\n\n"
+                    "Recomendado: clique em Parar e atualize os ativos de novo.\n\n"
+                    "Continuar mesmo assim?"
+                ),
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if confirm != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+
+        try:
+            self._inject_env_from_ui()
+        except Exception:
+            pass
+
+        self._iq_api_assets_loading = True
+        self._update_iq_api_controls_enabled()
+        self._set_iq_api_test_status(
+            f"Buscando ativos abertos na IQ ({scope})…",
+            color="#42a5f5",
+        )
+        self._append_ui_log(f"[iq-api-teste] atualizando ativos abertos (filtro={scope})…")
+
+        def _emit(msg: str, color: str = "#9aa3b5") -> None:
+            QtCore.QMetaObject.invokeMethod(
+                self,
+                "_on_iq_api_test_status",
+                QtCore.Qt.ConnectionType.QueuedConnection,
+                QtCore.Q_ARG(str, str(msg)),
+                QtCore.Q_ARG(str, str(color)),
+            )
+
+        def _worker() -> None:
+            done = {"ok": False}
+
+            def _heartbeat() -> None:
+                # Mantém o log vivo enquanto conecta / espera resposta da IQ.
+                secs = 0
+                while not done["ok"] and secs < 40:
+                    time.sleep(3.0)
+                    secs += 3
+                    if done["ok"]:
+                        break
+                    _emit(f"Ainda aguardando a IQ… ({secs}s)", "#ffb74d")
+
+            hb = threading.Thread(target=_heartbeat, daemon=True)
+            hb.start()
+            try:
+                from .iq_api_broker import IqApiBroker
+
+                api = IqApiBroker(
+                    email=email,
+                    password=password,
+                    account_type=account,
+                    instrument_mode="binary",
+                    connect_timeout_seconds=15.0,
+                )
+                _emit(f"Conectando IQ ({account}) para listar ativos…", "#42a5f5")
+                # refresh_actives=False: a listagem já chama get_all_init_v2 uma vez
+                api.ensure_connected(refresh_actives=False)
+                _emit("Conectado. Consultando turbo/binary abertos…", "#66bb6a")
+                assets = api.list_open_actives_for_trade(scope=scope)
+                done["ok"] = True
+                self._iq_test_assets_pending = list(assets)
+                QtCore.QMetaObject.invokeMethod(
+                    self,
+                    "_on_iq_test_assets_loaded",
+                    QtCore.Qt.ConnectionType.QueuedConnection,
+                )
+            except Exception as e:
+                done["ok"] = True
+                _emit(f"Falha ao listar ativos: {e}", "#ef5350")
+                logger.exception("Erro ao listar ativos abertos IQ para teste")
+                QtCore.QMetaObject.invokeMethod(
+                    self,
+                    "_on_iq_test_assets_finished",
+                    QtCore.Qt.ConnectionType.QueuedConnection,
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_iq_api_order_test(self) -> None:
+        if bool(getattr(self, "_iq_api_test_running", False)):
+            self._append_ui_log("[iq-api-teste] já há um teste em andamento.")
+            return
+
+        broker = str(self._copy_trader_broker.currentData() or "iq_option").strip().lower()
+        if broker != "iq_option":
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Teste IQ API",
+                "Selecione a corretora IQ OPTION nesta aba para testar a API.",
+            )
+            return
+
+        symbol = ""
+        try:
+            symbol = str(self._iq_test_symbol.currentText() or "").strip()
+        except Exception:
+            symbol = ""
+        if not symbol:
+            QtWidgets.QMessageBox.warning(self, "Teste IQ API", "Informe o ativo (ex.: EURUSD-OTC).")
+            return
+
+        email = str(self._iq_email.text() or "").strip()
+        password = str(self._iq_password.text() or "")
+        if not email or not password.strip():
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Teste IQ API",
+                "Preencha e-mail e senha IQ nesta aba (e, se quiser, salve no .env).",
+            )
+            return
+
+        account = str(self._iq_api_account_type.currentData() or "PRACTICE").strip().upper() or "PRACTICE"
+        if account == "REAL":
+            confirm = QtWidgets.QMessageBox.question(
+                self,
+                "Conta REAL",
+                (
+                    "A conta selecionada é REAL.\n\n"
+                    f"Deseja enviar ordem de teste em {symbol} com dinheiro real?"
+                ),
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if confirm != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+
+        timeframe = str(self._iq_test_timeframe.currentData() or "M1").strip().upper() or "M1"
+        direction = str(self._iq_test_direction.currentData() or "call").strip().lower() or "call"
+        amount = float(self._iq_test_amount.value())
+        wait_result = bool(self._iq_test_wait_result.isChecked())
+        # Teste: respeita o instrumento escolhido (não força turbo no modo digital).
+        instrument = str(self._iq_api_instrument_mode.currentData() or "auto").strip().lower() or "auto"
+
+        proc = getattr(self, "_proc", None)
+        if proc is not None and proc.poll() is None:
+            confirm = QtWidgets.QMessageBox.question(
+                self,
+                "Monitoramento ligado",
+                (
+                    "O Copy Trader / monitoramento está em execução.\n\n"
+                    "Isso abre outra sessão IQ e costuma atrasar ou travar o teste de ordem.\n"
+                    "Recomendado: clique em Parar e rode o teste de novo.\n\n"
+                    "Continuar mesmo assim?"
+                ),
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if confirm != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+
+        # Mantém credenciais da UI disponíveis para a API neste processo.
+        try:
+            self._inject_env_from_ui()
+        except Exception:
+            pass
+
+        self._iq_api_test_running = True
+        self._update_iq_api_controls_enabled()
+        self._set_iq_api_test_status(
+            f"Conectando e enviando {direction.upper()} {symbol} {timeframe} $ {amount:.2f}…",
+            color="#42a5f5",
+        )
+        self._append_ui_log(
+            f"[iq-api-teste] iniciando: {symbol} {direction.upper()} {timeframe} "
+            f"$ {amount:.2f} conta={account} instrumento={instrument} aguardar={wait_result}"
+        )
+
+        def _emit(msg: str, color: str = "#9aa3b5") -> None:
+            QtCore.QMetaObject.invokeMethod(
+                self,
+                "_on_iq_api_test_status",
+                QtCore.Qt.ConnectionType.QueuedConnection,
+                QtCore.Q_ARG(str, str(msg)),
+                QtCore.Q_ARG(str, str(color)),
+            )
+
+        def _worker() -> None:
+            try:
+                from .iq_api_broker import IqApiBroker, normalize_iq_active
+
+                active_norm = normalize_iq_active(symbol)
+                api = IqApiBroker(
+                    email=email,
+                    password=password,
+                    account_type=account,
+                    instrument_mode=instrument,
+                )
+                _emit(f"Conectando IQ ({account})…", "#42a5f5")
+                api.ensure_connected()
+                bal = None
+                try:
+                    bal = api.get_balance()
+                except Exception:
+                    bal = None
+                if bal is not None:
+                    _emit(f"Conectado. Saldo aproximado: $ {float(bal):.2f}", "#66bb6a")
+                else:
+                    _emit("Conectado.", "#66bb6a")
+
+                _emit("Atualizando lista de ativos (opcode turbo/binary)…", "#42a5f5")
+                try:
+                    api.refresh_actives()
+                except Exception as e:
+                    _emit(f"Aviso ao atualizar ativos: {e}", "#ffb74d")
+
+                mode_lbl = {
+                    "digital": "DIGITAL",
+                    "binary": "BINÁRIA/TURBO",
+                    "auto": "AUTO (turbo→digital)",
+                }.get(str(instrument).lower(), str(instrument).upper())
+                _emit(
+                    f"Enviando ordem {mode_lbl}: ativo={active_norm} {direction.upper()} "
+                    f"{timeframe} $ {amount:.2f}…",
+                    "#42a5f5",
+                )
+                order = api.place_option(
+                    symbol=symbol,
+                    direction=direction,
+                    amount=amount,
+                    timeframe=timeframe,
+                    dry_run=False,
+                )
+                if not order.ok:
+                    err = str(order.error or "desconhecido")
+                    tip = ""
+                    el = err.lower()
+                    if "smaller than the allowed minimum" in el or "abaixo do mínimo" in el:
+                        tip = (
+                            " | Dica: na REAL o mínimo do turbo costuma ser $2+. "
+                            "Aumente o valor e teste de novo."
+                        )
+                    elif "invalid instrument" in el or "sem_quotes" in el:
+                        tip = (
+                            " | Dica: Digital via API está instável nesta conta — "
+                            "use instrumento 'Só binárias' e valor >= mínimo."
+                        )
+                    _emit(
+                        f"Falha ao enviar: {err} "
+                        f"(ativo={order.active or active_norm}){tip}",
+                        "#ef5350",
+                    )
+                    return
+
+                _emit(
+                    f"Ordem OK: id={order.order_id} modo={order.mode or instrument} "
+                    f"ativo={order.active} {order.direction.upper()} "
+                    f"{order.duration_minutes}m $ {order.amount:.2f}",
+                    "#66bb6a",
+                )
+                if not wait_result:
+                    _emit("Envio concluído (sem aguardar resultado).", "#9aa3b5")
+                    return
+
+                _emit(
+                    f"Aguardando resultado (~{int(order.duration_minutes)} min + margem)…",
+                    "#ffb74d",
+                )
+                done = api.wait_result(order)
+                if done.win is True:
+                    _emit(
+                        f"RESULTADO: WIN | lucro $ {float(done.profit or 0.0):.2f} "
+                        f"| id={done.order_id}",
+                        "#66bb6a",
+                    )
+                elif done.win is False:
+                    _emit(
+                        f"RESULTADO: LOSS | prejuízo $ {abs(float(done.profit or 0.0)):.2f} "
+                        f"| id={done.order_id}",
+                        "#ef5350",
+                    )
+                else:
+                    _emit(
+                        f"RESULTADO: indefinido ({done.error or 'timeout/sem check'}) "
+                        f"| id={done.order_id}",
+                        "#ffb74d",
+                    )
+            except Exception as e:
+                _emit(f"Erro no teste: {e}", "#ef5350")
+                logger.exception("Erro no teste de ordem IQ API")
+            finally:
+                QtCore.QMetaObject.invokeMethod(
+                    self,
+                    "_on_iq_api_test_finished",
+                    QtCore.Qt.ConnectionType.QueuedConnection,
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _refresh_env(self) -> None:
         env = self._read_env_file()
         panel_key = env.get("ROBO_PANEL_API_KEY") or os.environ.get("ROBO_PANEL_API_KEY", "")
         try:
             self._env_panel_key.setText(str(panel_key))
+        except Exception:
+            pass
+        try:
+            iq_email = env.get("IQ_EMAIL") or os.environ.get("IQ_EMAIL", "")
+            iq_pass = env.get("IQ_PASSWORD") or os.environ.get("IQ_PASSWORD", "")
+            if hasattr(self, "_iq_email"):
+                self._iq_email.setText(str(iq_email or ""))
+            if hasattr(self, "_iq_password") and iq_pass:
+                self._iq_password.setText(str(iq_pass))
         except Exception:
             pass
         try:
@@ -7291,6 +9631,15 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
         pk = self._env_panel_key.text().strip()
         if pk:
             os.environ["ROBO_PANEL_API_KEY"] = pk
+        try:
+            email = self._iq_email.text().strip() if hasattr(self, "_iq_email") else ""
+            password = self._iq_password.text() if hasattr(self, "_iq_password") else ""
+            if email:
+                os.environ["IQ_EMAIL"] = email
+            if str(password).strip():
+                os.environ["IQ_PASSWORD"] = str(password)
+        except Exception:
+            pass
 
     def _save_env(self) -> None:
         self._inject_env_from_ui()
@@ -8600,6 +10949,17 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
     def _start_mt5_monitor(self, dry_run: bool = False) -> None:
         # Primeiro salva a configuração atual (importante para o modo Nuvem/Local)
         self._save_mt5_config()
+        try:
+            self._inject_env_from_ui()
+            # Se o usuário digitou login na aba e ainda não clicou Salvar, garante persistência
+            email = self._iq_email.text().strip() if hasattr(self, "_iq_email") else ""
+            password = self._iq_password.text() if hasattr(self, "_iq_password") else ""
+            if email and str(password).strip():
+                existing = self._read_env_file()
+                if existing.get("IQ_EMAIL") != email or existing.get("IQ_PASSWORD") != str(password):
+                    self._save_iq_credentials()
+        except Exception:
+            pass
         
         port = int(self._mt5_port.value())
         action_idx = int(self._mt5_action.currentIndex())
@@ -8691,17 +11051,19 @@ class RoboManagerWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def _update_mt5_status_online(self) -> None:
-        is_pusher = (self._signal_source.currentIndex() == 1)
-        if is_pusher:
+        origin = self._signal_origin_mode()
+        if origin == "iq_api_chart":
+            self._mt5_status_label.setText("Status: IQ CHART ATIVO (candles API)")
+        elif origin == "websocket":
             self._mt5_status_label.setText("Status: CONECTADO À NUVEM (WebSocket)")
         else:
             self._mt5_status_label.setText("Status: CONECTADO (Recebendo Sinais/Pings)")
             
         self._mt5_status_label.setStyleSheet("font-weight: bold; color: #4CAF50; margin-top: 5px;")
         
-        # Se for local, volta para aguardando em 15s (timeout de ping). 
-        # Se for nuvem, mantemos o status até que ocorra um erro de conexão.
-        if not is_pusher:
+        # Local: volta para aguardando em 15s (timeout de ping).
+        # Nuvem / IQ Chart: mantém status ativo.
+        if origin == "local":
             QtCore.QTimer.singleShot(15000, self._update_mt5_status_offline)
 
     @QtCore.Slot()

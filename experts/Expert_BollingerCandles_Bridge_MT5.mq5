@@ -1,6 +1,6 @@
 #property copyright "Copyright 2026, GC Softwares"
 #property link      "https://gcsoftwares.com"
-#property version   "1.00"
+#property version   "1.01"
 #property strict
 #property description "Port MT5 do Expert_BollingerCandles_Bridge"
 
@@ -49,6 +49,7 @@ input(name="Fonte do sinal | Nome da estrategia enviado ao painel") string InpSi
 input(name="Logs detalhados | Mostra eventos e acoes no Diario") bool InpEnableLog = true;
 input(name="Logs verbosos | Mostra detalhes extras dos sinais") bool InpVerboseSignals = true;
 input(name="Enviar sinal ao painel | Ativa envio do sinal e do resultado") bool InpEnviarSinalPainel = true;
+input(name="Resultado gale virtual | Apos LOSS, avalia a proxima vela como Gale 1 e envia ao painel") bool InpEnviarResultadoGaleVirtual = true;
 
 input group "Alertas"
 input(name="Alerta pop-up | Mostra aviso na tela do terminal") bool InpEnableSignalAlert = true;
@@ -534,6 +535,17 @@ string   g_pendingSignalTf = "";
 string   g_pendingFonte = "";
 string   g_pendingPattern = "";
 bool     g_pendingUseEntryBarOpen = false;
+
+// Gale virtual 1: apos LOSS da entrada, avalia a proxima vela e reporta ao painel.
+bool     g_galePendingActive = false;
+bool     g_galePendingIsCall = false;
+double   g_galePendingEntryPrice = 0.0;
+datetime g_galePendingEntryBarTime = 0;
+datetime g_galePendingSignalTs = 0;
+string   g_galePendingSignalKey = "";
+string   g_galePendingSignalTf = "";
+string   g_galePendingFonte = "";
+int      g_galePendingLevel = 1;
 int      g_consecutiveLosses = 0;
 int      g_blockRemainingSignals = 0;
 ENUM_BB_SIGNAL_MODE g_signalModeCurrent = BB_SIGNAL_TOUCH_RSI_PATTERN;
@@ -1185,6 +1197,7 @@ int OnInit()
 void OnDeinit(const int reason)
 {
    EventKillTimer();
+   _ClearGalePending();
    _RebuildScalperScoresFromHistory();
    _WriteBacktestReportTxt();
    if(_UseMasterUiMode() && _UseSharedUiState() && _CurrentMasterUiChartId() == ChartID())
@@ -1205,6 +1218,7 @@ void OnTick()
    if(g_Bars < MathMax(10, InpBollingerPeriod + 5)) return;
    _ManageScalperRunnerPositions();
    _ProcessPendingVirtualResult();
+   _ProcessPendingGaleVirtualResult();
    _ProcessSkipCyclePending();
    _TryPreCloseSignal();
 
@@ -2396,7 +2410,7 @@ string _FmtMMSS(int seconds)
 
 bool _AnyEvaluationPendingLocal()
 {
-   return(g_pendingActive || g_skipPendingActive);
+   return(g_pendingActive || g_skipPendingActive || g_galePendingActive);
 }
 
 int _EvaluationRemainingSeconds()
@@ -2406,6 +2420,8 @@ int _EvaluationRemainingSeconds()
       barTime = g_skipPendingEntryBarTime;
    else if(g_pendingActive)
       barTime = g_pendingEntryBarTime;
+   else if(g_galePendingActive)
+      barTime = g_galePendingEntryBarTime;
    if(barTime <= 0) return(-1);
    return((int)((barTime + _CurrentTfSeconds()) - TimeCurrent()));
 }
@@ -7085,6 +7101,57 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    _RefreshChartUi();
 }
 
+void _ClearGalePending()
+{
+   g_galePendingActive = false;
+   g_galePendingIsCall = false;
+   g_galePendingEntryPrice = 0.0;
+   g_galePendingEntryBarTime = 0;
+   g_galePendingSignalTs = 0;
+   g_galePendingSignalKey = "";
+   g_galePendingSignalTf = "";
+   g_galePendingFonte = "";
+   g_galePendingLevel = 1;
+}
+
+void _StartGalePendingAfterLoss()
+{
+   if(!InpEnviarResultadoGaleVirtual) return;
+   if(StringLen(g_pendingSignalKey) <= 0 || g_pendingSignalTs <= 0) return;
+
+   long periodSec = PeriodSeconds(_Period);
+   if(periodSec <= 0) periodSec = 60;
+   datetime galeBarTime = (datetime)((long)g_pendingEntryBarTime + periodSec);
+   if(galeBarTime <= 0) return;
+
+   int galeShift = iBarShift(_Symbol, _Period, galeBarTime, true);
+   double galeEntry = 0.0;
+   if(galeShift >= 0)
+      galeEntry = iOpen(_Symbol, _Period, galeShift);
+   if(galeEntry <= 0.0)
+      galeEntry = iClose(_Symbol, _Period, iBarShift(_Symbol, _Period, g_pendingEntryBarTime, true));
+   if(galeEntry <= 0.0)
+      galeEntry = g_pendingEntryPrice;
+   if(galeEntry <= 0.0) return;
+
+   g_galePendingActive = true;
+   g_galePendingIsCall = g_pendingIsCall;
+   g_galePendingEntryPrice = galeEntry;
+   g_galePendingEntryBarTime = galeBarTime;
+   g_galePendingSignalTs = g_pendingSignalTs;
+   g_galePendingSignalKey = g_pendingSignalKey;
+   g_galePendingSignalTf = g_pendingSignalTf;
+   g_galePendingFonte = g_pendingFonte;
+   g_galePendingLevel = 1;
+
+   if(InpEnableLog)
+      Print("Gale virtual 1 agendado: ", _Symbol, " ",
+            (g_galePendingIsCall ? "call" : "put"),
+            " signal_key=", g_galePendingSignalKey,
+            " gale_bar=", TimeToString(galeBarTime, TIME_DATE|TIME_MINUTES),
+            " entry=", DoubleToString(galeEntry, _Digits));
+}
+
 void _ProcessPendingVirtualResult()
 {
    if(!g_pendingActive) return;
@@ -7122,6 +7189,11 @@ void _ProcessPendingVirtualResult()
       Print("Virtual pending fechado: ", _Symbol, " ", (g_pendingIsCall ? "call" : "put"), " result=", resultValue,
             " entry=", DoubleToString(entryPrice, _Digits), " close=", DoubleToString(closePrice, _Digits));
 
+   if(resultValue == "loss")
+      _StartGalePendingAfterLoss();
+   else
+      _ClearGalePending();
+
    g_skipLastResult = _ToUpper(resultValue);
    g_skipLastSymbol = _Symbol;
    g_skipLastSent = true;
@@ -7140,6 +7212,62 @@ void _ProcessPendingVirtualResult()
    g_pendingFonte = "";
    g_pendingPattern = "";
    g_pendingUseEntryBarOpen = false;
+}
+
+void _ProcessPendingGaleVirtualResult()
+{
+   if(!g_galePendingActive) return;
+   if(!InpEnviarResultadoGaleVirtual)
+   {
+      _ClearGalePending();
+      return;
+   }
+
+   int shift = iBarShift(_Symbol, _Period, g_galePendingEntryBarTime, true);
+   if(shift < 0 || shift == 0) return;
+
+   double closePrice = iClose(_Symbol, _Period, shift);
+   if(closePrice <= 0.0) return;
+   double entryPrice = g_galePendingEntryPrice;
+   if(entryPrice <= 0.0)
+      entryPrice = iOpen(_Symbol, _Period, shift);
+   if(entryPrice <= 0.0) return;
+
+   double tol = MathMax(0, InpResultTolerancePoints) * g_Point;
+   double diff = (g_galePendingIsCall ? (closePrice - entryPrice) : (entryPrice - closePrice));
+   string resultValue = "draw";
+   if(diff > tol) resultValue = "win";
+   else if(diff < -tol) resultValue = "loss";
+
+   double profitEstimate = diff / g_Point;
+   int galeLevel = MathMax(1, g_galePendingLevel);
+   bool winOnGale = (resultValue == "win");
+
+   _SendCloudSignalResult(_Symbol,
+      (g_galePendingIsCall ? "call" : "put"),
+      g_galePendingSignalTf,
+      g_galePendingSignalTs,
+      g_galePendingSignalKey,
+      resultValue,
+      profitEstimate,
+      closePrice,
+      TimeCurrent(),
+      g_galePendingFonte,
+      true,
+      galeLevel,
+      winOnGale);
+
+   if(InpEnableLog)
+      Print("Gale virtual ", galeLevel, " fechado: ", _Symbol, " ",
+            (g_galePendingIsCall ? "call" : "put"),
+            " result=", resultValue,
+            (winOnGale ? " [WIN NO GALE]" : ""),
+            " entry=", DoubleToString(entryPrice, _Digits),
+            " close=", DoubleToString(closePrice, _Digits),
+            " signal_key=", g_galePendingSignalKey);
+
+   _ClearGalePending();
+   _RefreshChartUi();
 }
 
 bool _SendCloudExecuteSignal(string symbol, string direction, string timeframe, double bandPrice, string levelId, datetime signalTs, string signalKey, string pattern, datetime touchBarTime)
@@ -7197,7 +7325,7 @@ bool _SendCloudExecuteSignal(string symbol, string direction, string timeframe, 
    return(ok);
 }
 
-bool _SendCloudSignalResult(string symbol, string direction, string timeframe, datetime signalTs, string signalKey, string resultValue, double profitEstimate, double closePrice, datetime resolvedTs, string fonte)
+bool _SendCloudSignalResult(string symbol, string direction, string timeframe, datetime signalTs, string signalKey, string resultValue, double profitEstimate, double closePrice, datetime resolvedTs, string fonte, bool isGale = false, int galeLevel = 0, bool winOnGale = false)
 {
    string sym = _NormalizeSymbol(symbol);
    string dir = _NormalizeDirection(direction);
@@ -7207,21 +7335,34 @@ bool _SendCloudSignalResult(string symbol, string direction, string timeframe, d
    if(resultNorm != "win" && resultNorm != "loss" && resultNorm != "draw" && resultNorm != "unknown")
       resultNorm = "unknown";
    if(StringLen(signalKey) == 0 || signalTs <= 0) return(false);
-   if(_WasSignalResultSent(signalKey, resultNorm)) return(true);
+
+   int galeLvl = (isGale ? MathMax(1, galeLevel) : 0);
+   bool winGale = (isGale && winOnGale && resultNorm == "win");
+   if(_WasSignalResultSent(signalKey, resultNorm, galeLvl)) return(true);
    if(!InpEnviarSinalPainel)
    {
-      _MarkSignalResultSent(signalKey, resultNorm, resolvedTs);
+      _MarkSignalResultSent(signalKey, resultNorm, resolvedTs, galeLvl);
       if(InpEnableLog)
-         Print("Envio ao painel desativado. Resultado local mantido. signal_key=", signalKey, " result=", resultNorm);
+         Print("Envio ao painel desativado. Resultado local mantido. signal_key=", signalKey, " result=", resultNorm,
+               (isGale ? " gale=1" : ""));
       return(true);
    }
    if(MQLInfoInteger(MQL_TESTER) != 0)
    {
-      _MarkSignalResultSent(signalKey, resultNorm, resolvedTs);
+      _MarkSignalResultSent(signalKey, resultNorm, resolvedTs, galeLvl);
       if(InpEnableLog)
-         Print("Tester: envio de resultado ao servidor ignorado. signal_key=", signalKey, " result=", resultNorm);
+         Print("Tester: envio de resultado ao servidor ignorado. signal_key=", signalKey, " result=", resultNorm,
+               (isGale ? " gale=1" : ""));
       return(true);
    }
+
+   string resultLabel = "DRAW";
+   if(resultNorm == "win")
+      resultLabel = (winGale ? ("WIN (Gale " + IntegerToString(galeLvl) + ")") : "WIN");
+   else if(resultNorm == "loss")
+      resultLabel = (isGale ? ("LOSS (Gale " + IntegerToString(galeLvl) + ")") : "LOSS");
+   else if(resultNorm == "unknown")
+      resultLabel = "UNKNOWN";
 
    string json = "{";
    if(StringLen(_Trim(InpRobotId)) > 0)
@@ -7233,20 +7374,44 @@ bool _SendCloudSignalResult(string symbol, string direction, string timeframe, d
    json += ",\"event\":\"signal_result\"";
    json += ",\"signal_key\":\"" + signalKey + "\"";
    json += ",\"result\":\"" + resultNorm + "\"";
+   json += ",\"effective_result\":\"" + resultNorm + "\"";
+   json += ",\"result_label\":\"" + resultLabel + "\"";
    json += ",\"profit_estimate\":" + DoubleToString(profitEstimate, 2);
    json += ",\"close_price\":" + DoubleToString(closePrice, _Digits);
    json += ",\"resolved_ts\":" + IntegerToString((int)resolvedTs);
    json += ",\"fonte\":\"" + _ResolveSignalFonte(fonte) + "\"";
    json += ",\"source\":\"metatrader\"";
+   if(isGale)
+   {
+      json += ",\"is_gale\":true";
+      json += ",\"gale_level\":" + IntegerToString(galeLvl);
+      json += ",\"gale_step\":" + IntegerToString(galeLvl);
+      json += ",\"result_stage\":\"gale\"";
+      json += ",\"win_on_gale\":" + (winGale ? "true" : "false");
+      if(winGale)
+         json += ",\"status\":\"fechado / win (gale " + IntegerToString(galeLvl) + ")\"";
+      else
+         json += ",\"status\":\"fechado / " + resultNorm + " (gale " + IntegerToString(galeLvl) + ")\"";
+   }
+   else
+   {
+      json += ",\"is_gale\":false";
+      json += ",\"win_on_gale\":false";
+      json += ",\"gale_level\":0";
+      json += ",\"gale_step\":0";
+      json += ",\"result_stage\":\"entry\"";
+      json += ",\"status\":\"fechado / " + resultNorm + "\"";
+   }
    json += "}";
 
    string response = "";
    int status = 0;
-   bool ok = _PostSignalJson(json, "Resultado", response, status);
+   bool ok = _PostSignalJson(json, (isGale ? "Resultado Gale" : "Resultado"), response, status);
    if(ok)
    {
-      _MarkSignalResultSent(signalKey, resultNorm, resolvedTs);
-      Print("Resultado enviado signal_key=", signalKey, " result=", resultNorm);
+      _MarkSignalResultSent(signalKey, resultNorm, resolvedTs, galeLvl);
+      Print("Resultado enviado signal_key=", signalKey, " result=", resultNorm,
+            (isGale ? (winGale ? " [WIN NO GALE]" : " [GALE]") : ""));
    }
    return(ok);
 }
@@ -7419,7 +7584,7 @@ string _BuildSignalKey(string symbol, string direction, string timeframe, dateti
    return("sig_" + sym + "_" + dir + "_" + tf + "_" + IntegerToString((int)signalTs) + "_" + _SignalHashSuffix(seed));
 }
 
-string _SignalResultSentKey(string signalKey, string result)
+string _SignalResultSentKey(string signalKey, string result, int galeLevel = 0)
 {
    string safeSignalKey = "";
    for(int i=0; i<StringLen(signalKey); i++)
@@ -7431,18 +7596,21 @@ string _SignalResultSentKey(string signalKey, string result)
    if(StringLen(safeSignalKey) == 0) safeSignalKey = "empty";
    string rid = _Trim(InpRobotId);
    if(StringLen(rid) == 0) rid = "robot";
-   return("GC_SIG_RESULT_" + rid + "_" + safeSignalKey + "_" + _ToUpper(result));
+   string key = "GC_SIG_RESULT_" + rid + "_" + safeSignalKey + "_" + _ToUpper(result);
+   if(galeLevel > 0)
+      key += "_G" + IntegerToString(galeLevel);
+   return(key);
 }
 
-bool _WasSignalResultSent(string signalKey, string result)
+bool _WasSignalResultSent(string signalKey, string result, int galeLevel = 0)
 {
-   string k = _SignalResultSentKey(signalKey, result);
+   string k = _SignalResultSentKey(signalKey, result, galeLevel);
    return(GlobalVariableCheck(k) && GlobalVariableGet(k) > 0.0);
 }
 
-void _MarkSignalResultSent(string signalKey, string result, datetime at)
+void _MarkSignalResultSent(string signalKey, string result, datetime at, int galeLevel = 0)
 {
-   GlobalVariableSet(_SignalResultSentKey(signalKey, result), (double)at);
+   GlobalVariableSet(_SignalResultSentKey(signalKey, result, galeLevel), (double)at);
 }
 
 string _GetTimeframeString()

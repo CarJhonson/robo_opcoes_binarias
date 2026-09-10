@@ -608,6 +608,154 @@ class AwaitingResultEntry:
     signal_ctx: MendSignalContext
     execute_ts: float
     result_deadline_ts: float
+    stake_used: float = 0.0
+
+
+@dataclass
+class MendRecoverySettings:
+    enabled: bool = False
+    base_stake: float = 2.0
+    payout_rate: float = 0.85
+    target_profit: float = 0.0
+    max_stake: float = 500.0
+    round_step: float = 0.01
+
+
+@dataclass
+class MendRecoveryState:
+    loss_to_recover: float = 0.0
+    last_stake: float = 0.0
+    last_result: str = ""
+    ops_count: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "loss_to_recover": float(self.loss_to_recover),
+            "last_stake": float(self.last_stake),
+            "last_result": str(self.last_result or ""),
+            "ops_count": int(self.ops_count),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> "MendRecoveryState":
+        if not isinstance(raw, dict):
+            return cls()
+        return cls(
+            loss_to_recover=float(raw.get("loss_to_recover") or 0.0),
+            last_stake=float(raw.get("last_stake") or 0.0),
+            last_result=str(raw.get("last_result") or ""),
+            ops_count=max(0, int(raw.get("ops_count") or 0)),
+        )
+
+
+def _round_mend_stake(value: float, step: float = 0.01) -> float:
+    safe_step = max(0.01, float(step or 0.01))
+    rounded = round(float(value) / safe_step) * safe_step
+    return round(max(safe_step, rounded), 2)
+
+
+def resolve_mend_recovery_settings(cfg) -> MendRecoverySettings:
+    gui = getattr(cfg, "gui", None)
+    payout_cfg = float(getattr(cfg, "payout", 0.85) or 0.85)
+    payout_raw = float(getattr(gui, "mend_recovery_payout_rate", 0.0) or 0.0) if gui is not None else 0.0
+    payout = payout_raw if payout_raw > 0 else payout_cfg
+    payout = max(0.01, min(0.99, float(payout)))
+    base = max(0.01, float(getattr(gui, "mend_recovery_base_stake", 2.0) or 2.0)) if gui else 2.0
+    target = max(0.0, float(getattr(gui, "mend_recovery_target_profit", 0.0) or 0.0)) if gui else 0.0
+    if target <= 0:
+        target = _round_mend_stake(base * payout)
+    return MendRecoverySettings(
+        enabled=bool(getattr(gui, "mend_recovery_enabled", False)) if gui is not None else False,
+        base_stake=float(base),
+        payout_rate=float(payout),
+        target_profit=float(target),
+        max_stake=max(base, float(getattr(gui, "mend_recovery_max_stake", 500.0) or 500.0)) if gui else 500.0,
+        round_step=max(0.01, float(getattr(gui, "mend_recovery_round_step", 0.01) or 0.01)) if gui else 0.01,
+    )
+
+
+def calc_mend_recovery_stake(
+    settings: MendRecoverySettings,
+    loss_to_recover: float,
+) -> tuple[float, float, float, str]:
+    """
+    Calcula lote para cobrir prejuízo acumulado + lucro alvo configurável.
+
+    Retorna (stake, tp_profit_esperado, target_profit_usado, descricao).
+    Fórmula: stake * payout >= loss_to_recover + target_profit
+    """
+    payout = max(0.01, min(0.99, float(settings.payout_rate)))
+    base = max(0.01, float(settings.base_stake))
+    target = max(0.0, float(settings.target_profit))
+    loss = max(0.0, float(loss_to_recover))
+
+    if not settings.enabled or loss <= 0:
+        stake = _round_mend_stake(base, settings.round_step)
+        stake = min(stake, float(settings.max_stake))
+        tp_profit = _round_mend_stake(stake * payout)
+        desc = f"MEND recovery: mão base $ {stake:.2f} (TP ~$ {tp_profit:.2f})"
+        return stake, tp_profit, target, desc
+
+    required = loss + target
+    stake = required / payout
+    stake = max(base, stake)
+    stake = min(stake, float(settings.max_stake))
+    stake = _round_mend_stake(stake, settings.round_step)
+    tp_profit = _round_mend_stake(stake * payout)
+    desc = (
+        f"MEND recovery: prejuízo $ {loss:.2f} + alvo $ {target:.2f} "
+        f"=> lote $ {stake:.2f} (TP ~$ {tp_profit:.2f} @ {payout * 100:.0f}%)"
+    )
+    return stake, tp_profit, target, desc
+
+
+def apply_mend_recovery_result(
+    state: MendRecoveryState,
+    *,
+    result: str,
+    stake_used: float,
+) -> MendRecoveryState:
+    res = str(result or "").strip().lower()
+    stake = max(0.0, float(stake_used))
+    if res == "win":
+        return MendRecoveryState(
+            loss_to_recover=0.0,
+            last_stake=stake,
+            last_result="win",
+            ops_count=int(state.ops_count) + 1,
+        )
+    if res == "loss":
+        return MendRecoveryState(
+            loss_to_recover=_round_mend_stake(float(state.loss_to_recover) + stake),
+            last_stake=stake,
+            last_result="loss",
+            ops_count=int(state.ops_count) + 1,
+        )
+    return MendRecoveryState(
+        loss_to_recover=float(state.loss_to_recover),
+        last_stake=stake,
+        last_result=res or "draw",
+        ops_count=int(state.ops_count) + 1,
+    )
+
+
+def _attach_mend_recovery_to_payload(
+    payload: dict[str, object],
+    *,
+    stake: float,
+    loss_to_recover: float,
+    target_profit: float,
+    tp_profit: float,
+    description: str,
+    recovery_enabled: bool,
+) -> None:
+    payload["stake"] = float(stake)
+    payload["stake_value"] = float(stake)
+    payload["mend_recovery_enabled"] = bool(recovery_enabled)
+    payload["mend_recovery_loss"] = float(loss_to_recover)
+    payload["mend_recovery_target_profit"] = float(target_profit)
+    payload["mend_recovery_tp_profit"] = float(tp_profit)
+    payload["mend_recovery_description"] = str(description or "")
 
 
 @dataclass(frozen=True)
@@ -1126,6 +1274,8 @@ def build_panel_signal_from_card(
     source_name: str,
     action: str = "execute",
     signal_key: str | None = None,
+    stake: float | None = None,
+    recovery_meta: dict[str, object] | None = None,
 ) -> dict[str, object]:
     action_value = str(action or "execute").strip().lower()
     if action_value not in {"arm", "execute"}:
@@ -1162,6 +1312,17 @@ def build_panel_signal_from_card(
         payload["confidence_percent"] = int(card.confidence)
     if card.precision is not None:
         payload["precision_percent"] = int(card.precision)
+    if stake is not None and float(stake) > 0:
+        meta = dict(recovery_meta or {})
+        _attach_mend_recovery_to_payload(
+            payload,
+            stake=float(stake),
+            loss_to_recover=float(meta.get("loss_to_recover") or 0.0),
+            target_profit=float(meta.get("target_profit") or 0.0),
+            tp_profit=float(meta.get("tp_profit") or 0.0),
+            description=str(meta.get("description") or ""),
+            recovery_enabled=bool(meta.get("enabled", False)),
+        )
     return payload
 
 
@@ -1191,13 +1352,17 @@ def build_panel_result_payload(
     result: MendWebResult,
     signal_ctx: MendSignalContext,
     source_name: str,
+    stake_used: float | None = None,
+    recovery_state: MendRecoveryState | None = None,
 ) -> dict[str, object]:
     now_ts = float(time.time())
+    stake_num = max(0.0, float(stake_used or 0.0))
+    payout_guess = 0.85
     profit_estimate = 0.0
     if result.result == "win":
-        profit_estimate = 1.0
+        profit_estimate = _round_mend_stake(stake_num * payout_guess) if stake_num > 0 else 1.0
     elif result.result == "loss":
-        profit_estimate = -1.0
+        profit_estimate = -stake_num if stake_num > 0 else -1.0
     win_on_gale = bool(result.win_on_gale) and result.result == "win"
     gale_level = int(result.gale_level or 0) if win_on_gale else 0
     gale_step = gale_level if win_on_gale else 0
@@ -1241,6 +1406,12 @@ def build_panel_result_payload(
         payload["status"] = f"fechado / win (gale {gale_step})"
     else:
         payload["status"] = f"fechado / {str(result.result).strip().lower()}"
+    if stake_num > 0:
+        payload["stake_used"] = float(stake_num)
+        payload["stake"] = float(stake_num)
+    if recovery_state is not None:
+        payload["mend_recovery_loss_after"] = float(recovery_state.loss_to_recover)
+        payload["mend_recovery_last_result"] = str(recovery_state.last_result or "")
     return payload
 
 
@@ -1319,11 +1490,12 @@ def _card_key_from_ctx(signal_ctx: MendSignalContext) -> str:
 
 
 class MendCardMonitorStateStore:
-    """Persiste cards ja publicados para evitar reenvio ao reiniciar o monitor."""
+    """Persiste cards ja publicados e estado de recuperacao de loss."""
 
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
         self._cards: dict[str, dict[str, object]] = {}
+        self._recovery = MendRecoveryState()
         self.load()
 
     def load(self) -> None:
@@ -1337,14 +1509,26 @@ class MendCardMonitorStateStore:
         cards = raw.get("cards") if isinstance(raw, dict) else None
         if isinstance(cards, dict):
             self._cards = {str(k): dict(v) for k, v in cards.items() if isinstance(v, dict)}
+        self._recovery = MendRecoveryState.from_dict(raw.get("recovery") if isinstance(raw, dict) else None)
 
     def save(self) -> None:
-        payload = {"version": 1, "cards": self._cards}
+        payload = {
+            "version": 2,
+            "cards": self._cards,
+            "recovery": self._recovery.to_dict(),
+        }
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             self._path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             logger.exception("MEND state: falha ao salvar %s", self._path)
+
+    def get_recovery(self) -> MendRecoveryState:
+        return MendRecoveryState.from_dict(self._recovery.to_dict())
+
+    def set_recovery(self, state: MendRecoveryState) -> None:
+        self._recovery = MendRecoveryState.from_dict(state.to_dict())
+        self.save()
 
     def prune(self, *, now: float, max_age_seconds: float) -> None:
         keep_seconds = max(600.0, float(max_age_seconds) * 3.0)
@@ -1575,6 +1759,31 @@ def run_mend_card_monitor(
     state_file = Path(state_path) if str(state_path or "").strip() else Path(str(config_path)).resolve().parent / "mend_card_monitor_state.json"
     state_store = MendCardMonitorStateStore(state_file)
     state_store.prune(now=time.time(), max_age_seconds=max_age_value)
+    recovery_settings = resolve_mend_recovery_settings(cfg)
+    recovery_state = state_store.get_recovery()
+    if recovery_settings.enabled:
+        logger.info(
+            "MEND recovery ATIVO: base=$ %.2f payout=%.0f%% alvo=$ %.2f prejuizo=$ %.2f",
+            recovery_settings.base_stake,
+            recovery_settings.payout_rate * 100.0,
+            recovery_settings.target_profit,
+            recovery_state.loss_to_recover,
+        )
+
+    def _plan_recovery_stake() -> tuple[float, dict[str, object]]:
+        stake, tp_profit, target_profit, desc = calc_mend_recovery_stake(
+            recovery_settings,
+            recovery_state.loss_to_recover,
+        )
+        meta: dict[str, object] = {
+            "enabled": bool(recovery_settings.enabled),
+            "loss_to_recover": float(recovery_state.loss_to_recover),
+            "target_profit": float(target_profit),
+            "tp_profit": float(tp_profit),
+            "description": str(desc),
+        }
+        return float(stake), meta
+
     last_detected_key = ""
     last_connection_log_at = 0.0
     last_wait_log_at = 0.0
@@ -1655,12 +1864,15 @@ def run_mend_card_monitor(
                 if card_key not in armed_keys:
                     signal_ts = float(now)
                     signal_key = build_mend_signal_key(card, timeframe=timeframe_value, signal_ts=signal_ts)
+                    planned_stake, recovery_meta = _plan_recovery_stake()
                     arm_payload = build_panel_signal_from_card(
                         card,
                         timeframe=timeframe_value,
                         source_name=source_value,
                         action="arm",
                         signal_key=signal_key,
+                        stake=planned_stake,
+                        recovery_meta=recovery_meta,
                     )
                     signal_ctx = MendSignalContext(
                         symbol=card.symbol,
@@ -1711,6 +1923,8 @@ def run_mend_card_monitor(
                             advance_seconds,
                             status_code,
                         )
+                        if recovery_settings.enabled:
+                            logger.info("MEND recovery (ARM): %s", recovery_meta.get("description"))
                         if status_code is None and bool(dry_run):
                             logger.info("Payload ARM: %s", json.dumps(arm_payload, ensure_ascii=False))
                 else:
@@ -1739,12 +1953,15 @@ def run_mend_card_monitor(
                 if now < float(entry.execute_at):
                     continue
                 execute_card = entry.card
+                planned_stake, recovery_meta = _plan_recovery_stake()
                 execute_payload = build_panel_signal_from_card(
                     execute_card,
                     timeframe=timeframe_value,
                     source_name=source_value,
                     action="execute",
                     signal_key=entry.signal_ctx.signal_key,
+                    stake=planned_stake,
+                    recovery_meta=recovery_meta,
                 )
                 execute_payload["signal_ts_arm"] = float(entry.signal_ctx.signal_ts)
                 if on_signal is not None:
@@ -1774,6 +1991,7 @@ def run_mend_card_monitor(
                         signal_ctx=execute_ctx,
                         execute_ts=float(execute_payload.get("ts") or now),
                         result_deadline_ts=float(execute_payload.get("ts") or now) + _result_wait_seconds(execute_ctx.timeframe),
+                        stake_used=float(planned_stake),
                     )
                     scraper.clear_result_cache()
                     logger.info(
@@ -1783,6 +2001,8 @@ def run_mend_card_monitor(
                         execute_card.entry_time,
                         status_code,
                     )
+                    if recovery_settings.enabled:
+                        logger.info("MEND recovery (EXECUTE): %s", recovery_meta.get("description"))
                     if status_code is None and bool(dry_run):
                         logger.info("Payload EXECUTE: %s", json.dumps(execute_payload, ensure_ascii=False))
 
@@ -1803,10 +2023,33 @@ def run_mend_card_monitor(
                         trade_result.result.upper(),
                     )
                 else:
+                    stake_used = 0.0
+                    await_entry = awaiting_result.get(signal_ctx.signal_key)
+                    if await_entry is not None:
+                        stake_used = float(await_entry.stake_used or 0.0)
+                    if stake_used <= 0 and recovery_state.last_stake > 0:
+                        stake_used = float(recovery_state.last_stake)
+
+                    if recovery_settings.enabled and stake_used > 0:
+                        recovery_state = apply_mend_recovery_result(
+                            recovery_state,
+                            result=trade_result.result,
+                            stake_used=stake_used,
+                        )
+                        state_store.set_recovery(recovery_state)
+                        logger.info(
+                            "MEND recovery: %s stake=$ %.2f | prejuizo a recuperar=$ %.2f",
+                            trade_result.result.upper(),
+                            stake_used,
+                            recovery_state.loss_to_recover,
+                        )
+
                     result_payload = build_panel_result_payload(
                         result=trade_result,
                         signal_ctx=signal_ctx,
                         source_name=source_value,
+                        stake_used=stake_used if stake_used > 0 else None,
+                        recovery_state=recovery_state if recovery_settings.enabled else None,
                     )
                     result_dedupe_key = trade_result.result_key(signal_ctx.signal_key)
                     result_card_key = _card_key_from_ctx(signal_ctx)

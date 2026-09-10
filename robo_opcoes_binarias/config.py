@@ -110,6 +110,36 @@ class GuiMultiAssetConfig:
 @dataclass(frozen=True)
 class GuiConfig:
     copy_trader_broker: str = "iq_option"
+    # vision = cliques/OCR | api = IQ Option via iqoptionapi (sem tela)
+    copy_trader_execution: str = "vision"
+    iq_api_account_type: str = "PRACTICE"
+    iq_api_instrument_mode: str = "auto"
+    # ea = sinais do MetaTrader/EA | iq_api_chart = Bollinger nos candles da IQ (sem MT)
+    signal_analysis_source: str = "ea"
+    bb_timeframe: str = "M5"
+    bb_poll_seconds: float = 2.0
+    bb_candle_count: int = 140
+    bb_assets_csv: str = ""
+    bb_assets_auto_otc: bool = True  # legado: se false, não auto-descobre
+    # all | otc | non_otc
+    bb_assets_scope: str = "all"
+    bb_refresh_assets_seconds: float = 300.0
+    bb_signal_mode: str = "touch_pattern"
+    bb_period: int = 20
+    bb_deviation: float = 2.0
+    bb_near_tolerance_points: int = 5
+    bb_min_penetration_points: int = 20
+    bb_require_close_inside: bool = True
+    bb_touch_memory_bars: int = 2
+    bb_cooldown_enabled: bool = True
+    bb_cooldown_minutes: int = 15
+    bb_use_rsi: bool = False
+    bb_rsi_period: int = 19
+    bb_rsi_oversold: float = 28.0
+    bb_rsi_overbought: float = 72.0
+    bb_use_ema: bool = True
+    bb_ema_period: int = 50
+    bb_ema_lookback: int = 40
     roi: Rect | None = None
     grid_roi: Rect | None = None
     grid_seam_px: int = 4
@@ -242,9 +272,23 @@ class GuiConfig:
     mend_card_cdp_url: str = "http://127.0.0.1:9222"
     mend_card_site_url_match: str = "mendindicador.com"
     mend_card_execute_advance_seconds: float = 0.0
+    # Recuperação de loss no MEND Card Monitor (ajusta lote/TP do próximo sinal).
+    mend_recovery_enabled: bool = False
+    mend_recovery_base_stake: float = 2.0
+    mend_recovery_payout_rate: float = 0.0  # 0 = usa payout global do config
+    mend_recovery_target_profit: float = 0.0  # 0 = base_stake * payout (lucro alvo da mão)
+    mend_recovery_max_stake: float = 500.0
+    mend_recovery_round_step: float = 0.01
     mt5_bridge_path: str = ""
     ignore_pings: bool = False
     signal_max_age_seconds: float = 50.0
+    # Entrada inteligente: prepara trade e aguarda taxa melhor antes do clique.
+    # smart_entry_source: off | api (Finnhub etc.) | ea (ARM/EXECUTE do MetaTrader)
+    smart_entry_enabled: bool = True
+    smart_entry_source: str = "ea"
+    smart_entry_offset_pips: float = 1.0
+    smart_entry_max_wait_seconds: float = 0.0
+    smart_entry_poll_seconds: float = 0.25
     expiry_ocr_left_offset: int = 380
     expiry_ocr_top_offset: int = 20
     expiry_ocr_width: int = 460
@@ -401,6 +445,37 @@ class StrategyState:
     meta_plan_done: bool = False
     # Após meta do dia: aguarda virada civil e religa sozinho (estrategia + Copy Trader).
     meta_auto_resume_pending: bool = False
+    # Gestão "Soros Nível 2" (+ SorosGale): 2 mãos por ciclo + Stop Win/Loss do dia (BRT).
+    # Stop Win = ciclos completos (Passo1 WIN + Passo2 WIN).
+    # Sem SorosGale: Stop Loss = losses no Passo 1 (seguidos e/ou no dia).
+    # Com SorosGale: após N losses no Passo 1 eleva a mão base (x2); loss no nível elevado = SL definitivo.
+    soros_n2_stop_win_cycles: int = 2
+    soros_n2_stop_loss_consec: int = 2
+    soros_n2_stop_loss_day: int = 3
+    # Se False: não encerra o dia por Stop Win / Stop Loss (continua operando).
+    soros_n2_stop_win_enabled: bool = True
+    soros_n2_stop_loss_enabled: bool = True
+    soros_n2_hand: int = 1  # 1 = entrada base | 2 = mão de Soros
+    soros_n2_cycles_today: int = 0
+    soros_n2_step1_losses_today: int = 0
+    soros_n2_step1_consec: int = 0
+    soros_n2_day_date: str = ""  # YYYY-MM-DD em America/Sao_Paulo
+    soros_n2_day_profit: float = 0.0
+    soros_n2_daily_done: bool = False
+    soros_n2_daily_done_reason: str = ""
+    soros_n2_auto_resume_pending: bool = False
+    soros_n2_gale_enabled: bool = True
+    soros_n2_gale_trigger_losses: int = 4  # losses Passo 1 (nível base) para elevar
+    soros_n2_gale_multiplier: float = 2.0
+    soros_n2_gale_level: int = 1  # 1 = mão base | >=2 = recuperação
+    soros_n2_gale_max_level: int = 2  # máximo de níveis (2 = um nível elevado; 3+ opcional)
+    # Se True: loss no nível máximo elevado encerra o dia. Se False: volta à mão base e continua.
+    soros_n2_gale_stop_on_elevated_loss: bool = True
+    # Gestão "Recuperação (próximo sinal)": após LOSS, no próximo sinal
+    # stake = (prejuízo + valor_inicial) / payout , com bônus % opcional.
+    # No WIN o lucro líquido fica = valor da entrada inicial (ex.: $ 2).
+    signal_recovery_bonus: float = 0.0  # legado ($); preferir signal_recovery_bonus_percent
+    signal_recovery_bonus_percent: float = 0.0
     recovery_enabled: bool = False
     soros_gale_enabled: bool = False
     # every_loss | gale_loss_only — com reentrada (Gale 1) + Soros Gale
@@ -650,6 +725,93 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         copy_trader_broker=_coerce_str(gui.get("copy_trader_broker"), GuiConfig.copy_trader_broker)
         if isinstance(gui, dict)
         else GuiConfig.copy_trader_broker,
+        copy_trader_execution=_coerce_str(gui.get("copy_trader_execution"), GuiConfig.copy_trader_execution)
+        if isinstance(gui, dict)
+        else GuiConfig.copy_trader_execution,
+        iq_api_account_type=_coerce_str(gui.get("iq_api_account_type"), GuiConfig.iq_api_account_type)
+        if isinstance(gui, dict)
+        else GuiConfig.iq_api_account_type,
+        iq_api_instrument_mode=_coerce_str(gui.get("iq_api_instrument_mode"), GuiConfig.iq_api_instrument_mode)
+        if isinstance(gui, dict)
+        else GuiConfig.iq_api_instrument_mode,
+        signal_analysis_source=_coerce_str(gui.get("signal_analysis_source"), GuiConfig.signal_analysis_source)
+        if isinstance(gui, dict)
+        else GuiConfig.signal_analysis_source,
+        bb_timeframe=_coerce_str(gui.get("bb_timeframe"), GuiConfig.bb_timeframe)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_timeframe,
+        bb_poll_seconds=_coerce_float(gui.get("bb_poll_seconds"), GuiConfig.bb_poll_seconds)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_poll_seconds,
+        bb_candle_count=_coerce_int(gui.get("bb_candle_count"), GuiConfig.bb_candle_count)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_candle_count,
+        bb_assets_csv=_coerce_str(gui.get("bb_assets_csv"), GuiConfig.bb_assets_csv)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_assets_csv,
+        bb_assets_auto_otc=_coerce_bool(gui.get("bb_assets_auto_otc"), GuiConfig.bb_assets_auto_otc)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_assets_auto_otc,
+        bb_assets_scope=_coerce_str(gui.get("bb_assets_scope"), GuiConfig.bb_assets_scope)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_assets_scope,
+        bb_refresh_assets_seconds=_coerce_float(
+            gui.get("bb_refresh_assets_seconds"), GuiConfig.bb_refresh_assets_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.bb_refresh_assets_seconds,
+        bb_signal_mode=_coerce_str(gui.get("bb_signal_mode"), GuiConfig.bb_signal_mode)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_signal_mode,
+        bb_period=_coerce_int(gui.get("bb_period"), GuiConfig.bb_period) if isinstance(gui, dict) else GuiConfig.bb_period,
+        bb_deviation=_coerce_float(gui.get("bb_deviation"), GuiConfig.bb_deviation)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_deviation,
+        bb_near_tolerance_points=_coerce_int(
+            gui.get("bb_near_tolerance_points"), GuiConfig.bb_near_tolerance_points
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.bb_near_tolerance_points,
+        bb_min_penetration_points=_coerce_int(
+            gui.get("bb_min_penetration_points"), GuiConfig.bb_min_penetration_points
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.bb_min_penetration_points,
+        bb_require_close_inside=_coerce_bool(
+            gui.get("bb_require_close_inside"), GuiConfig.bb_require_close_inside
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.bb_require_close_inside,
+        bb_touch_memory_bars=_coerce_int(gui.get("bb_touch_memory_bars"), GuiConfig.bb_touch_memory_bars)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_touch_memory_bars,
+        bb_cooldown_enabled=_coerce_bool(gui.get("bb_cooldown_enabled"), GuiConfig.bb_cooldown_enabled)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_cooldown_enabled,
+        bb_cooldown_minutes=_coerce_int(gui.get("bb_cooldown_minutes"), GuiConfig.bb_cooldown_minutes)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_cooldown_minutes,
+        bb_use_rsi=_coerce_bool(gui.get("bb_use_rsi"), GuiConfig.bb_use_rsi)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_use_rsi,
+        bb_rsi_period=_coerce_int(gui.get("bb_rsi_period"), GuiConfig.bb_rsi_period)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_rsi_period,
+        bb_rsi_oversold=_coerce_float(gui.get("bb_rsi_oversold"), GuiConfig.bb_rsi_oversold)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_rsi_oversold,
+        bb_rsi_overbought=_coerce_float(gui.get("bb_rsi_overbought"), GuiConfig.bb_rsi_overbought)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_rsi_overbought,
+        bb_use_ema=_coerce_bool(gui.get("bb_use_ema"), GuiConfig.bb_use_ema)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_use_ema,
+        bb_ema_period=_coerce_int(gui.get("bb_ema_period"), GuiConfig.bb_ema_period)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_ema_period,
+        bb_ema_lookback=_coerce_int(gui.get("bb_ema_lookback"), GuiConfig.bb_ema_lookback)
+        if isinstance(gui, dict)
+        else GuiConfig.bb_ema_lookback,
         roi=_parse_rect(gui.get("roi")) if isinstance(gui, dict) else None,
         grid_roi=_parse_rect(gui.get("grid_roi")) if isinstance(gui, dict) else None,
         grid_seam_px=_coerce_int(gui.get("grid_seam_px"), GuiConfig.grid_seam_px) if isinstance(gui, dict) else GuiConfig.grid_seam_px,
@@ -973,6 +1135,41 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         )
         if isinstance(gui, dict)
         else GuiConfig.mend_card_execute_advance_seconds,
+        mend_recovery_enabled=_coerce_bool(
+            gui.get("mend_recovery_enabled"), GuiConfig.mend_recovery_enabled
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.mend_recovery_enabled,
+        mend_recovery_base_stake=max(
+            0.01,
+            _coerce_float(gui.get("mend_recovery_base_stake"), GuiConfig.mend_recovery_base_stake),
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.mend_recovery_base_stake,
+        mend_recovery_payout_rate=max(
+            0.0,
+            _coerce_float(gui.get("mend_recovery_payout_rate"), GuiConfig.mend_recovery_payout_rate),
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.mend_recovery_payout_rate,
+        mend_recovery_target_profit=max(
+            0.0,
+            _coerce_float(gui.get("mend_recovery_target_profit"), GuiConfig.mend_recovery_target_profit),
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.mend_recovery_target_profit,
+        mend_recovery_max_stake=max(
+            0.01,
+            _coerce_float(gui.get("mend_recovery_max_stake"), GuiConfig.mend_recovery_max_stake),
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.mend_recovery_max_stake,
+        mend_recovery_round_step=max(
+            0.01,
+            _coerce_float(gui.get("mend_recovery_round_step"), GuiConfig.mend_recovery_round_step),
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.mend_recovery_round_step,
         mt5_bridge_path=_coerce_str(gui.get("mt5_bridge_path"), GuiConfig.mt5_bridge_path)
         if isinstance(gui, dict)
         else GuiConfig.mt5_bridge_path,
@@ -982,6 +1179,27 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         signal_max_age_seconds=_coerce_float(gui.get("signal_max_age_seconds"), GuiConfig.signal_max_age_seconds)
         if isinstance(gui, dict)
         else GuiConfig.signal_max_age_seconds,
+        smart_entry_enabled=_coerce_bool(gui.get("smart_entry_enabled"), GuiConfig.smart_entry_enabled)
+        if isinstance(gui, dict)
+        else GuiConfig.smart_entry_enabled,
+        smart_entry_source=_coerce_str(gui.get("smart_entry_source"), GuiConfig.smart_entry_source)
+        if isinstance(gui, dict)
+        else GuiConfig.smart_entry_source,
+        smart_entry_offset_pips=_coerce_float(
+            gui.get("smart_entry_offset_pips"), GuiConfig.smart_entry_offset_pips
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.smart_entry_offset_pips,
+        smart_entry_max_wait_seconds=_coerce_float(
+            gui.get("smart_entry_max_wait_seconds"), GuiConfig.smart_entry_max_wait_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.smart_entry_max_wait_seconds,
+        smart_entry_poll_seconds=_coerce_float(
+            gui.get("smart_entry_poll_seconds"), GuiConfig.smart_entry_poll_seconds
+        )
+        if isinstance(gui, dict)
+        else GuiConfig.smart_entry_poll_seconds,
         expiry_ocr_left_offset=_coerce_int(
             gui.get("expiry_ocr_left_offset"), GuiConfig.expiry_ocr_left_offset
         )
@@ -1385,7 +1603,17 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
     strategy_state_raw = raw.get("strategy_state", {})
     strategy_mode_raw = _coerce_str(strategy_state_raw.get("strategy_mode"), "").strip().lower()
     soros_gale_enabled_raw = _coerce_bool(strategy_state_raw.get("soros_gale_enabled"), False)
-    if strategy_mode_raw not in {"classic", "soros_gale", "soros_100", "meta_dias"}:
+    if strategy_mode_raw == "mao_fixa":
+        strategy_mode_raw = "fixed_hand"
+    if strategy_mode_raw not in {
+        "classic",
+        "fixed_hand",
+        "soros_gale",
+        "soros_100",
+        "meta_dias",
+        "signal_recovery",
+        "soros_n2",
+    }:
         strategy_mode_raw = "soros_gale" if soros_gale_enabled_raw else "classic"
 
     strategy_state = StrategyState(
@@ -1403,6 +1631,14 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         gale1_puma_early_normal_seconds=max(
             1,
             min(15, int(_coerce_float(strategy_state_raw.get("gale1_puma_early_normal_seconds"), 1.0))),
+        ),
+        signal_recovery_bonus=max(
+            0.0,
+            _coerce_float(strategy_state_raw.get("signal_recovery_bonus"), 0.0),
+        ),
+        signal_recovery_bonus_percent=max(
+            0.0,
+            _coerce_float(strategy_state_raw.get("signal_recovery_bonus_percent"), 0.0),
         ),
         recovery_enabled=_coerce_bool(strategy_state_raw.get("recovery_enabled"), False),
         soros_gale_enabled=soros_gale_enabled_raw,
@@ -1468,6 +1704,36 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> BotConfig:
         meta_plan_done=_coerce_bool(strategy_state_raw.get("meta_plan_done"), False),
         meta_auto_resume_pending=_coerce_bool(
             strategy_state_raw.get("meta_auto_resume_pending"), False
+        ),
+        soros_n2_stop_win_cycles=max(1, min(20, _coerce_int(strategy_state_raw.get("soros_n2_stop_win_cycles"), 2))),
+        soros_n2_stop_loss_consec=max(1, min(20, _coerce_int(strategy_state_raw.get("soros_n2_stop_loss_consec"), 2))),
+        soros_n2_stop_loss_day=max(1, min(50, _coerce_int(strategy_state_raw.get("soros_n2_stop_loss_day"), 3))),
+        soros_n2_stop_win_enabled=_coerce_bool(strategy_state_raw.get("soros_n2_stop_win_enabled"), True),
+        soros_n2_stop_loss_enabled=_coerce_bool(strategy_state_raw.get("soros_n2_stop_loss_enabled"), True),
+        soros_n2_hand=max(1, min(2, _coerce_int(strategy_state_raw.get("soros_n2_hand"), 1))),
+        soros_n2_cycles_today=max(0, _coerce_int(strategy_state_raw.get("soros_n2_cycles_today"), 0)),
+        soros_n2_step1_losses_today=max(0, _coerce_int(strategy_state_raw.get("soros_n2_step1_losses_today"), 0)),
+        soros_n2_step1_consec=max(0, _coerce_int(strategy_state_raw.get("soros_n2_step1_consec"), 0)),
+        soros_n2_day_date=_coerce_str(strategy_state_raw.get("soros_n2_day_date"), ""),
+        soros_n2_day_profit=_coerce_float(strategy_state_raw.get("soros_n2_day_profit"), 0.0),
+        soros_n2_daily_done=_coerce_bool(strategy_state_raw.get("soros_n2_daily_done"), False),
+        soros_n2_daily_done_reason=_coerce_str(strategy_state_raw.get("soros_n2_daily_done_reason"), ""),
+        soros_n2_auto_resume_pending=_coerce_bool(
+            strategy_state_raw.get("soros_n2_auto_resume_pending"), False
+        ),
+        soros_n2_gale_enabled=_coerce_bool(strategy_state_raw.get("soros_n2_gale_enabled"), True),
+        soros_n2_gale_trigger_losses=max(
+            1, min(50, _coerce_int(strategy_state_raw.get("soros_n2_gale_trigger_losses"), 4))
+        ),
+        soros_n2_gale_multiplier=max(
+            1.0, min(10.0, _coerce_float(strategy_state_raw.get("soros_n2_gale_multiplier"), 2.0))
+        ),
+        soros_n2_gale_level=max(1, min(10, _coerce_int(strategy_state_raw.get("soros_n2_gale_level"), 1))),
+        soros_n2_gale_max_level=max(
+            2, min(10, _coerce_int(strategy_state_raw.get("soros_n2_gale_max_level"), 2))
+        ),
+        soros_n2_gale_stop_on_elevated_loss=_coerce_bool(
+            strategy_state_raw.get("soros_n2_gale_stop_on_elevated_loss"), True
         ),
     )
 

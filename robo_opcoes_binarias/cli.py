@@ -956,6 +956,205 @@ def _puma_gale1_early_thresholds_from_cfg(cfg) -> tuple[int, int]:
     return max(1, min(30, crypto_s)), max(1, min(15, normal_s))
 
 
+def _signal_stake_from_data(data: dict) -> float | None:
+    """Lote/valor enviado pelo sinal (ex.: MEND recovery no payload)."""
+    if not isinstance(data, dict):
+        return None
+    for key in ("stake", "stake_value", "lot", "volume"):
+        raw = data.get(key)
+        if raw is None:
+            continue
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except Exception:
+            continue
+    return None
+
+
+def _resolve_smart_entry_source(gui) -> str:
+    raw = str(getattr(gui, "smart_entry_source", "") or "").strip().lower()
+    if raw in {"off", "api", "ea"}:
+        return raw
+    if bool(getattr(gui, "smart_entry_enabled", False)):
+        return "api"
+    return "off"
+
+
+def _normalize_iq_symbol_key(symbol: str) -> str:
+    return "".join(ch for ch in str(symbol or "").upper() if ch.isalnum())
+
+
+def _resolve_api_symbol_for_signal(symbol: str, cfg) -> str:
+    sym_key = _normalize_iq_symbol_key(symbol)
+    api_obj = getattr(cfg, "api", None)
+    if api_obj is not None:
+        for lv in getattr(api_obj, "levels", None) or []:
+            iq_key = _normalize_iq_symbol_key(getattr(lv, "iq_symbol", "") or "")
+            if iq_key and iq_key == sym_key:
+                api_sym = str(getattr(lv, "api_symbol", "") or "").strip()
+                if api_sym:
+                    return api_sym
+    raw = str(symbol or "").strip().upper()
+    compact = _normalize_iq_symbol_key(raw)
+    if len(compact) == 6 and compact.isalpha():
+        return f"{compact[:3]}/{compact[3:]}"
+    if "/" in raw:
+        return raw.replace(" ", "")
+    return raw.replace(" ", "")
+
+
+def _pip_size_for_symbol(symbol: str) -> float:
+    compact = _normalize_iq_symbol_key(symbol)
+    if compact.endswith("JPY"):
+        return 0.01
+    return 0.0001
+
+
+def _smart_entry_reference_price(data: dict, bot, api_symbol: str, logger) -> float | None:
+    if isinstance(data, dict):
+        for key in ("candle_open", "open_price", "entry_open", "bar_open"):
+            raw = data.get(key)
+            if raw is None:
+                continue
+            try:
+                val = float(raw)
+                if val > 0.0:
+                    return val
+            except Exception:
+                continue
+    try:
+        px = bot._fetch_price_from_api(api_symbol)
+        if px is not None and float(px) > 0.0:
+            logger.info(
+                "SmartEntry: candle_open ausente no sinal; usando preço API como referência (%.6f).",
+                float(px),
+            )
+            return float(px)
+    except Exception:
+        pass
+    return None
+
+
+def _wait_smart_entry_before_click(
+    bot,
+    *,
+    symbol: str,
+    direction: str,
+    signal_data: dict,
+    cfg,
+    expiry_seconds: int,
+    logger,
+) -> tuple[bool, str | None, float | None]:
+    """Prepara aguardo de taxa melhor. Retorna (ok, cancel_msg, entry_price)."""
+    gui = getattr(cfg, "gui", None)
+    if _resolve_smart_entry_source(gui) != "api":
+        return True, None, None
+
+    api_obj = getattr(cfg, "api", None)
+    price_cfg = getattr(api_obj, "price", None) if api_obj is not None else None
+    if price_cfg is None or not bool(getattr(price_cfg, "enabled", False)):
+        msg = (
+            f"Trade cancelado: entrada inteligente ativa, mas api.price.enabled=false "
+            f"({str(symbol or '').upper()})."
+        )
+        return False, msg, None
+
+    api_symbol = _resolve_api_symbol_for_signal(symbol, cfg)
+    ref = _smart_entry_reference_price(signal_data, bot, api_symbol, logger)
+    if ref is None or ref <= 0.0:
+        msg = (
+            f"Trade cancelado: entrada inteligente sem preço de referência "
+            f"(abertura da vela) para {str(symbol or '').upper()}."
+        )
+        return False, msg, None
+
+    try:
+        pips = float(getattr(gui, "smart_entry_offset_pips", 2.0) or 2.0)
+    except Exception:
+        pips = 2.0
+    pips = max(0.0, abs(pips))
+    offset = pips * _pip_size_for_symbol(symbol)
+    direction_norm = str(direction or "").strip().lower()
+
+    if direction_norm == "put":
+        target = float(ref) + float(offset)
+        cond_desc = f"subir até >= {target:.5f} (abertura {ref:.5f} + {pips:g} pips)"
+    else:
+        target = float(ref) - float(offset)
+        cond_desc = f"cair até <= {target:.5f} (abertura {ref:.5f} - {pips:g} pips)"
+
+    try:
+        max_wait = float(getattr(gui, "smart_entry_max_wait_seconds", 0.0) or 0.0)
+    except Exception:
+        max_wait = 0.0
+    if max_wait <= 0.0:
+        max_wait = float(max(15, int(expiry_seconds or 60)))
+    try:
+        poll = float(getattr(gui, "smart_entry_poll_seconds", 0.25) or 0.25)
+    except Exception:
+        poll = 0.25
+    poll = max(0.10, poll)
+
+    sym_up = str(symbol or "").strip().upper()
+    dir_up = direction_norm.upper()
+    logger.info(
+        "SmartEntry: preparado — aguardando taxa melhor %s %s — %s (timeout %.0fs, api=%s).",
+        sym_up,
+        dir_up,
+        cond_desc,
+        max_wait,
+        api_symbol,
+    )
+
+    deadline = time.monotonic() + max_wait
+    last_px: float | None = None
+    last_log_at = 0.0
+    while time.monotonic() < deadline:
+        try:
+            px_raw = bot._fetch_price_from_api(api_symbol)
+        except Exception:
+            px_raw = None
+        if px_raw is not None:
+            try:
+                last_px = float(px_raw)
+            except Exception:
+                last_px = None
+            if last_px is not None:
+                if direction_norm == "put":
+                    matched = last_px >= target
+                else:
+                    matched = last_px <= target
+                if matched:
+                    logger.info(
+                        "SmartEntry: condição atingida px=%.6f target=%.6f ref=%.6f",
+                        last_px,
+                        target,
+                        ref,
+                    )
+                    return True, None, last_px
+        now = time.monotonic()
+        if now - last_log_at >= 5.0:
+            last_log_at = now
+            last_txt = f"{last_px:.5f}" if last_px is not None else "indisponível"
+            logger.info(
+                "SmartEntry: aguardando… %s %s — alvo %s — último preço %s",
+                sym_up,
+                dir_up,
+                f"{target:.5f}",
+                last_txt,
+            )
+        time.sleep(poll)
+
+    last_txt = f"{last_px:.5f}" if last_px is not None else "indisponível"
+    msg = (
+        f"Trade cancelado: {sym_up} {dir_up} — taxa melhor não apareceu "
+        f"({cond_desc}; último preço {last_txt}) dentro de {int(max_wait)}s."
+    )
+    return False, msg, last_px
+
+
 def _strategy_should_skip_new_entries(state) -> tuple[bool, str]:
     """Retorna (pausar, motivo) para novos sinais (metas de sessão / Meta em dias)."""
     try:
@@ -968,6 +1167,9 @@ def _strategy_should_skip_new_entries(state) -> tuple[bool, str]:
                 return True, "meta total Meta em dias — estratégia desligada"
             if mode == "meta_dias" and bool(getattr(state, "meta_daily_done", False)):
                 return True, "meta do dia Meta em dias — estratégia desligada"
+            if mode == "soros_n2" and bool(getattr(state, "soros_n2_daily_done", False)):
+                reason = str(getattr(state, "soros_n2_daily_done_reason", "") or "Stop Win/Loss do dia")
+                return True, f"Soros N2: {reason} — aguarda 00:00 BRT"
             return True, "estratégia desligada"
     except Exception:
         pass
@@ -977,6 +1179,14 @@ def _strategy_should_skip_new_entries(state) -> tuple[bool, str]:
                 return True, "meta total Meta em dias atingida"
             if bool(getattr(state, "meta_daily_done", False)):
                 return True, "meta do dia Meta em dias atingida"
+        except Exception:
+            pass
+        return False, ""
+    if mode == "soros_n2":
+        try:
+            if bool(getattr(state, "soros_n2_daily_done", False)):
+                reason = str(getattr(state, "soros_n2_daily_done_reason", "") or "Stop Win/Loss do dia")
+                return True, f"Soros N2: {reason} — aguarda 00:00 BRT"
         except Exception:
             pass
         return False, ""
@@ -1379,7 +1589,28 @@ def main(argv: list[str] | None = None) -> int:
         from .mt5_server import Mt5SignalServer
         
         copy_trader_broker = str(getattr(getattr(config, "gui", None), "copy_trader_broker", "iq_option") or "iq_option").strip().lower()
+        copy_trader_execution = str(
+            getattr(getattr(config, "gui", None), "copy_trader_execution", "vision") or "vision"
+        ).strip().lower()
         use_puma_flow = copy_trader_broker == "puma"
+        use_iq_api_flow = (copy_trader_broker == "iq_option" and copy_trader_execution == "api")
+        signal_analysis_source = str(
+            getattr(getattr(config, "gui", None), "signal_analysis_source", "ea") or "ea"
+        ).strip().lower()
+        use_iq_chart_analysis = signal_analysis_source in {
+            "iq_api_chart",
+            "iq_api",
+            "iq_chart",
+            "chart",
+            "corretora",
+        }
+        if use_iq_chart_analysis and copy_trader_broker != "iq_option":
+            logger.warning(
+                "CopyTrader: signal_analysis_source=iq_api_chart exige corretora IQ OPTION; "
+                "mantendo broker atual=%s (análise de gráfico desativada).",
+                copy_trader_broker,
+            )
+            use_iq_chart_analysis = False
         if copy_trader_broker == "quotex":
             bot = QuotexGuiBot(config=config, dry_run=bool(args.dry_run))
             broker_label = "QUOTEX"
@@ -1388,8 +1619,31 @@ def main(argv: list[str] | None = None) -> int:
             broker_label = "PUMA"
         else:
             bot = IqOptionGuiBot(config=config, dry_run=bool(args.dry_run))
-            broker_label = "IQ OPTION"
-        logger.info("CopyTrader: corretora selecionada = %s", broker_label)
+            broker_label = "IQ OPTION (API)" if use_iq_api_flow else "IQ OPTION"
+        logger.info(
+            "CopyTrader: corretora=%s | execução=%s | análise=%s",
+            broker_label,
+            ("api" if use_iq_api_flow else "vision/cliques"),
+            ("iq_api_chart" if use_iq_chart_analysis else "ea/mt"),
+        )
+
+        iq_api = None
+        if use_iq_api_flow or use_iq_chart_analysis:
+            from .iq_api_broker import iq_api_broker_from_config
+
+            iq_api = iq_api_broker_from_config(config)
+            try:
+                iq_api.connect()
+                bal = iq_api.get_balance()
+                logger.info(
+                    "CopyTrader IQ API: conectado conta=%s saldo=%s modo=%s",
+                    iq_api.account_type,
+                    ("%.2f" % bal) if bal is not None else "?",
+                    iq_api.instrument_mode,
+                )
+            except Exception as e:
+                logger.error("CopyTrader IQ API: falha ao conectar: %s", e)
+                return
 
         # --- PASSO 0: Verificação de Licença Antes de Iniciar ---
         logger.info("CopyTrader: Validando licença do robô...")
@@ -1436,8 +1690,12 @@ def main(argv: list[str] | None = None) -> int:
         last_live_cfg = config
         pending_arm: dict[str, object] | None = None
         pending_panel_trades: list[dict[str, object]] = []
+        pending_iq_api_trades: list[dict[str, object]] = []
+        pending_overlap_signals: list[dict] = []
         last_prepared_symbol: str = ""
         last_puma_page_refresh_at: float = time.monotonic()
+        max_overlap_queue = 20
+        max_pending_iq_orders = 12
 
         def _clear_pending_signals():
             """Remove todos os arquivos de sinal pendentes para evitar trades atrasados."""
@@ -1557,6 +1815,26 @@ def main(argv: list[str] | None = None) -> int:
                 "source": source,
             }
 
+        def _record_iq_chart_real_result(
+            signal_ctx: dict | None,
+            symbol: str,
+            result: str,
+            *,
+            is_gale: bool = False,
+        ) -> None:
+            """Atualiza placar real da janela IQ Chart quando o sinal veio do analisador."""
+            try:
+                ctx = signal_ctx or {}
+                src = str(ctx.get("source") or "").strip().lower()
+                fonte = str(ctx.get("fonte") or "").strip().lower()
+                if src not in {"iq_api_chart", "iq_chart"} and fonte not in {"bollinger", "iq_api_chart"}:
+                    return
+                from .iq_chart_status import record_real_result
+
+                record_real_result(str(symbol or ""), str(result or ""), is_gale=bool(is_gale))
+            except Exception:
+                pass
+
         def _panel_payload_with_signal(payload: dict, signal_ctx: dict) -> dict:
             obj = dict(payload or {})
             signal_key = str(signal_ctx.get("signal_key") or "").strip()
@@ -1658,7 +1936,7 @@ def main(argv: list[str] | None = None) -> int:
                 return ("asset_cancelled", f"Trade cancelado: expiração indisponível para {sym}.")
             return ("asset_cancelled", f"Trade cancelado: não foi possível abrir {sym}.")
 
-        def _send_whatsapp_cancel_message_if_configured(message: str) -> None:
+        def _send_whatsapp_message_if_configured(message: str, *, tag: str = "aviso") -> None:
             try:
                 from .config import load_config
                 from .mt5_log_publisher import _parse_whatsapp_targets, _send_whatsapp_via_zapi
@@ -1666,6 +1944,9 @@ def main(argv: list[str] | None = None) -> int:
                 return
 
             try:
+                text = str(message or "").strip()
+                if not text:
+                    return
                 cfg_local = load_config(args.config)
                 gui_local = getattr(cfg_local, "gui", None)
                 if gui_local is None:
@@ -1680,11 +1961,15 @@ def main(argv: list[str] | None = None) -> int:
                     instance_token=str(getattr(gui_local, "soros_gale_zapi_instance_token", "") or ""),
                     client_token=str(getattr(gui_local, "soros_gale_zapi_client_token", "") or ""),
                     target_numbers=targets,
-                    message=str(message or "").strip(),
+                    message=text,
                     timeout_seconds=8.0,
                 )
+                logger.info("WhatsApp (%s): enviado para %d destinatario(s).", tag, len(targets))
             except Exception as exc:
-                logger.warning("WhatsApp cancelamento: falha ao enviar aviso: %s", exc)
+                logger.warning("WhatsApp (%s): falha ao enviar aviso: %s", tag, exc)
+
+        def _send_whatsapp_cancel_message_if_configured(message: str) -> None:
+            _send_whatsapp_message_if_configured(message, tag="cancelamento")
 
         def _expiry_cancel_message(symbol: str, reason: str) -> str:
             sym = str(symbol or "").strip().upper()
@@ -2022,6 +2307,166 @@ def main(argv: list[str] | None = None) -> int:
                     overlap_prefix,
                 )
 
+        def _finalize_pending_iq_api_trade(tr: dict[str, object], finished) -> None:
+            """Fecha placar/estratégia de uma ordem IQ API assíncrona (modo sobreposição)."""
+            symbol = str(tr.get("symbol") or "").strip()
+            direction = str(tr.get("direction") or "").strip().lower()
+            trade_id = str(tr.get("trade_id") or "").strip()
+            signal_ctx = dict(tr.get("signal_ctx") or {})
+            stake_used = tr.get("stake_used")
+            payout_rate = tr.get("payout_rate")
+            prefix = "IQ API Sobreposicao"
+
+            if finished.win is True:
+                result = "win"
+            elif finished.win is False:
+                result = "loss"
+            else:
+                result = "unknown"
+
+            if result not in ("win", "loss"):
+                logger.warning(
+                    "%s: resultado indefinido order_id=%s err=%s",
+                    prefix,
+                    getattr(finished, "order_id", None),
+                    getattr(finished, "error", ""),
+                )
+                try:
+                    bot._reset_strategy_after_unknown()
+                except Exception:
+                    pass
+                return
+
+            _beep_result(result)
+            used = float(stake_used) if stake_used is not None else float(getattr(finished, "amount", 0.0) or 0.0)
+            try:
+                bot._update_strategy_after_result(result, stake_used=used, is_gale=False)
+            except Exception:
+                logger.exception("%s: falha ao atualizar estrategia.", prefix)
+            _record_iq_chart_real_result(signal_ctx, symbol, result, is_gale=False)
+
+            from .config import load_config
+
+            updated_cfg = load_config(args.config)
+            st = updated_cfg.strategy_state
+            if getattr(finished, "profit", None) is not None:
+                profit_val = float(finished.profit)
+            else:
+                pr = float(payout_rate) if payout_rate is not None else float(updated_cfg.payout or 0.85)
+                profit_val = (float(used) * float(pr)) if result == "win" else -float(used)
+
+            result_msg = (
+                f"Resultado IQ API (sobreposição): {result.upper()} em {symbol.upper()} "
+                f"({getattr(finished, 'active', '')}/{getattr(finished, 'mode', '')})."
+            )
+            try:
+                emoji = "✅" if result == "win" else "❌"
+                _send_whatsapp_message_if_configured(
+                    f"{emoji} RESULTADO IQ: {result.upper()}\n"
+                    f"Ativo: {symbol.upper()} {direction.upper()}\n"
+                    f"Lucro: {profit_val:+.2f}\n"
+                    f"Modo: {getattr(finished, 'mode', '')} (sobreposição)",
+                    tag="resultado",
+                )
+            except Exception:
+                pass
+            _emit_panel_status_event(
+                "trade_result",
+                result_msg,
+                signal_ctx,
+                prefix,
+                trade_id=trade_id,
+                iq_symbol=symbol,
+                direction=direction,
+                result=result,
+                result_source="iq_api",
+                is_gale=False,
+            )
+            _emit_panel_trade_event(
+                "trade_result",
+                {
+                    "trade_id": trade_id,
+                    "iq_symbol": symbol,
+                    "direction": direction,
+                    "result": result,
+                    "is_gale": False,
+                    "status": "fechado / " + result.lower(),
+                    "lucro": profit_val,
+                    "profit_estimate": profit_val,
+                    "session_profit": st.session_profit,
+                    "stop_win": st.stop_win_target,
+                    "stop_loss": st.stop_loss_target,
+                    "stage": "trade_result",
+                    "message": result_msg,
+                    "result_source": "iq_api",
+                },
+                signal_ctx,
+                prefix,
+            )
+            logger.info(
+                "%s: %s %s order_id=%s profit=%.2f",
+                prefix,
+                result.upper(),
+                symbol.upper(),
+                getattr(finished, "order_id", None),
+                profit_val,
+            )
+            if result == "loss":
+                logger.warning(
+                    "%s: LOSS com sobreposição — Gale 1 automático não será executado neste modo.",
+                    prefix,
+                )
+
+        def _process_pending_iq_api_trades() -> None:
+            if not pending_iq_api_trades or iq_api is None:
+                return
+            now_mono = float(time.monotonic())
+            done: list[int] = []
+            for idx, tr in enumerate(list(pending_iq_api_trades)):
+                ready_at = float(tr.get("ready_at_monotonic") or 0.0)
+                next_poll = float(tr.get("next_poll_at_monotonic") or 0.0)
+                deadline = float(tr.get("deadline_monotonic") or 0.0)
+                if now_mono < ready_at or now_mono < next_poll:
+                    continue
+                tr["next_poll_at_monotonic"] = now_mono + 2.0
+                order = tr.get("order")
+                if order is None:
+                    done.append(idx)
+                    continue
+                try:
+                    finished = iq_api.poll_result_once(order)
+                except Exception as e:
+                    logger.debug("IQ API Sobreposicao: poll falhou: %s", e)
+                    finished = None
+                if finished is not None and finished.win is not None:
+                    _finalize_pending_iq_api_trade(tr, finished)
+                    done.append(idx)
+                    continue
+                if deadline > 0 and now_mono >= deadline:
+                    if order is not None:
+                        order.error = "result_timeout"
+                        order.win = None
+                    _finalize_pending_iq_api_trade(tr, order)
+                    done.append(idx)
+            if done:
+                pending_iq_api_trades[:] = [
+                    tr for i, tr in enumerate(pending_iq_api_trades) if i not in set(done)
+                ]
+
+        def _drain_overlap_signal_queue() -> None:
+            """Processa sinais enfileirados com sobreposição (IQ API), um por vez."""
+            while pending_overlap_signals and not trade_lock.locked():
+                nxt = pending_overlap_signals.pop(0)
+                try:
+                    logger.info(
+                        "IQ API Sobreposicao: processando sinal da fila (%d restantes)…",
+                        len(pending_overlap_signals),
+                    )
+                    process_signal(nxt)
+                except Exception as e:
+                    logger.error("IQ API Sobreposicao: falha ao processar fila: %s", e)
+                    break
+
         def _process_pending_panel_trades() -> None:
             if not pending_panel_trades:
                 return
@@ -2066,8 +2511,23 @@ def main(argv: list[str] | None = None) -> int:
                     tr for tr in pending_panel_trades if str(tr.get("trade_id") or "").strip() not in set(done_ids)
                 ]
 
+        def _process_background_trade_work() -> None:
+            try:
+                _process_pending_panel_trades()
+            except Exception:
+                pass
+            try:
+                _process_pending_iq_api_trades()
+            except Exception:
+                pass
+            try:
+                _drain_overlap_signal_queue()
+            except Exception:
+                pass
+
         def process_signal(data: dict):
             nonlocal pause_trading, last_live_cfg, pending_arm, last_prepared_symbol
+            nonlocal last_batch_signal_ts, last_batch_set_at
 
             try:
                 from .gui_bot import emergency_stop_requested
@@ -2102,15 +2562,31 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 allow_overlap_trades = False
 
-            if allow_overlap_trades:
-                trade_lock.acquire()
-                lock_acquired = True
-            else:
-                if not trade_lock.acquire(blocking=False):
-                    logger.warning("MT5 sinal IGNORADO: O robô já está processando um trade.")
-                    _clear_pending_signals()
+            # Sem sobreposição: se já estiver em operação, descarta.
+            # Com sobreposição + IQ API: enfileira para executar em seguida (várias ordens).
+            if not trade_lock.acquire(blocking=False):
+                if allow_overlap_trades and use_iq_api_flow:
+                    if len(pending_overlap_signals) >= int(max_overlap_queue):
+                        logger.warning(
+                            "MT5 sinal IGNORADO: fila de sobreposição cheia (%d).",
+                            int(max_overlap_queue),
+                        )
+                        return
+                    try:
+                        pending_overlap_signals.append(dict(data) if isinstance(data, dict) else {"raw": data})
+                    except Exception:
+                        pending_overlap_signals.append({"raw": data})
+                    logger.info(
+                        "IQ API Sobreposicao: sinal enfileirado (fila=%d). Será executado após a ordem atual.",
+                        len(pending_overlap_signals),
+                    )
                     return
-                lock_acquired = True
+                logger.warning(
+                    "MT5 sinal IGNORADO: robô já em operação — sinal descartado (sem fila)."
+                )
+                _clear_pending_signals()
+                return
+            lock_acquired = True
 
             try:
                 orig_gui = bot._gui
@@ -2149,6 +2625,77 @@ def main(argv: list[str] | None = None) -> int:
 
                 if not symbol or direction not in ("call", "put"):
                     logger.warning("MT5 sinal: Dados inválidos ou direção não suportada: %s", data)
+                    return
+
+                if action in ("cancel", "arm_cancel"):
+                    cancel_reason = str(data.get("cancel_reason") or "smart_entry_timeout").strip()
+                    pending_symbol = ""
+                    pending_trade_id = ""
+                    pending_direction = direction
+                    if pending_arm is not None:
+                        pending_symbol = str(pending_arm.get("symbol") or symbol or "").strip().upper()
+                        pending_trade_id = str(pending_arm.get("trade_id") or "").strip()
+                        pending_direction = str(pending_arm.get("direction") or direction).strip().lower()
+                    else:
+                        pending_symbol = str(symbol or "").strip().upper()
+                    try:
+                        candle_open = float(data.get("candle_open") or 0.0)
+                    except Exception:
+                        candle_open = 0.0
+                    try:
+                        target_price = float(data.get("target_price") or 0.0)
+                    except Exception:
+                        target_price = 0.0
+                    try:
+                        last_price = float(data.get("trigger_price") or data.get("last_price") or 0.0)
+                    except Exception:
+                        last_price = 0.0
+                    open_txt = f"{candle_open:.5f}" if candle_open > 0 else "-"
+                    target_txt = f"{target_price:.5f}" if target_price > 0 else "-"
+                    last_txt = f"{last_price:.5f}" if last_price > 0 else "indisponível"
+                    cancel_msg = (
+                        f"Trade cancelado: {pending_symbol} {pending_direction.upper()} — "
+                        f"taxa melhor não apareceu (abertura {open_txt}, alvo {target_txt}, "
+                        f"último {last_txt}). Motivo: {cancel_reason}."
+                    )
+                    cancel_trade_id = pending_trade_id or f"trd_{uuid.uuid4().hex[:8]}"
+                    logger.warning("MT5 sinal CANCEL: %s", cancel_msg)
+                    _send_whatsapp_cancel_message_if_configured(cancel_msg)
+                    try:
+                        _emit_panel_status_event(
+                            "trade_cancelled",
+                            cancel_msg,
+                            signal_ctx,
+                            "MT5",
+                            trade_id=cancel_trade_id,
+                            iq_symbol=pending_symbol or symbol,
+                            direction=pending_direction,
+                            result="cancelled",
+                            cancel_reason=cancel_reason,
+                            is_gale=False,
+                        )
+                        _emit_panel_trade_event(
+                            "trade_result",
+                            {
+                                "trade_id": cancel_trade_id,
+                                "iq_symbol": pending_symbol or symbol,
+                                "direction": pending_direction,
+                                "result": "cancelled",
+                                "is_gale": False,
+                                "status": f"cancelado / {cancel_reason}",
+                                "lucro": 0.0,
+                                "profit_estimate": 0.0,
+                                "stage": "trade_cancelled",
+                                "message": cancel_msg,
+                                "cancel_reason": cancel_reason,
+                            },
+                            signal_ctx,
+                            "MT5",
+                        )
+                    except Exception:
+                        pass
+                    pending_arm = None
+                    _clear_pending_signals()
                     return
 
                 if str(signal_ctx.get("signal_key") or "").strip():
@@ -2220,6 +2767,8 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception:
                         skip_signal_age_check = False
 
+                # Lote simultâneo: só o 1º sinal do mesmo segundo (ou janela curta) é aceito.
+                batch_window_seconds = 3.0
                 try:
                     now_epoch = float(time.time())
                     if sig_ts is not None:
@@ -2247,24 +2796,71 @@ def main(argv: list[str] | None = None) -> int:
                                 )
                                 _clear_pending_signals()
                                 return
-                        if last_batch_signal_ts is not None and int(float(sig_ts)) == int(float(last_batch_signal_ts)):
-                            if skip_signal_age_check:
+                        same_batch_ts = (
+                            last_batch_signal_ts is not None
+                            and int(float(sig_ts)) == int(float(last_batch_signal_ts))
+                        )
+                        recent_batch = (
+                            last_batch_set_at > 0.0
+                            and (now_epoch - float(last_batch_set_at)) <= float(batch_window_seconds)
+                        )
+                        if (same_batch_ts or recent_batch) and not skip_signal_age_check:
+                            if allow_overlap_trades and use_iq_api_flow:
                                 logger.info(
-                                    "MT5 sinal EXECUTE: ignorando dedupe por timestamp porque ha ARM pendente para %s %s.",
-                                    str(symbol or "").strip().upper(),
-                                    str(tf_raw or "").strip().upper() or "-",
+                                    "IQ API Sobreposicao: aceitando sinal do mesmo lote (%s %s ts=%s).",
+                                    symbol,
+                                    direction,
+                                    str(sig_ts_raw),
                                 )
                             else:
                                 logger.warning(
-                                    "MT5 sinal IGNORADO: lote de sinais (timestamp) já consumido: %s %s ts=%s",
+                                    "MT5 sinal IGNORADO: lote simultaneo — mantendo apenas o primeiro "
+                                    "(descartado %s %s ts=%s).",
                                     symbol,
                                     direction,
                                     str(sig_ts_raw),
                                 )
                                 _clear_pending_signals()
                                 return
+                    else:
+                        # Sem timestamp: se outro sinal acabou de ser aceito, descarta.
+                        if (
+                            last_batch_set_at > 0.0
+                            and (now_epoch - float(last_batch_set_at)) <= float(batch_window_seconds)
+                            and not skip_signal_age_check
+                        ):
+                            if allow_overlap_trades and use_iq_api_flow:
+                                logger.info(
+                                    "IQ API Sobreposicao: aceitando sinal sem ts no mesmo lote (%s %s).",
+                                    symbol,
+                                    direction,
+                                )
+                            else:
+                                logger.warning(
+                                    "MT5 sinal IGNORADO: lote simultaneo (sem ts) — mantendo apenas o primeiro (%s %s).",
+                                    symbol,
+                                    direction,
+                                )
+                                _clear_pending_signals()
+                                return
                 except Exception:
                     pass
+
+                # Marca o lote cedo: demais sinais do mesmo segundo/janela serão descartados
+                # (exceto no modo sobreposição IQ API).
+                try:
+                    if not (allow_overlap_trades and use_iq_api_flow):
+                        now_mark = float(time.time())
+                        if sig_ts is not None:
+                            last_batch_signal_ts = float(sig_ts)
+                        else:
+                            last_batch_signal_ts = float(now_mark)
+                        last_batch_set_at = float(now_mark)
+                except Exception:
+                    pass
+                # Descarta arquivos/sinais irmãos que chegaram junto (modo 1-sinal).
+                if not (allow_overlap_trades and use_iq_api_flow):
+                    _clear_pending_signals()
                 
                 # Verificação de mercado aberto é feita no painel antes de enviar o sinal.
 
@@ -2424,6 +3020,12 @@ def main(argv: list[str] | None = None) -> int:
                             pending_symbol,
                             pending_tf or "-",
                         )
+                        cancel_msg = (
+                            f"Trade cancelado: {pending_symbol} "
+                            f"{str(pending_arm.get('direction') or '').strip().upper() or '-'} — "
+                            f"timeout aguardando EXECUTE ({pending_tf or '-'})."
+                        )
+                        _send_whatsapp_cancel_message_if_configured(cancel_msg)
                         try:
                             pending_signal_ctx = {
                                 "signal_key": pending_arm.get("signal_key"),
@@ -2466,13 +3068,18 @@ def main(argv: list[str] | None = None) -> int:
                     if action == "arm" and same_pending_symbol and same_pending_timeframe:
                         if single_active_mode_enabled:
                             try:
+                                renew_stake = _signal_stake_from_data(data)
                                 if single_active_prepare_value_mode:
-                                    prepared_stake = float(bot._prepare_trade_value_only())
+                                    prepared_stake = float(
+                                        bot._prepare_trade_value_only(stake_override=renew_stake)
+                                    )
                                     logger.info(
                                         "MT5 sinal ARM RENOVADO: modo ativo unico configurado; preparando somente valor."
                                     )
                                 else:
-                                    prepared_stake = float(bot._prepare_trade_current_asset_only())
+                                    prepared_stake = float(
+                                        bot._prepare_trade_current_asset_only(stake_override=renew_stake)
+                                    )
                                 if iq_single_active_mode and (not single_active_prepare_value_mode):
                                     logger.info(
                                         "IQ ativo unico: renovando preparacao no ativo atual (%s) com tempo + valor.",
@@ -2561,21 +3168,68 @@ def main(argv: list[str] | None = None) -> int:
 
                 logger.info("MT5 sinal: %s %s %s", symbol, direction, action)
 
-                try:
-                    now_epoch2 = float(time.time())
-                    if sig_ts is not None:
-                        last_batch_signal_ts = float(sig_ts)
-                        last_batch_set_at = float(now_epoch2)
-                    else:
-                        if (now_epoch2 - float(last_batch_set_at)) > 5.0:
-                            last_batch_signal_ts = float(now_epoch2)
-                            last_batch_set_at = float(now_epoch2)
-                except Exception:
-                    pass
+                # last_batch_* já marcado no aceite do sinal (dedupe de lote).
                 
                 if action == "arm":
                     # Limpa sinais que possam ter acumulado antes de começar a preparação.
                     _clear_pending_signals()
+                    signal_stake_arm = _signal_stake_from_data(data)
+                    if signal_stake_arm is not None:
+                        logger.info(
+                            "MT5 sinal ARM: lote do sinal (MEND recovery) = $ %.2f",
+                            float(signal_stake_arm),
+                        )
+
+                    if use_iq_api_flow:
+                        try:
+                            if signal_stake_arm is not None:
+                                prepared_stake = float(signal_stake_arm)
+                            else:
+                                prepared_stake = float(
+                                    bot._resolve_trade_stake_value(stake_override=None)[0]
+                                )
+                        except Exception:
+                            try:
+                                prepared_stake = float(getattr(getattr(bot, "_gui", None), "stake_value", 2.0) or 2.0)
+                            except Exception:
+                                prepared_stake = 2.0
+                        wait_expiry_seconds = int(max(60, _resolve_signal_expiry_seconds()))
+                        wait_timeout_seconds = int(wait_expiry_seconds + 60)
+                        pending_arm = {
+                            "trade_id": trade_id,
+                            "symbol": current_symbol_upper,
+                            "direction": direction,
+                            "timeframe": str(tf_raw or "").strip().upper(),
+                            "expiry_seconds": int(wait_expiry_seconds),
+                            "deadline_monotonic": float(time.monotonic()) + float(wait_timeout_seconds),
+                            "stake": float(prepared_stake),
+                            "signal_key": str(signal_ctx.get("signal_key") or "").strip(),
+                            "signal_ts": signal_ctx.get("signal_ts"),
+                            "fonte": str(signal_ctx.get("fonte") or "").strip(),
+                        }
+                        logger.info(
+                            "MT5 sinal ARM (IQ API): preparado sem OCR — aguardando EXECUTE de %s por ate %ds (stake=$%.2f).",
+                            symbol.upper(),
+                            int(wait_timeout_seconds),
+                            float(prepared_stake),
+                        )
+                        _emit_panel_trade_event(
+                            "trade_step",
+                            {
+                                "step": "signal_armed",
+                                "trade_id": trade_id,
+                                "iq_symbol": symbol,
+                                "direction": direction,
+                                "stake": float(prepared_stake),
+                                "expiry_seconds": float(wait_expiry_seconds),
+                                "execute_timeout_seconds": float(wait_timeout_seconds),
+                                "execution": "iq_api",
+                            },
+                            signal_ctx,
+                            "MT5",
+                        )
+                        _clear_pending_signals()
+                        return
 
                     try:
                         if single_active_mode_enabled and single_active_skip_asset_selection:
@@ -2588,9 +3242,13 @@ def main(argv: list[str] | None = None) -> int:
                             if not use_puma_flow and (not single_active_prepare_value_mode):
                                 logger.info("IQ ativo unico reaproveitado: %s", current_symbol_upper or symbol.upper())
                             if single_active_prepare_value_mode:
-                                prepared_stake = float(bot._prepare_trade_value_only())
+                                prepared_stake = float(
+                                    bot._prepare_trade_value_only(stake_override=signal_stake_arm)
+                                )
                             else:
-                                prepared_stake = float(bot._prepare_trade_current_asset_only())
+                                prepared_stake = float(
+                                    bot._prepare_trade_current_asset_only(stake_override=signal_stake_arm)
+                                )
                         else:
                             # ARM prepara somente o ativo atual, valor, tempo e botao +.
                             _emit_panel_status_event(
@@ -2634,9 +3292,13 @@ def main(argv: list[str] | None = None) -> int:
                                 logger.info(
                                     "MT5 sinal ARM: ativo do sinal aberto; pulando selecao de tempo e preparando somente valor."
                                 )
-                                prepared_stake = float(bot._prepare_trade_value_only())
+                                prepared_stake = float(
+                                    bot._prepare_trade_value_only(stake_override=signal_stake_arm)
+                                )
                             else:
-                                prepared_stake = float(bot._prepare_trade_current_asset_only())
+                                prepared_stake = float(
+                                    bot._prepare_trade_current_asset_only(stake_override=signal_stake_arm)
+                                )
                         if current_symbol_upper:
                             last_prepared_symbol = current_symbol_upper
                         wait_expiry_seconds = int(max(60, _resolve_signal_expiry_seconds()))
@@ -2714,14 +3376,32 @@ def main(argv: list[str] | None = None) -> int:
                         symbol.upper(),
                         int(wait_timeout_seconds),
                     )
-                    _clear_pending_signals()
-                    return
+                    smart_src_arm = _resolve_smart_entry_source(
+                        getattr(cfg_use, "gui", None) or getattr(bot, "_gui", None)
+                    )
+                    if smart_src_arm == "ea":
+                        _clear_pending_signals()
+                        return
+                    logger.info(
+                        "MT5 sinal ARM: entrada inteligente desligada no Copy Trader "
+                        "(source=%s) — convertendo para EXECUTE imediato.",
+                        smart_src_arm,
+                    )
+                    action = "execute"
 
                 if action != "arm":
                     if pending_arm is None:
                         # Sem ARM pendente, qualquer sinal não-ARM executa o fluxo completo.
                         _clear_pending_signals()
-                        if single_active_mode_enabled and single_active_skip_asset_selection:
+                        if use_iq_api_flow:
+                            logger.info(
+                                "MT5 sinal EXECUTE (IQ API): sem ARM — enviando ordem via API para %s %s.",
+                                symbol.upper(),
+                                direction.upper(),
+                            )
+                            if current_symbol_upper:
+                                last_prepared_symbol = current_symbol_upper
+                        elif single_active_mode_enabled and single_active_skip_asset_selection:
                             logger.info(
                                 "MT5 sinal EXECUTE: %s em modo ativo unico; mantendo o ativo atual %s e preparando tempo + valor antes do clique.",
                                 ("PUMA" if use_puma_flow else "IQ"),
@@ -2844,6 +3524,7 @@ def main(argv: list[str] | None = None) -> int:
                     # Executa o Trade
                     stake_used = None
                     payout_rate = None
+                    signal_stake_exec = _signal_stake_from_data(data)
                     if live_cfg is None:
                         try:
                             live_cfg = load_config(args.config)
@@ -2865,10 +3546,185 @@ def main(argv: list[str] | None = None) -> int:
                         except Exception:
                             pass
 
+                    def _finalize_trade_click(stake_val: float | None) -> bool:
+                        nonlocal pending_arm
+                        cfg_click = live_cfg or last_live_cfg or config
+                        gui_click = getattr(cfg_click, "gui", None)
+                        if _resolve_smart_entry_source(gui_click) == "api":
+                            try:
+                                _emit_panel_trade_event(
+                                    "trade_step",
+                                    {
+                                        "step": "smart_entry_waiting",
+                                        "trade_id": trade_id,
+                                        "iq_symbol": symbol,
+                                        "direction": direction,
+                                        "offset_pips": float(
+                                            getattr(gui_click, "smart_entry_offset_pips", 2.0) or 2.0
+                                        ),
+                                    },
+                                    signal_ctx,
+                                    "MT5",
+                                )
+                            except Exception:
+                                pass
+                        smart_ok, smart_cancel, entry_px = _wait_smart_entry_before_click(
+                            bot,
+                            symbol=symbol,
+                            direction=direction,
+                            signal_data=data,
+                            cfg=cfg_click,
+                            expiry_seconds=int(_resolve_signal_expiry_seconds()),
+                            logger=logger,
+                        )
+                        if not smart_ok:
+                            cancel_msg = str(smart_cancel or "").strip() or (
+                                f"Trade cancelado: entrada inteligente expirou para {symbol.upper()}."
+                            )
+                            logger.warning("MT5 sinal CANCELADO (entrada inteligente): %s", cancel_msg)
+                            _send_whatsapp_cancel_message_if_configured(cancel_msg)
+                            try:
+                                _emit_panel_status_event(
+                                    "trade_cancelled",
+                                    cancel_msg,
+                                    signal_ctx,
+                                    "MT5",
+                                    trade_id=trade_id,
+                                    iq_symbol=symbol,
+                                    direction=direction,
+                                    result="cancelled",
+                                    cancel_reason="smart_entry_timeout",
+                                    is_gale=False,
+                                )
+                                _emit_panel_trade_event(
+                                    "trade_result",
+                                    {
+                                        "trade_id": trade_id,
+                                        "iq_symbol": symbol,
+                                        "direction": direction,
+                                        "result": "cancelled",
+                                        "is_gale": False,
+                                        "status": "cancelado / smart_entry_timeout",
+                                        "lucro": 0.0,
+                                        "profit_estimate": 0.0,
+                                        "stage": "trade_cancelled",
+                                        "message": cancel_msg,
+                                        "cancel_reason": "smart_entry_timeout",
+                                    },
+                                    signal_ctx,
+                                    "MT5",
+                                )
+                            except Exception:
+                                pass
+                            pending_arm = None
+                            _clear_pending_signals()
+                            return False
+                        if entry_px is not None:
+                            try:
+                                _emit_panel_trade_event(
+                                    "trade_step",
+                                    {
+                                        "step": "smart_entry_triggered",
+                                        "trade_id": trade_id,
+                                        "iq_symbol": symbol,
+                                        "direction": direction,
+                                        "entry_price": float(entry_px),
+                                    },
+                                    signal_ctx,
+                                    "MT5",
+                                )
+                            except Exception:
+                                pass
+                        if use_iq_api_flow and iq_api is not None:
+                            stake_f = float(stake_val) if stake_val is not None else 0.0
+                            if stake_f <= 0:
+                                try:
+                                    stake_f = float(bot._resolve_trade_stake_value(None)[0])
+                                except Exception:
+                                    stake_f = 2.0
+                            # SEMPRE seguir o ativo do sinal:
+                            # - com OTC no nome → só OTC
+                            # - sem OTC → só mercado aberto (nunca converter para OTC)
+                            prefer_otc = True if "OTC" in str(symbol or "").upper() else False
+                            try:
+                                order = iq_api.place_option(
+                                    symbol=symbol,
+                                    direction=direction,
+                                    amount=stake_f,
+                                    timeframe=str(tf_raw or ""),
+                                    expiry_seconds=int(_resolve_signal_expiry_seconds()),
+                                    prefer_otc=prefer_otc,
+                                    dry_run=bool(args.dry_run),
+                                )
+                            except Exception as e:
+                                cancel_msg = f"Trade cancelado: falha IQ API em {symbol.upper()}: {e}"
+                                logger.error(cancel_msg)
+                                _send_whatsapp_cancel_message_if_configured(cancel_msg)
+                                pending_arm = None
+                                _clear_pending_signals()
+                                return False
+                            if not order.ok:
+                                cancel_msg = (
+                                    f"Trade cancelado: IQ API recusou {symbol.upper()} {direction.upper()} "
+                                    f"({order.error or 'erro'})."
+                                )
+                                logger.warning(cancel_msg)
+                                _send_whatsapp_cancel_message_if_configured(cancel_msg)
+                                pending_arm = None
+                                _clear_pending_signals()
+                                return False
+                            process_signal._last_iq_api_order = order  # type: ignore[attr-defined]
+                            logger.info(
+                                "IQ API: ordem enviada id=%s modo=%s ativo=%s $%.2f %s %dm",
+                                order.order_id,
+                                order.mode,
+                                order.active,
+                                order.amount,
+                                order.direction,
+                                order.duration_minutes,
+                            )
+                            return True
+                        bot._click_trade_direction(direction, stake_value=stake_val)
+                        return True
+
+                    process_signal._last_iq_api_order = None  # type: ignore[attr-defined]
+
                     try:
-                        if pending_arm is not None:
+                        if use_iq_api_flow:
+                            if pending_arm is not None:
+                                armed_stake = pending_arm.get("stake")
+                                stake_used = float(armed_stake) if armed_stake is not None else None
+                                if signal_stake_exec is not None:
+                                    stake_used = float(signal_stake_exec)
+                            else:
+                                if signal_stake_exec is not None:
+                                    stake_used = float(signal_stake_exec)
+                                else:
+                                    try:
+                                        stake_used = float(bot._resolve_trade_stake_value(None)[0])
+                                    except Exception:
+                                        stake_used = float(
+                                            getattr(getattr(bot, "_gui", None), "stake_value", 2.0) or 2.0
+                                        )
+                            if not _finalize_trade_click(stake_used):
+                                return
+                        elif pending_arm is not None:
                             armed_stake = pending_arm.get("stake")
                             stake_used = float(armed_stake) if armed_stake is not None else None
+                            if signal_stake_exec is not None:
+                                stake_used = float(signal_stake_exec)
+                                try:
+                                    armed_num = float(armed_stake) if armed_stake is not None else None
+                                except Exception:
+                                    armed_num = None
+                                if armed_num is None or abs(stake_used - armed_num) > 0.009:
+                                    stake_used = float(
+                                        bot._prepare_trade_value_only(stake_override=signal_stake_exec)
+                                    )
+                                    logger.info(
+                                        "MT5 sinal EXECUTE: lote MEND recovery ajustado para $ %.2f",
+                                        stake_used,
+                                    )
                             if use_puma_flow:
                                 logger.info(
                                     "MT5 sinal EXECUTE: PUMA com ARM pendente; mantendo expiracao ja preparada e clicando somente em %s.",
@@ -2881,7 +3737,8 @@ def main(argv: list[str] | None = None) -> int:
                                 )
                             else:
                                 bot._apply_trade_expiry()
-                            bot._click_trade_direction(direction, stake_value=stake_used)
+                            if not _finalize_trade_click(stake_used):
+                                return
                         else:
                             if single_active_mode_enabled and single_active_skip_asset_selection:
                                 logger.info(
@@ -2893,19 +3750,35 @@ def main(argv: list[str] | None = None) -> int:
                                 if not use_puma_flow and (not single_active_prepare_value_mode):
                                     logger.info("IQ ativo unico reaproveitado: %s", current_symbol_upper or symbol.upper())
                                 if single_active_prepare_value_mode:
-                                    stake_used = float(bot._prepare_trade_value_only())
+                                    stake_used = float(
+                                        bot._prepare_trade_value_only(stake_override=signal_stake_exec)
+                                    )
                                 else:
-                                    stake_used = float(bot._prepare_trade_current_asset_only())
-                                bot._click_trade_direction(direction, stake_value=stake_used)
+                                    stake_used = float(
+                                        bot._prepare_trade_current_asset_only(stake_override=signal_stake_exec)
+                                    )
+                                if not _finalize_trade_click(stake_used):
+                                    return
                             elif single_active_mode_enabled and single_active_prepare_value_mode:
                                 logger.info(
                                     "MT5 sinal EXECUTE: ativo do sinal aberto; pulando selecao de tempo e preparando somente valor antes do clique em %s.",
                                     direction.upper(),
                                 )
-                                stake_used = float(bot._prepare_trade_value_only())
-                                bot._click_trade_direction(direction, stake_value=stake_used)
+                                stake_used = float(
+                                    bot._prepare_trade_value_only(stake_override=signal_stake_exec)
+                                )
+                                if not _finalize_trade_click(stake_used):
+                                    return
                             else:
-                                stake_used = float(bot._execute_trade(direction))
+                                smart_on = _resolve_smart_entry_source(getattr(cfg_use, "gui", None)) == "api"
+                                if smart_on:
+                                    stake_used = float(
+                                        bot._prepare_trade(stake_override=signal_stake_exec)
+                                    )
+                                    if not _finalize_trade_click(stake_used):
+                                        return
+                                else:
+                                    stake_used = float(bot._execute_trade(direction))
                     except RuntimeError as e:
                         if "expiry_option_unavailable:" in str(e):
                             reason = str(e).strip()
@@ -2979,8 +3852,343 @@ def main(argv: list[str] | None = None) -> int:
                         signal_ctx,
                         "MT5",
                     )
+                    try:
+                        stake_txt = f" ${float(stake_used):.2f}" if stake_used is not None else ""
+                        src = str(signal_ctx.get("fonte") or data.get("source") or "copytrader")
+                        _send_whatsapp_message_if_configured(
+                            f"🚀 ENTRADA IQ\nAtivo: {symbol.upper()}\nDireção: {direction.upper()}"
+                            f"{stake_txt}\nFonte: {src}",
+                            tag="entrada",
+                        )
+                    except Exception:
+                        pass
 
                     pending_arm = None
+                    iq_api_order = getattr(process_signal, "_last_iq_api_order", None)
+                    if use_iq_api_flow and iq_api is not None and iq_api_order is not None:
+                        # Sobreposição: envia a ordem e libera o robô para a próxima; resultado async.
+                        if allow_overlap_trades:
+                            if len(pending_iq_api_trades) >= int(max_pending_iq_orders):
+                                logger.warning(
+                                    "IQ API Sobreposicao: limite de ordens pendentes (%d). Aguardando liberar.",
+                                    int(max_pending_iq_orders),
+                                )
+                            dur_min = max(1, int(getattr(iq_api_order, "duration_minutes", 1) or 1))
+                            expiry_s = float(dur_min * 60)
+                            ready_at = float(time.monotonic()) + max(15.0, expiry_s - 8.0)
+                            pending_iq_api_trades.append(
+                                {
+                                    "order": iq_api_order,
+                                    "trade_id": str(trade_id),
+                                    "symbol": str(symbol),
+                                    "direction": str(direction),
+                                    "signal_ctx": dict(signal_ctx),
+                                    "stake_used": (
+                                        None if stake_used is None else float(stake_used)
+                                    ),
+                                    "payout_rate": (
+                                        None if payout_rate is None else float(payout_rate)
+                                    ),
+                                    "ready_at_monotonic": ready_at,
+                                    "next_poll_at_monotonic": ready_at,
+                                    "deadline_monotonic": float(time.monotonic()) + expiry_s + 90.0,
+                                }
+                            )
+                            logger.info(
+                                "IQ API Sobreposicao: ordem enviada order_id=%s %s %s — "
+                                "resultado em segundo plano (pendentes=%d, fila=%d).",
+                                getattr(iq_api_order, "order_id", None),
+                                str(symbol).upper(),
+                                str(direction).upper(),
+                                len(pending_iq_api_trades),
+                                len(pending_overlap_signals),
+                            )
+                            _emit_panel_status_event(
+                                "trade_result_pending",
+                                (
+                                    f"Ordem IQ enviada em {symbol.upper()} {direction.upper()}. "
+                                    "Sobreposição ativa: resultado consultado após o vencimento."
+                                ),
+                                signal_ctx,
+                                "IQ API Sobreposicao",
+                                trade_id=trade_id,
+                                iq_symbol=symbol,
+                                direction=direction,
+                                stake=(None if stake_used is None else float(stake_used)),
+                                expiry_seconds=expiry_s,
+                                is_gale=False,
+                            )
+                            return
+
+                        logger.info(
+                            "MT5: IQ API aguardando resultado order_id=%s modo=%s dur=%dm...",
+                            iq_api_order.order_id,
+                            iq_api_order.mode,
+                            int(iq_api_order.duration_minutes or 1),
+                        )
+                        finished = iq_api.wait_result(iq_api_order)
+                        if finished.win is True:
+                            result = "win"
+                        elif finished.win is False:
+                            result = "loss"
+                        else:
+                            result = "unknown"
+                        result_source = "iq_api"
+                        if finished.profit is not None:
+                            logger.info(
+                                "IQ API: resultado=%s profit=%.2f order_id=%s",
+                                result.upper(),
+                                float(finished.profit),
+                                finished.order_id,
+                            )
+                        if result in ("win", "loss"):
+                            _beep_result(result)
+                            bot._update_strategy_after_result(
+                                result, stake_used=float(stake_used or iq_api_order.amount), is_gale=False
+                            )
+                            _record_iq_chart_real_result(signal_ctx, symbol, result, is_gale=False)
+                            from .config import load_config
+
+                            updated_cfg = load_config(args.config)
+                            st = updated_cfg.strategy_state
+                            used = float(stake_used) if stake_used is not None else float(iq_api_order.amount)
+                            if finished.profit is not None:
+                                profit_val = float(finished.profit)
+                            else:
+                                pr = payout_rate if payout_rate is not None else float(updated_cfg.payout or 0.85)
+                                profit_val = (float(used) * float(pr)) if result == "win" else -float(used)
+                            result_msg = (
+                                f"Resultado IQ API: {result.upper()} em {symbol.upper()} "
+                                f"({iq_api_order.active}/{iq_api_order.mode})."
+                            )
+                            try:
+                                emoji = "✅" if result == "win" else "❌"
+                                _send_whatsapp_message_if_configured(
+                                    f"{emoji} RESULTADO IQ: {result.upper()}\n"
+                                    f"Ativo: {symbol.upper()} {direction.upper()}\n"
+                                    f"Lucro: {profit_val:+.2f}\n"
+                                    f"Modo: {iq_api_order.mode}",
+                                    tag="resultado",
+                                )
+                            except Exception:
+                                pass
+                            _emit_panel_status_event(
+                                "trade_result",
+                                result_msg,
+                                signal_ctx,
+                                "MT5",
+                                trade_id=trade_id,
+                                iq_symbol=symbol,
+                                direction=direction,
+                                result=result,
+                                result_source=result_source,
+                                is_gale=False,
+                            )
+                            _emit_panel_trade_event(
+                                "trade_result",
+                                {
+                                    "trade_id": trade_id,
+                                    "iq_symbol": symbol,
+                                    "direction": direction,
+                                    "result": result,
+                                    "is_gale": False,
+                                    "status": "fechado / " + result.lower(),
+                                    "lucro": profit_val,
+                                    "profit_estimate": profit_val,
+                                    "session_profit": st.session_profit,
+                                    "stop_win": st.stop_win_target,
+                                    "stop_loss": st.stop_loss_target,
+                                    "stage": "trade_result",
+                                    "message": result_msg,
+                                    "result_source": result_source,
+                                },
+                                signal_ctx,
+                                "MT5",
+                            )
+                            _emit_panel_status_event(
+                                "strategy_updated",
+                                _strategy_next_hand_message(
+                                    str(getattr(st, "next_step_description", "") or ""),
+                                    float(getattr(st, "current_stake", 0.0) or 0.0),
+                                ),
+                                signal_ctx,
+                                "MT5",
+                                trade_id=trade_id,
+                                iq_symbol=symbol,
+                                direction=direction,
+                                result=result,
+                            )
+                            try:
+                                stop_hit, stop_reason = _strategy_should_skip_new_entries(st)
+                                if stop_hit:
+                                    logger.warning(
+                                        "IQ API: Meta atingida (%s). Sem Gale / novas entradas.",
+                                        stop_reason or "meta",
+                                    )
+                                    _clear_pending_signals()
+                                    return
+                            except Exception:
+                                pass
+
+                            if result == "loss":
+                                try:
+                                    live_cfg_after = load_config(args.config)
+                                    st_after = live_cfg_after.strategy_state
+                                    gale1_ok = bool(getattr(st_after, "gale1_enabled", True))
+                                except Exception:
+                                    st_after = st
+                                    gale1_ok = True
+                                if not gale1_ok:
+                                    logger.info("IQ API: LOSS. Gale 1 desativado na aba Estratégias.")
+                                else:
+                                    try:
+                                        from .gui_bot import _gale1_stake_bonus_percent, _gale1_stake_from_loss
+
+                                        bonus_pct = float(_gale1_stake_bonus_percent(st_after))
+                                        loss_hand = float(used) if float(used) > 0 else float(iq_api_order.amount)
+                                        stake_gale = float(_gale1_stake_from_loss(loss_hand, bonus_pct))
+                                    except Exception:
+                                        stake_gale = float(used) * 1.2 if used else float(iq_api_order.amount) * 1.2
+                                    logger.info(
+                                        "IQ API: LOSS → Gale 1 $%.2f em %s %s",
+                                        float(stake_gale),
+                                        symbol.upper(),
+                                        direction.upper(),
+                                    )
+                                    _send_whatsapp_message_if_configured(
+                                        f"🔁 GALE 1 IQ\nAtivo: {symbol.upper()}\n"
+                                        f"Direção: {direction.upper()}\nStake: ${float(stake_gale):.2f}",
+                                        tag="gale",
+                                    )
+                                    # Seguir estritamente o ativo do sinal (OTC ou não).
+                                    prefer_otc = True if "OTC" in str(symbol or "").upper() else False
+                                    try:
+                                        gale_order = iq_api.place_option(
+                                            symbol=symbol,
+                                            direction=direction,
+                                            amount=float(stake_gale),
+                                            timeframe=str(tf_raw or ""),
+                                            expiry_seconds=int(_resolve_signal_expiry_seconds()),
+                                            prefer_otc=prefer_otc,
+                                            dry_run=bool(args.dry_run),
+                                        )
+                                    except Exception as e:
+                                        logger.error("IQ API Gale 1: falha ao enviar ordem: %s", e)
+                                        gale_order = None
+                                    if gale_order is not None and gale_order.ok:
+                                        _emit_panel_trade_event(
+                                            "trade_started",
+                                            {
+                                                "trade_id": trade_id,
+                                                "iq_symbol": symbol,
+                                                "direction": direction,
+                                                "status": "gale_1_iniciado",
+                                                "is_gale": True,
+                                                "gale_step": 1,
+                                                "stake": float(stake_gale),
+                                                "stage": "trade_started",
+                                                "message": f"Gale 1 (API) em {symbol.upper()} {direction.upper()}.",
+                                            },
+                                            signal_ctx,
+                                            "MT5 (Gale)",
+                                        )
+                                        finished_g = iq_api.wait_result(gale_order)
+                                        if finished_g.win is True:
+                                            result_g = "win"
+                                        elif finished_g.win is False:
+                                            result_g = "loss"
+                                        else:
+                                            result_g = "unknown"
+                                        if result_g in ("win", "loss"):
+                                            _beep_result(result_g)
+                                            bot._update_strategy_after_result(
+                                                result_g, stake_used=float(stake_gale), is_gale=True
+                                            )
+                                            _record_iq_chart_real_result(signal_ctx, symbol, result_g, is_gale=True)
+                                            updated_g = load_config(args.config)
+                                            st_g = updated_g.strategy_state
+                                            if finished_g.profit is not None:
+                                                profit_g = float(finished_g.profit)
+                                            else:
+                                                pr_g = (
+                                                    payout_rate
+                                                    if payout_rate is not None
+                                                    else float(updated_g.payout or 0.85)
+                                                )
+                                                profit_g = (
+                                                    float(stake_gale) * float(pr_g)
+                                                    if result_g == "win"
+                                                    else -float(stake_gale)
+                                                )
+                                            msg_g = (
+                                                f"Resultado Gale 1 IQ API: {result_g.upper()} em "
+                                                f"{symbol.upper()} ({gale_order.mode})."
+                                            )
+                                            emoji_g = "✅" if result_g == "win" else "❌"
+                                            _send_whatsapp_message_if_configured(
+                                                f"{emoji_g} GALE 1: {result_g.upper()}\n"
+                                                f"Ativo: {symbol.upper()} {direction.upper()}\n"
+                                                f"Lucro: {profit_g:+.2f}",
+                                                tag="gale_resultado",
+                                            )
+                                            _emit_panel_trade_event(
+                                                "trade_result",
+                                                {
+                                                    "trade_id": trade_id,
+                                                    "iq_symbol": symbol,
+                                                    "direction": direction,
+                                                    "result": result_g,
+                                                    "is_gale": True,
+                                                    "gale_step": 1,
+                                                    "status": "fechado / gale1 / " + result_g.lower(),
+                                                    "lucro": profit_g,
+                                                    "profit_estimate": profit_g,
+                                                    "session_profit": st_g.session_profit,
+                                                    "stop_win": st_g.stop_win_target,
+                                                    "stop_loss": st_g.stop_loss_target,
+                                                    "stage": "trade_result",
+                                                    "message": msg_g,
+                                                    "result_source": "iq_api",
+                                                },
+                                                signal_ctx,
+                                                "MT5 (Gale)",
+                                            )
+                                            _emit_panel_status_event(
+                                                "strategy_updated",
+                                                _strategy_next_hand_message(
+                                                    str(getattr(st_g, "next_step_description", "") or ""),
+                                                    float(getattr(st_g, "current_stake", 0.0) or 0.0),
+                                                ),
+                                                signal_ctx,
+                                                "MT5 (Gale)",
+                                                trade_id=trade_id,
+                                                iq_symbol=symbol,
+                                                direction=direction,
+                                                result=result_g,
+                                                is_gale=True,
+                                            )
+                                        else:
+                                            logger.warning(
+                                                "IQ API Gale 1: resultado indefinido order_id=%s err=%s",
+                                                getattr(finished_g, "order_id", None),
+                                                getattr(finished_g, "error", ""),
+                                            )
+                                    else:
+                                        err_g = getattr(gale_order, "error", "ordem_invalida") if gale_order else "falha"
+                                        logger.warning("IQ API Gale 1: ordem recusada (%s).", err_g)
+                        else:
+                            logger.warning(
+                                "IQ API: resultado indefinido order_id=%s err=%s",
+                                getattr(finished, "order_id", None),
+                                getattr(finished, "error", ""),
+                            )
+                            try:
+                                bot._reset_strategy_after_unknown()
+                            except Exception:
+                                pass
+                        _clear_pending_signals()
+                        return
+
                     if allow_overlap_trades:
                         expiry_seconds_async = int(getattr(getattr(bot, "_gui", None), "expiry_seconds", 0) or 0)
                         if expiry_seconds_async <= 0:
@@ -4827,12 +6035,26 @@ def main(argv: list[str] | None = None) -> int:
                     pass
                 if lock_acquired:
                     trade_lock.release()
+                try:
+                    _process_pending_iq_api_trades()
+                except Exception:
+                    pass
+                try:
+                    _drain_overlap_signal_queue()
+                except Exception:
+                    pass
 
         # Inicia o servidor HTTP de backup
         server.start(process_signal)
 
         # --- NOVO: Inicialização do Pusher (Configuração Dinâmica via API) ---
-        if config.api.pusher.enabled:
+        # No modo IQ Chart o websocket de sinais do MT/nuvem NÃO deve conectar.
+        if use_iq_chart_analysis and config.api.pusher.enabled:
+            logger.info(
+                "CopyTrader: modo IQ Chart — ignorando WebSocket/Pusher de sinais "
+                "(mesmo com api.pusher.enabled=true)."
+            )
+        if config.api.pusher.enabled and not use_iq_chart_analysis:
             if not remote_cfg:
                 logger.error("CopyTrader: >>> ERRO DE AUTENTICAÇÃO <<<")
                 logger.error("Não foi possível validar sua API Key. O robô não receberá sinais da nuvem.")
@@ -4890,6 +6112,45 @@ def main(argv: list[str] | None = None) -> int:
                     logger.warning("CopyTrader: WebSocket desativado devido à falha na API.")
 
         try:
+            # Análise direta no gráfico IQ (sem MetaTrader/EA).
+            if use_iq_chart_analysis:
+                if iq_api is None:
+                    logger.error("CopyTrader: análise iq_api_chart exige IQ API conectada.")
+                    return
+                from .iq_chart_analyzer import analyzer_from_config
+
+                analyzer = analyzer_from_config(
+                    config,
+                    iq_api,
+                    on_whatsapp=lambda msg: _send_whatsapp_message_if_configured(msg, tag="sinal"),
+                )
+                try:
+                    from .iq_chart_status import set_status_base_dir
+                    from pathlib import Path as _Path
+
+                    set_status_base_dir(_Path.cwd())
+                except Exception:
+                    pass
+                logger.info(
+                    "CopyTrader: >>> MODO IQ CHART ATIVO <<< Bollinger nos candles da corretora (sem MT/EA)."
+                )
+                logger.info(
+                    "CopyTrader: ignore o log de Pusher neste modo — a operação vem do analisador de candles IQ."
+                )
+
+                def _should_stop_chart() -> bool:
+                    try:
+                        from .gui_bot import emergency_stop_requested
+
+                        if emergency_stop_requested():
+                            return True
+                    except Exception:
+                        pass
+                    return False
+
+                analyzer.run_forever(process_signal, should_stop=_should_stop_chart)
+                return
+
             # Se o usuário escolheu WebSockets (config.api.pusher.enabled), o modo Local NÃO deve ser iniciado.
             if config.api.pusher.enabled:
                 if pusher_client is None:
@@ -4905,7 +6166,7 @@ def main(argv: list[str] | None = None) -> int:
                                 break
                         except Exception:
                             pass
-                        _process_pending_panel_trades()
+                        _process_background_trade_work()
                         _maybe_refresh_puma_page()
                         time.sleep(30)
                 
@@ -4933,7 +6194,7 @@ def main(argv: list[str] | None = None) -> int:
                             break
                     except Exception:
                         pass
-                    _process_pending_panel_trades()
+                    _process_background_trade_work()
                     _maybe_refresh_puma_page()
                     time.sleep(2)  # responde rápido à meta do dia / emergência
             else:
@@ -4980,7 +6241,7 @@ def main(argv: list[str] | None = None) -> int:
                             break
                     except Exception:
                         pass
-                    _process_pending_panel_trades()
+                    _process_background_trade_work()
                     _maybe_refresh_puma_page()
                     # Agora monitoramos TODAS as pastas detectadas (caso o usuário tenha vários MT4 abertos)
                     found_any = False
@@ -5020,9 +6281,9 @@ def main(argv: list[str] | None = None) -> int:
             server.stop()
             return 0
 
-        # Meta em dias: após meta do dia, processo fica vivo até o próximo dia e religa sozinho.
+        # Meta em dias / Soros N2: após stop do dia, processo fica vivo até o próximo dia e religa sozinho.
         try:
-            from .gui_bot import wait_meta_dias_auto_resume
+            from .gui_bot import wait_meta_dias_auto_resume, wait_soros_n2_auto_resume
 
             if wait_meta_dias_auto_resume(str(args.config), poll_seconds=60.0):
                 logger.warning(
@@ -5051,6 +6312,33 @@ def main(argv: list[str] | None = None) -> int:
                         reexec_exc,
                     )
                     return 1
+
+            if wait_soros_n2_auto_resume(str(args.config), poll_seconds=60.0):
+                logger.warning(
+                    "SOROS N2: religado automaticamente após 00:00 BRT — reiniciando Copy Trader..."
+                )
+                try:
+                    server.stop()
+                except Exception:
+                    pass
+                try:
+                    if pusher_client is not None:
+                        disconnect = getattr(pusher_client, "disconnect", None)
+                        if callable(disconnect):
+                            disconnect()
+                except Exception:
+                    pass
+                try:
+                    import sys as _sys
+
+                    os.execv(_sys.executable, [_sys.executable] + list(_sys.argv))
+                except Exception as reexec_exc:
+                    logger.error(
+                        "SOROS N2: falha ao reiniciar processo após religamento: %s. "
+                        "Inicie o Copy Trader de novo no Manager.",
+                        reexec_exc,
+                    )
+                    return 1
         except KeyboardInterrupt:
             try:
                 server.stop()
@@ -5058,7 +6346,7 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             return 0
         except Exception as wait_exc:
-            logger.warning("META EM DIAS: espera de religamento encerrada: %s", wait_exc)
+            logger.warning("Espera de religamento diário encerrada: %s", wait_exc)
 
         return 0
 

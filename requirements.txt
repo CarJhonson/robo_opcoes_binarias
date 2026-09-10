@@ -8,3 +8,6 @@ pytesseract>=0.3.13
 pytomlpp>=1.0
 pysher>=1.0.8
 playwright>=1.44; platform_system == "Windows"
+# iqoptionapi (IQ Option) pede websocket-client==0.56, mas o projeto usa >=1.7.
+# Instalar SEM deps: pip install --no-deps git+https://github.com/iqoptionapi/iqoptionapi.git
+# (build_exe.bat já faz isso automaticamente)
